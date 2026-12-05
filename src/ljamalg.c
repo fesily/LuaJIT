@@ -46,6 +46,9 @@
 #include "lj_parse.c"
 #include "lj_bcread.c"
 #include "lj_bcwrite.c"
+#ifdef STARVEJIT
+#include "sj_luac51.c"
+#endif
 #include "lj_load.c"
 #include "lj_ctype.c"
 #include "lj_cdata.c"

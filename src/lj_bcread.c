@@ -20,6 +20,9 @@
 #endif
 #include "lj_lex.h"
 #include "lj_bcdump.h"
+#ifdef STARVEJIT
+#include "sj_luac51.h"
+#endif
 #include "lj_state.h"
 #include "lj_strfmt.h"
 
@@ -433,6 +436,14 @@ GCproto *lj_bcread(LexState *ls)
   lj_assertLS(ls->c == BCDUMP_HEAD1, "bad bytecode header");
   bcread_savetop(L, ls, L->top);
   lj_buf_reset(&ls->sb);
+#ifdef STARVEJIT
+  /* Transparently accept PUC-Rio Lua 5.1 binary bytecode (\x1bLuaQ). */
+  bcread_want(ls, 3);
+  if (ls->p + 3 <= ls->pe &&
+      ls->p[0] == 'L' && ls->p[1] == 'u' && ls->p[2] == 'a') {
+    return sj_luac51_read(ls);
+  }
+#endif
   /* Check for a valid bytecode dump header. */
   if (!bcread_header(ls))
     bcread_error(ls, LJ_ERR_BCFMT);
