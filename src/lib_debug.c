@@ -206,6 +206,9 @@ static int debug_getupvalue(lua_State *L, int get)
   int32_t n = lj_lib_checkint(L, 2);
   const char *name;
   lj_lib_checkfunc(L, 1);
+#ifdef STARVEJIT
+  if (lua_iscfunction(L, 1)) return 0;  /* Lua 5.1: cannot touch C upvalues from Lua */
+#endif
   name = get ? lua_getupvalue(L, 1, n) : lua_setupvalue(L, 1, n);
   if (name) {
     lua_pushstring(L, name);
@@ -247,7 +250,11 @@ LJLIB_CF(debug_upvaluejoin)
   for (i = 0; i < 2; i++) {
     int32_t n;
     fn[i] = lj_lib_checkfunc(L, 2*i+1);
-    if (!isluafunc(fn[i]))
+    if (!isluafunc(fn[i])
+#ifdef STARVEJIT
+        || islibluafunc(fn[i])
+#endif
+    )
       lj_err_arg(L, 2*i+1, LJ_ERR_NOLFUNC);
     n = lj_lib_checkint(L, 2*i+2) - 1;
     if ((uint32_t)n >= fn[i]->l.nupvalues)
@@ -286,6 +293,46 @@ LJLIB_CF(debug_setuservalue)
 
 /* ------------------------------------------------------------------------ */
 
+#ifdef STARVEJIT
+static const char SJ_KEY_HOOK = 'h';
+
+static void gethooktable(lua_State *L)
+{
+  lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
+  lua_rawget(L, LUA_REGISTRYINDEX);
+  if (!lua_istable(L, -1)) {
+    lua_pop(L, 1);
+    lua_createtable(L, 0, 1);
+    lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
+    lua_pushvalue(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+  }
+}
+
+static void hookf(lua_State *L, lua_Debug *ar)
+{
+  static const char *const hooknames[] =
+    {"call", "return", "line", "count", "tail return"};
+  lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
+  lua_rawget(L, LUA_REGISTRYINDEX);
+  if (lua_istable(L, -1)) {
+    lua_pushlightuserdata(L, L);
+    lua_rawget(L, -2);
+    if (lua_isfunction(L, -1)) {
+      lua_pushstring(L, hooknames[(int)ar->event]);
+      if (ar->currentline >= 0)
+        lua_pushinteger(L, ar->currentline);
+      else lua_pushnil(L);
+      lua_call(L, 2, 0);
+      lua_pop(L, 1);  /* pop hook table */
+    } else {
+      lua_pop(L, 2);  /* pop non-function and hook table */
+    }
+  } else {
+    lua_pop(L, 1);
+  }
+}
+#else
 #define KEY_HOOK	(U64x(81000000,00000000)|'h')
 
 static void hookf(lua_State *L, lua_Debug *ar)
@@ -302,6 +349,7 @@ static void hookf(lua_State *L, lua_Debug *ar)
     lua_call(L, 2, 0);
   }
 }
+#endif
 
 static int makemask(const char *smask, int count)
 {
@@ -327,7 +375,7 @@ LJLIB_CF(debug_sethook)
 {
   int arg, mask, count;
   lua_Hook func;
-  (void)getthread(L, &arg);
+  lua_State *L1 = getthread(L, &arg);
   if (lua_isnoneornil(L, arg+1)) {
     lua_settop(L, arg+1);
     func = NULL; mask = 0; count = 0;  /* turn off hooks */
@@ -337,19 +385,67 @@ LJLIB_CF(debug_sethook)
     count = luaL_optint(L, arg+3, 0);
     func = hookf; mask = makemask(smask, count);
   }
+#ifdef STARVEJIT
+  gethooktable(L);
+  lua_pushlightuserdata(L, L1);
+  lua_pushvalue(L, arg+1);
+  lua_rawset(L, -3);  /* set new hook */
+  if (func == NULL && lua_gethook(L1) == hookf) {
+    /* Only turn off global hook dispatch if no other thread still has a hook. */
+    int has_other = 0;
+    lua_pushnil(L);
+    if (lua_next(L, -2) != 0) {
+      has_other = 1;
+      lua_pop(L, 2);
+    }
+    lua_pop(L, 1);  /* remove hook table */
+    if (!has_other)
+      lua_sethook(L1, NULL, 0, 0);
+  } else {
+    lua_pop(L, 1);  /* remove hook table */
+#if LJ_HASJIT
+    if (mask != 0 && !(G(L1)->hookmask & HOOK_EVENTMASK))
+      lj_trace_flushall(L1);
+#endif
+    lua_sethook(L1, func, mask, count);
+  }
+#else
+  UNUSED(L1);
   (L->top++)->u64 = KEY_HOOK;
   lua_pushvalue(L, arg+1);
   lua_rawset(L, LUA_REGISTRYINDEX);
-#if defined(STARVEJIT) && LJ_HASJIT
-  if (mask != 0 && !(G(L)->hookmask & HOOK_EVENTMASK))
-    lj_trace_flushall(L);
-#endif
   lua_sethook(L, func, mask, count);
+#endif
   return 0;
 }
 
 LJLIB_CF(debug_gethook)
 {
+#ifdef STARVEJIT
+  int arg;
+  lua_State *L1 = getthread(L, &arg);
+  char buff[5];
+  int mask = lua_gethookmask(L1);
+  lua_Hook hook = lua_gethook(L1);
+  if (hook != NULL && hook != hookf) {  /* external hook? */
+    lua_pushliteral(L, "external hook");
+    lua_pushstring(L, unmakemask(mask, buff));
+    lua_pushinteger(L, lua_gethookcount(L1));
+  } else {
+    gethooktable(L);
+    lua_pushlightuserdata(L, L1);
+    lua_rawget(L, -2);   /* get hook */
+    lua_remove(L, -2);   /* remove hook table */
+    if (lua_isnil(L, -1)) {
+      lua_pushliteral(L, "");
+      lua_pushinteger(L, 0);
+    } else {
+      lua_pushstring(L, unmakemask(mask, buff));
+      lua_pushinteger(L, lua_gethookcount(L1));
+    }
+  }
+  return 3;
+#else
   char buff[5];
   int mask = lua_gethookmask(L);
   lua_Hook hook = lua_gethook(L);
@@ -362,6 +458,7 @@ LJLIB_CF(debug_gethook)
   lua_pushstring(L, unmakemask(mask, buff));
   lua_pushinteger(L, lua_gethookcount(L));
   return 3;
+#endif
 }
 
 /* ------------------------------------------------------------------------ */

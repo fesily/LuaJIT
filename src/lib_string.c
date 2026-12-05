@@ -144,7 +144,7 @@ LJLIB_CF(string_dump)
   sb = lj_buf_tmp_(L);  /* Assumes lj_bcwrite() doesn't use tmpbuf. */
   L->top = L->base+1;
 #ifdef STARVEJIT
-  if (!pt || sj_luac51_dump(L, pt, writer_buf, sb, !!(flags & BCDUMP_F_STRIP)))
+  if (!pt || pt->firstline == ~(BCLine)0 || sj_luac51_dump(L, pt, writer_buf, sb, !!(flags & BCDUMP_F_STRIP)))
     lj_err_caller(L, LJ_ERR_STRDUMP);
 #else
   if (!pt || lj_bcwrite(L, pt, writer_buf, sb, flags))

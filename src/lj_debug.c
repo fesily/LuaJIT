@@ -222,6 +222,9 @@ BCLine LJ_FASTCALL lj_debug_line(GCproto *pt, BCPos pc)
 /* Get line number for function/frame. */
 static BCLine debug_frameline(lua_State *L, GCfunc *fn, cTValue *nextframe)
 {
+#ifdef STARVEJIT
+  if (islibluafunc(fn)) return -1;
+#endif
   BCPos pc = debug_framepc(L, fn, nextframe);
   if (pc != NO_BCPOS) {
     GCproto *pt = funcproto(fn);
@@ -281,6 +284,9 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
   BCPos pc = debug_framepc(L, fn, nextframe);
   if (!nextframe) nextframe = L->top+LJ_FR2;
   if ((int)slot1 < 0) {  /* Negative slot number is for varargs. */
+#ifdef STARVEJIT
+    if (islibluafunc(fn)) return NULL;
+#endif
     if (pc != NO_BCPOS) {
       GCproto *pt = funcproto(fn);
       if ((pt->flags & PROTO_VARARG)) {
@@ -503,7 +509,11 @@ LUA_API const char *lua_getlocal(lua_State *L, const lua_Debug *ar, int n)
       copyTV(L, L->top, o);
       incr_top(L);
     }
-  } else if (tvisfunc(L->top-1) && isluafunc(funcV(L->top-1))) {
+  } else if (tvisfunc(L->top-1) && isluafunc(funcV(L->top-1))
+#ifdef STARVEJIT
+             && !islibluafunc(funcV(L->top-1))
+#endif
+  ) {
     name = debug_varname(funcproto(funcV(L->top-1)), 0, (BCReg)n-1);
   }
   return name;
@@ -575,7 +585,11 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
   }
   for (; *what; what++) {
     if (*what == 'S') {
-      if (isluafunc(fn)) {
+      if (isluafunc(fn)
+#ifdef STARVEJIT
+          && !islibluafunc(fn)
+#endif
+      ) {
 	GCproto *pt = funcproto(fn);
 	BCLine firstline = pt->firstline;
 	GCstr *name = proto_chunkname(pt);
@@ -599,7 +613,11 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
     } else if (*what == 'u') {
       ar->nups = fn->c.nupvalues;
       if (ext) {
-	if (isluafunc(fn)) {
+	if (isluafunc(fn)
+#ifdef STARVEJIT
+	    && !islibluafunc(fn)
+#endif
+	) {
 	  GCproto *pt = funcproto(fn);
 	  ar->nparams = pt->numparams;
 	  ar->isvararg = !!(pt->flags & PROTO_VARARG);
@@ -633,7 +651,11 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
     incr_top(L);
   }
   if (opt_L) {
-    if (isluafunc(fn)) {
+    if (isluafunc(fn)
+#ifdef STARVEJIT
+        && !islibluafunc(fn)
+#endif
+    ) {
       GCtab *t = lj_tab_new(L, 0, 0);
       GCproto *pt = funcproto(fn);
       const void *lineinfo = proto_lineinfo(pt);

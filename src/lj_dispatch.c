@@ -448,11 +448,22 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   }
 #endif
   if ((g->hookmask & LUA_MASKCOUNT) && g->hookcount == 0) {
-    g->hookcount = g->hookcstart;
-    callhook(L, LUA_HOOKCOUNT, -1);
-    L->top = L->base + slots;  /* Fix top again. */
+#ifdef STARVEJIT
+    if (pt->firstline == ~(BCLine)0) {
+      g->hookcount = 1;  /* Defer count hook past bytecode builtin. */
+    } else
+#endif
+    {
+      g->hookcount = g->hookcstart;
+      callhook(L, LUA_HOOKCOUNT, -1);
+      L->top = L->base + slots;  /* Fix top again. */
+    }
   }
-  if ((g->hookmask & LUA_MASKLINE)) {
+  if ((g->hookmask & LUA_MASKLINE)
+#ifdef STARVEJIT
+      && pt->firstline != ~(BCLine)0
+#endif
+  ) {
     BCPos npc = proto_bcpos(pt, pc) - 1;
     BCPos opc = proto_bcpos(pt, oldpc) - 1;
     BCLine line = lj_debug_line(pt, npc);

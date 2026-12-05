@@ -263,7 +263,11 @@ LUA_API const char *lua_typename(lua_State *L, int t)
 LUA_API int lua_iscfunction(lua_State *L, int idx)
 {
   cTValue *o = index2adr(L, idx);
+#ifdef STARVEJIT
+  return tvisfunc(o) && (!isluafunc(funcV(o)) || islibluafunc(funcV(o)));
+#else
   return tvisfunc(o) && !isluafunc(funcV(o));
+#endif
 }
 
 LUA_API int lua_isnumber(lua_State *L, int idx)
@@ -1317,7 +1321,7 @@ static void sj_setprotosource(lua_State *L, GCproto *pt, GCstr *s)
 LUA_API void starvejit_setfuncsource(lua_State *L, int idx, const char *name)
 {
   cTValue *o = index2adr(L, idx);
-  if (tvisfunc(o) && isluafunc(funcV(o)) && name) {
+  if (tvisfunc(o) && isluafunc(funcV(o)) && !islibluafunc(funcV(o)) && name) {
     GCstr *s = lj_str_newz(L, name);
     sj_setprotosource(L, funcproto(funcV(o)), s);
   }
@@ -1326,7 +1330,7 @@ LUA_API void starvejit_setfuncsource(lua_State *L, int idx, const char *name)
 LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx)
 {
   cTValue *o = index2adr(L, idx);
-  if (tvisfunc(o) && isluafunc(funcV(o))) {
+  if (tvisfunc(o) && isluafunc(funcV(o)) && !islibluafunc(funcV(o))) {
     GCproto *pt = funcproto(funcV(o));
     return proto_chunknamestr(pt);
   }

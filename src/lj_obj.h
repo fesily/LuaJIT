@@ -491,6 +491,13 @@ typedef union GCfunc {
 #define isffunc(fn)	((fn)->c.ffid > FF_C)
 #define funcproto(fn) \
   check_exp(isluafunc(fn), (GCproto *)(mref((fn)->l.pc, char)-sizeof(GCproto)))
+#ifdef STARVEJIT
+/* LuaJIT LJLIB_LUA bytecode builtins (string.len, math.deg/rad, table.*).
+** In PUC-Rio Lua 5.1 these are C library functions; mask them as C functions
+** in Lua 5.1-visible introspection, reflection, dump, and hook APIs. */
+#define islibluafunc(fn) \
+  (isluafunc(fn) && funcproto(fn)->firstline == ~(BCLine)0)
+#endif
 #define sizeCfunc(n)	(sizeof(GCfuncC)-sizeof(TValue)+sizeof(TValue)*(n))
 #define sizeLfunc(n)	(sizeof(GCfuncL)-sizeof(GCRef)+sizeof(GCRef)*(n))
 

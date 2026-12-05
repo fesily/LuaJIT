@@ -163,7 +163,11 @@ LJLIB_CF(getfenv)		LJLIB_REC(.)
     if (LJ_FR2) o--;
   }
   fn = &gcval(o)->fn;
+#ifdef STARVEJIT
+  settabV(L, L->top++, (isluafunc(fn) && !islibluafunc(fn)) ? tabref(fn->l.env) : tabref(L->env));
+#else
   settabV(L, L->top++, isluafunc(fn) ? tabref(fn->l.env) : tabref(L->env));
+#endif
   return 1;
 }
 
@@ -196,7 +200,11 @@ LJLIB_CF(setfenv)
     if (LJ_FR2) o--;
   }
   fn = &gcval(o)->fn;
+#ifdef STARVEJIT
+  if (!isluafunc(fn) || islibluafunc(fn))
+#else
   if (!isluafunc(fn))
+#endif
     lj_err_caller(L, LJ_ERR_SETFENV);
   setgcref(fn->l.env, obj2gco(t));
   lj_gc_objbarrier(L, obj2gco(fn), t);
