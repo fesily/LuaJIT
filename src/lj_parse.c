@@ -2210,8 +2210,10 @@ static void expr_table(LexState *ls, ExpDesc *e)
   if (!t) {  /* Construct TNEW RD: hhhhhaaaaaaaaaaa. */
     BCIns *ip = &fs->bcbase[pc].ins;
 #ifdef STARVEJIT
-    /* Match PUC-Rio Lua 5.1 luaO_fb2int(luaO_int2fb(x)) table constructor sizing. */
-    uint32_t na = needarr ? (narr - 1) : 0;
+    /* Match PUC-Rio Lua 5.1 luaO_fb2int(luaO_int2fb(x)) table constructor sizing.
+    ** Do not count a trailing multret expression (vcall) in NEWTABLE's na.
+    */
+    uint32_t na = needarr ? (narr - 1 - (uint32_t)vcall) : 0;
     uint32_t nh = nhash;
     if (na >= 8) {
       uint32_t e_na = 0, x = na;

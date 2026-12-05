@@ -1797,7 +1797,20 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
   settabV(J->L, &ix.tabv, t);
   ix.tab = getslot(J, ra-1);
   ix.idxchain = 0;
-#ifdef LUAJIT_ENABLE_TABLE_BUMP
+#ifdef STARVEJIT
+  if (rn > ra) {
+    int32_t nres = (int32_t)(rn - ra);
+    if (i < 1 || i >= (int32_t)LJ_MAX_ASIZE || nres > (int32_t)LJ_MAX_ASIZE - i) {
+      lj_trace_err(J, LJ_TRERR_NYIBC);
+    } else {
+      uint32_t last = (uint32_t)(i + nres - 1);
+      if (last >= t->asize) {
+	lj_ir_call(J, IRCALL_lj_tab_reasize, ix.tab, lj_ir_kint(J, (int32_t)last));
+	lj_tab_reasize(J->L, t, last);
+      }
+    }
+  }
+#elif defined(LUAJIT_ENABLE_TABLE_BUMP)
   if ((J->flags & JIT_F_OPT_SINK)) {
     if (t->asize < i+rn-ra)
       lj_tab_reasize(J->L, t, i+rn-ra);

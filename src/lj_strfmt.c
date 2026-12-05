@@ -425,6 +425,22 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
       case STRFMT_STR: {
 	MSize len;
 	const char *s;
+#ifdef STARVEJIT
+	UNUSED(retry);
+#if LJ_HASBUFFER
+	if (tvisbuf(o)) {
+	  SBufExt *sbx = bufV(o);
+	  if (sbx == (SBufExt *)sb) lj_err_arg(L, arg+1, LJ_ERR_BUFFER_SELF);
+	  len = sbufxlen(sbx);
+	  s = sbx->r;
+	} else
+#endif
+	{
+	  GCstr *str = lj_lib_checkstr(L, arg);
+	  len = str->len;
+	  s = strdata(str);
+	}
+#else
 	cTValue *mo;
 	if (LJ_UNLIKELY(!tvisstr(o) && !tvisbuf(o)) && retry >= 0 &&
 	    !tvisnil(mo = lj_meta_lookup(L, o, MM_tostring))) {
@@ -455,6 +471,7 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 	  len = str->len;
 	  s = strdata(str);
 	}
+#endif
 	if ((sf & STRFMT_T_QUOTED))
 	  strfmt_putquotedlen(sb, s, len);  /* No formatting. */
 	else

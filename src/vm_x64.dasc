@@ -4256,6 +4256,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:CARG1->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
     |  mov CARG2, TAB:RB
     |  mov CARG3d, RDd
+#ifdef STARVEJIT
+    |  sub CARG3d, 1			// RDd is last+1; lj_tab_reasize adds +1.
+#endif
     |  mov L:RB, L:CARG1
     |  mov SAVE_PC, PC
     |  call extern lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)

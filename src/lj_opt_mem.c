@@ -72,7 +72,7 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
   return aa_escape(J, taba, tabb);
 }
 
-/* Check whether there's no aliasing table.clear. */
+/* Check whether there's no aliasing table.clear (or table reasize). */
 static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
   IRRef ref = J->chain[IR_CALLS];
@@ -81,6 +81,13 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
     if (calls->op2 == IRCALL_lj_tab_clear &&
 	(ta == calls->op1 || aa_table(J, ta, calls->op1) != ALIAS_NO))
       return 0;  /* Conflict. */
+#ifdef STARVEJIT
+    if (calls->op2 == IRCALL_lj_tab_reasize) {
+      IRRef ctab = IR(calls->op1)->op1;
+      if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO)
+	return 0;  /* Conflict. */
+    }
+#endif
     ref = calls->prev;
   }
   return 1;  /* No conflict. Can safely FOLD/CSE. */
@@ -337,6 +344,10 @@ int LJ_FASTCALL lj_opt_fwd_href_nokey(jit_State *J)
   }
 
   /* Search for conflicting stores. */
+#ifdef STARVEJIT
+  if (!fwd_aa_tab_clear(J, lim, lim))
+    return 0;  /* Conflict. */
+#endif
   ref = J->chain[IR_HSTORE];
   while (ref > lim) {
     IRIns *store = IR(ref);

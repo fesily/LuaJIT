@@ -470,7 +470,12 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
 {
+#ifdef STARVEJIT
+  if (nasize >= t->asize)
+    lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+#else
   lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+#endif
 }
 
 /* -- Table getters ------------------------------------------------------- */
