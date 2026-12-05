@@ -1828,7 +1828,10 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
       return tr;
   }
 noconstify:
-  /* Note: this effectively limits LJ_MAX_UPVAL to 127. */
+#ifdef STARVEJIT
+  if (uv >= 128) lj_trace_err(J, LJ_TRERR_NYIBC);
+#endif
+  /* Note: this effectively limits LJ_MAX_UPVAL to 127 for JIT IR_UREF. */
   uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
   if (!uvp->closed) {
     /* In current stack? */

@@ -2053,6 +2053,7 @@ static void expr_bracket(LexState *ls, ExpDesc *v)
   lex_check(ls, ']');
 }
 
+#ifndef STARVEJIT
 /* Get value of constant expression. */
 static void expr_kvalue(FuncState *fs, TValue *v, ExpDesc *e)
 {
@@ -2066,6 +2067,7 @@ static void expr_kvalue(FuncState *fs, TValue *v, ExpDesc *e)
     *v = *expr_numtv(e);
   }
 }
+#endif
 
 /* Parse table constructor expression. */
 static void expr_table(LexState *ls, ExpDesc *e)

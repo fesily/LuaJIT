@@ -285,6 +285,7 @@ LJLIB_CF(table_pack)
 }
 #endif
 
+#ifndef STARVEJIT
 LJLIB_NOREG LJLIB_CF(table_new)		LJLIB_REC(.)
 {
   int32_t a = lj_lib_checkint(L, 1);
@@ -299,7 +300,6 @@ LJLIB_NOREG LJLIB_CF(table_clear)	LJLIB_REC(.)
   return 0;
 }
 
-#ifndef STARVEJIT
 static int luaopen_table_new(lua_State *L)
 {
   return lj_lib_postreg(L, lj_cf_table_new, FF_table_new, "new");

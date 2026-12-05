@@ -138,7 +138,7 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
 {
   int n = (int)(L->top - L->base);
 #ifdef STARVEJIT
-  double d = (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+  double d = sj_prng_double();
   switch (n) {
   case 0:
     setnumV(L->top++, d);
@@ -213,7 +213,7 @@ LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
 #ifdef STARVEJIT
-  srand((unsigned int)lj_lib_checkint(L, 1));
+  sj_prng_seed((unsigned int)lj_lib_checkint(L, 1));
   return 0;
 #else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));

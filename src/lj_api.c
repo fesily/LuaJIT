@@ -1301,3 +1301,36 @@ LUA_API void lua_setallocf(lua_State *L, lua_Alloc f, void *ud)
   g->allocf = f;
 }
 
+#ifdef STARVEJIT
+static void sj_setprotosource(lua_State *L, GCproto *pt, GCstr *s)
+{
+  ptrdiff_t i;
+  setgcref(pt->chunkname, obj2gco(s));
+  lj_gc_objbarrier(L, pt, s);
+  for (i = -(ptrdiff_t)pt->sizekgc; i < 0; i++) {
+    GCobj *o = proto_kgc(pt, i);
+    if (o->gch.gct == ~LJ_TPROTO)
+      sj_setprotosource(L, gco2pt(o), s);
+  }
+}
+
+LUA_API void starvejit_setfuncsource(lua_State *L, int idx, const char *name)
+{
+  cTValue *o = index2adr(L, idx);
+  if (tvisfunc(o) && isluafunc(funcV(o)) && name) {
+    GCstr *s = lj_str_newz(L, name);
+    sj_setprotosource(L, funcproto(funcV(o)), s);
+  }
+}
+
+LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx)
+{
+  cTValue *o = index2adr(L, idx);
+  if (tvisfunc(o) && isluafunc(funcV(o))) {
+    GCproto *pt = funcproto(funcV(o));
+    return proto_chunknamestr(pt);
+  }
+  return NULL;
+}
+#endif
+

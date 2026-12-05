@@ -1167,11 +1167,14 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   IRType1 kt = irkey->t;
 #ifdef STARVEJIT
   int sj_numhash = irt_isnum(kt) && (!isk || ir_knum(irkey)->n != 0.0);
-  RegSet taballow = sj_numhash
-    ? (rset_exclude(allow, dest) & ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX)))
-    : rset_exclude(allow, dest);
-  Reg tab = ra_alloc1(as, ir->op1, taballow);
-  rset_clear(allow, dest);
+  if (sj_numhash) {
+    /* Evict EAX/EDX up front so neither tab/tmp nor any live post-HREF value
+       resides in EAX/EDX across our x86 unsigned DIV instruction. */
+    ra_evictset(as, (RID2RSET(RID_EAX) | RID2RSET(RID_EDX)) & ~RID2RSET(dest));
+    rset_clear(allow, RID_EAX);
+    rset_clear(allow, RID_EDX);
+  }
+  Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
 #else
   Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
 #endif
@@ -1182,22 +1185,12 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   if (!isk) {
     rset_clear(allow, tab);
     key = ra_alloc1(as, ir->op2, irt_isnum(kt) ? RSET_FPR : allow);
-    if (LJ_GC64 || !irt_isstr(kt)) {
-#ifdef STARVEJIT
-      RegSet tmpallow = sj_numhash
-        ? (rset_exclude(allow, key) & ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX)))
-        : rset_exclude(allow, key);
-      tmp = ra_scratch(as, tmpallow);
-#else
+    if (LJ_GC64 || !irt_isstr(kt))
       tmp = ra_scratch(as, rset_exclude(allow, key));
-#endif
-    }
   }
 #ifdef STARVEJIT
   else if (sj_numhash) {
-    RegSet tmpallow = rset_exclude(allow, tab) &
-                      ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX));
-    tmp = ra_scratch(as, tmpallow);
+    tmp = ra_scratch(as, rset_exclude(allow, tab));
   }
 #endif
 
@@ -1291,8 +1284,6 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #ifdef STARVEJIT
   if (sj_numhash) {
     MCLabel l_zero;
-    if (dest != RID_EAX) ra_scratch(as, RID2RSET(RID_EAX));
-    if (dest != RID_EDX) ra_scratch(as, RID2RSET(RID_EDX));
     emit_rmro(as, XO_ARITH(XOg_ADD), dest|REX_GC64, tab, offsetof(GCtab, node));
     emit_shifti(as, XOg_SHL, dest, 3);
     emit_rmrxo(as, XO_LEA, dest, dest, dest, XM_SCALE2, 0);

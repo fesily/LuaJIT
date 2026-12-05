@@ -76,5 +76,12 @@ LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
 /* Enforce (dynamic) linker error for version mismatches. Call from main. */
 LUA_API void LUAJIT_VERSION_SYM(void);
 
+/* StarveJIT DST compatibility helpers (Klei Lua 5.1 C API extensions). */
+LUA_API void starvejit_setfuncsource(lua_State *L, int idx, const char *name);
+LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx);
+LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
+                                      unsigned int (*rand_fn)(void),
+                                      double rand_max);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

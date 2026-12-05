@@ -16,6 +16,34 @@
 #include "lj_prng.h"
 #ifdef STARVEJIT
 #include <stdlib.h>
+
+static void (*sj_custom_srand)(unsigned int) = NULL;
+static uint32_t (*sj_custom_rand)(void) = NULL;
+static double sj_custom_rand_max = 0.0;
+
+LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
+                                      uint32_t (*rand_fn)(void),
+                                      double rand_max)
+{
+  sj_custom_srand = seed_fn;
+  sj_custom_rand = rand_fn;
+  sj_custom_rand_max = rand_max;
+}
+
+void sj_prng_seed(unsigned int seed)
+{
+  if (sj_custom_srand) sj_custom_srand(seed);
+  else srand(seed);
+}
+
+double sj_prng_double(void)
+{
+  if (sj_custom_rand && sj_custom_rand_max > 0.0) {
+    uint32_t r = sj_custom_rand();
+    return (double)r / sj_custom_rand_max;
+  }
+  return (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+}
 #endif
 
 /* -- PRNG step function -------------------------------------------------- */
@@ -60,7 +88,7 @@ LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs)
 #ifdef STARVEJIT
   union { uint64_t u64; double d; } u;
   (void)rs;
-  u.d = (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+  u.d = sj_prng_double();
   return u.u64;
 #else
   uint64_t z, r = 0;
