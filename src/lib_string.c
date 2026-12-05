@@ -23,6 +23,9 @@
 #include "lj_state.h"
 #include "lj_ff.h"
 #include "lj_bcdump.h"
+#ifdef STARVEJIT
+#include "sj_luac51.h"
+#endif
 #include "lj_char.h"
 #include "lj_strfmt.h"
 #include "lj_lib.h"
@@ -140,8 +143,13 @@ LJLIB_CF(string_dump)
   }
   sb = lj_buf_tmp_(L);  /* Assumes lj_bcwrite() doesn't use tmpbuf. */
   L->top = L->base+1;
+#ifdef STARVEJIT
+  if (!pt || sj_luac51_dump(L, pt, writer_buf, sb, !!(flags & BCDUMP_F_STRIP)))
+    lj_err_caller(L, LJ_ERR_STRDUMP);
+#else
   if (!pt || lj_bcwrite(L, pt, writer_buf, sb, flags))
     lj_err_caller(L, LJ_ERR_STRDUMP);
+#endif
   setstrV(L, L->top-1, lj_buf_str(L, sb));
   lj_gc_check(L);
   return 1;

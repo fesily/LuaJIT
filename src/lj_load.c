@@ -22,6 +22,9 @@
 #include "lj_lex.h"
 #include "lj_bcdump.h"
 #include "lj_parse.h"
+#ifdef STARVEJIT
+#include "sj_luac51.h"
+#endif
 
 /* -- Load Lua source code and bytecode ----------------------------------- */
 
@@ -178,7 +181,14 @@ LUA_API int lua_dump(lua_State *L, lua_Writer writer, void *data)
   uint32_t flags = LJ_FR2*BCDUMP_F_FR2;  /* Default mode for legacy C API. */
   lj_checkapi(L->top > L->base, "top slot empty");
   if (tvisfunc(o) && isluafunc(funcV(o)))
+#ifdef STARVEJIT
+  {
+    UNUSED(flags);
+    return sj_luac51_dump(L, funcproto(funcV(o)), writer, data, 0);
+  }
+#else
     return lj_bcwrite(L, funcproto(funcV(o)), writer, data, flags);
+#endif
   else
     return 1;
 }
