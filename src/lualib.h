@@ -19,7 +19,12 @@
 #define LUA_LOADLIBNAME	"package"
 #define LUA_DBLIBNAME	"debug"
 #define LUA_BITLIBNAME	"bit"
+#ifdef STARVEJIT
+#define LUA_STARVEJITLIBNAME	"starvejit"
+#define LUA_JITLIBNAME	LUA_STARVEJITLIBNAME
+#else
 #define LUA_JITLIBNAME	"jit"
+#endif
 #define LUA_FFILIBNAME	"ffi"
 
 LUALIB_API int luaopen_base(lua_State *L);
@@ -32,6 +37,9 @@ LUALIB_API int luaopen_package(lua_State *L);
 LUALIB_API int luaopen_debug(lua_State *L);
 LUALIB_API int luaopen_bit(lua_State *L);
 LUALIB_API int luaopen_jit(lua_State *L);
+#ifdef STARVEJIT
+LUALIB_API int luaopen_starvejit(lua_State *L);
+#endif
 LUALIB_API int luaopen_ffi(lua_State *L);
 LUALIB_API int luaopen_string_buffer(lua_State *L);
 

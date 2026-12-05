@@ -757,7 +757,11 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lua_pushliteral(L, LJ_OS_NAME);
   lua_pushliteral(L, LJ_ARCH_NAME);
   lua_pushinteger(L, LUAJIT_VERSION_NUM);  /* Deprecated. */
+#ifdef STARVEJIT
+  lua_pushliteral(L, "StarveJIT 1.0.0");
+#else
   lua_pushliteral(L, LUAJIT_VERSION);
+#endif
   LJ_LIB_REG(L, LUA_JITLIBNAME, jit);
 #if LJ_HASPROFILE
   lj_lib_prereg(L, LUA_JITLIBNAME ".profile", luaopen_jit_profile,
@@ -767,9 +771,16 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lj_lib_prereg(L, LUA_JITLIBNAME ".util", luaopen_jit_util, tabref(L->env));
 #endif
 #if LJ_HASJIT
-  LJ_LIB_REG(L, "jit.opt", jit_opt);
+  LJ_LIB_REG(L, LUA_JITLIBNAME ".opt", jit_opt);
 #endif
   L->top -= 2;
   return 1;
 }
+
+#ifdef STARVEJIT
+LUALIB_API int luaopen_starvejit(lua_State *L)
+{
+  return luaopen_jit(L);
+}
+#endif
 

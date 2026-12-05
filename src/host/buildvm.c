@@ -329,7 +329,11 @@ static void emit_vmdef(BuildCtx *ctx)
 #endif
   int i;
   fprintf(ctx->fp, "-- This is a generated file. DO NOT EDIT!\n\n");
+#ifdef STARVEJIT
+  fprintf(ctx->fp, "assert(require(\"starvejit\").version == \"StarveJIT 1.0.0\", \"StarveJIT core/library version mismatch\")\n\n");
+#else
   fprintf(ctx->fp, "assert(require(\"jit\").version == \"%s\", \"LuaJIT core/library version mismatch\")\n\n", LUAJIT_VERSION);
+#endif
   fprintf(ctx->fp, "return {\n\n");
 
   fprintf(ctx->fp, "bcnames = \"");

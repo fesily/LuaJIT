@@ -84,8 +84,8 @@ static void print_usage(void)
   "  -e chunk  Execute string " LUA_QL("chunk") ".\n"
   "  -l name   Require library " LUA_QL("name") ".\n"
   "  -b ...    Save or list bytecode.\n"
-  "  -j cmd    Perform LuaJIT control command.\n"
-  "  -O[opt]   Control LuaJIT optimizations.\n"
+  "  -j cmd    Perform StarveJIT control command.\n"
+  "  -O[opt]   Control StarveJIT optimizations.\n"
   "  -i        Enter interactive mode after executing " LUA_QL("script") ".\n"
   "  -v        Show version information.\n"
   "  -E        Ignore environment variables.\n"
@@ -146,7 +146,11 @@ static int docall(lua_State *L, int narg, int clear)
 
 static void print_version(void)
 {
+#ifdef STARVEJIT
+  fputs("StarveJIT 1.0.0 (Lua 5.1 JIT for Don't Starve Together)\n", stdout);
+#else
   fputs(LUAJIT_VERSION " -- " LUAJIT_COPYRIGHT ". " LUAJIT_URL "\n", stdout);
+#endif
 }
 
 static void print_jit_status(lua_State *L)
@@ -154,7 +158,7 @@ static void print_jit_status(lua_State *L)
   int n;
   const char *s;
   lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
-  lua_getfield(L, -1, "jit");  /* Get jit.* module table. */
+  lua_getfield(L, -1, LUA_JITLIBNAME);  /* Get starvejit/jit module table. */
   lua_remove(L, -2);
   lua_getfield(L, -1, "status");
   lua_remove(L, -2);
@@ -313,7 +317,7 @@ static int handle_script(lua_State *L, char **argx)
 static int loadjitmodule(lua_State *L)
 {
   lua_getglobal(L, "require");
-  lua_pushliteral(L, "jit.");
+  lua_pushliteral(L, LUA_JITLIBNAME ".");
   lua_pushvalue(L, -3);
   lua_concat(L, 2);
   if (lua_pcall(L, 1, 1, 0)) {
@@ -325,7 +329,7 @@ static int loadjitmodule(lua_State *L)
   lua_getfield(L, -1, "start");
   if (lua_isnil(L, -1)) {
   nomodule:
-    l_message("unknown luaJIT command or jit.* modules not installed");
+    l_message("unknown " LUA_JITLIBNAME " command or " LUA_JITLIBNAME ".* modules not installed");
     return 1;
   }
   lua_remove(L, -2);  /* Drop module table. */
@@ -355,22 +359,22 @@ static int runcmdopt(lua_State *L, const char *opt)
   return report(L, lua_pcall(L, narg, 0, 0));
 }
 
-/* JIT engine control command: try jit library first or load add-on module. */
+/* JIT engine control command: try starvejit/jit library first or load add-on module. */
 static int dojitcmd(lua_State *L, const char *cmd)
 {
   const char *opt = strchr(cmd, '=');
   lua_pushlstring(L, cmd, opt ? (size_t)(opt - cmd) : strlen(cmd));
   lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
-  lua_getfield(L, -1, "jit");  /* Get jit.* module table. */
+  lua_getfield(L, -1, LUA_JITLIBNAME);  /* Get module table. */
   lua_remove(L, -2);
   lua_pushvalue(L, -2);
   lua_gettable(L, -2);  /* Lookup library function. */
   if (!lua_isfunction(L, -1)) {
-    lua_pop(L, 2);  /* Drop non-function and jit.* table, keep module name. */
+    lua_pop(L, 2);  /* Drop non-function and module table, keep module name. */
     if (loadjitmodule(L))
       return 1;
   } else {
-    lua_remove(L, -2);  /* Drop jit.* table. */
+    lua_remove(L, -2);  /* Drop module table. */
   }
   lua_remove(L, -2);  /* Drop module name. */
   return runcmdopt(L, opt ? opt+1 : opt);
@@ -380,7 +384,7 @@ static int dojitcmd(lua_State *L, const char *cmd)
 static int dojitopt(lua_State *L, const char *opt)
 {
   lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
-  lua_getfield(L, -1, "jit.opt");  /* Get jit.opt.* module table. */
+  lua_getfield(L, -1, LUA_JITLIBNAME ".opt");  /* Get opt module table. */
   lua_remove(L, -2);
   lua_getfield(L, -1, "start");
   lua_remove(L, -2);
