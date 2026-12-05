@@ -136,7 +136,10 @@ typedef struct L51Proto {
   /* Raw slice of original Lua 5.1 bytecode for this proto (for string.dump). */
   size_t raw_start;
   size_t raw_end;
+  uint8_t raw_src_empty;
 } L51Proto;
+
+struct TrCtx;
 
 /* -- Stream buffer reader ------------------------------------------------ */
 
@@ -146,16 +149,21 @@ typedef struct L51Reader {
   size_t len;
   size_t pos;
   int swap;
+  int native_hdr;
   uint8_t sz_int;
   uint8_t sz_sizet;
   uint8_t sz_ins;
   uint8_t sz_num;
   uint8_t raw_header[12];
   L51Proto *root;
+  SBuf *full_buf;
+  struct TrCtx *active_tr;
   /* Anchor table on Lua stack to prevent GC of parsed strings/protos. */
   GCtab *anchor;
   uint32_t anchor_n;
 } L51Reader;
+
+static void tr_free_chain(struct TrCtx *T);
 
 static void l51_free_proto(L51Proto *p)
 {
@@ -177,9 +185,17 @@ static void l51_free_proto(L51Proto *p)
 static LJ_NOINLINE void l51_error(L51Reader *R, const char *msg)
 {
   lua_State *L = R->L;
+  if (R->active_tr) {
+    tr_free_chain(R->active_tr);
+    R->active_tr = NULL;
+  }
   if (R->root) {
     l51_free_proto(R->root);
     R->root = NULL;
+  }
+  if (R->full_buf) {
+    lj_buf_free(G(L), R->full_buf);
+    R->full_buf = NULL;
   }
   lua_pushstring(L, msg);
   lj_err_throw(L, LUA_ERRSYNTAX);
@@ -290,13 +306,20 @@ static L51Proto *l51_read_proto(L51Reader *R, GCstr *parent_src, int depth)
 
   p->raw_start = R->pos;
   p->source = l51_read_string(R);
-  if (p->source == NULL) p->source = parent_src;
+  if (p->source == NULL) {
+    p->raw_src_empty = 1;
+    p->source = parent_src;
+  }
   p->linedefined = l51_read_int(R);
   p->lastlinedefined = l51_read_int(R);
   p->nups = l51_read_byte(R);
   p->numparams = l51_read_byte(R);
   p->is_vararg = l51_read_byte(R);
   p->maxstacksize = l51_read_byte(R);
+  if (p->nups > LJ_MAX_UPVAL)
+    l51_error(R, "invalid upvalue count in Lua 5.1 bytecode");
+  if (p->numparams > 200)
+    l51_error(R, "invalid parameter count in Lua 5.1 bytecode");
 
   /* Read instructions. */
   n = l51_read_int(R);
@@ -412,6 +435,7 @@ typedef struct TrJmpFixup {
 } TrJmpFixup;
 
 typedef struct TrCtx {
+  struct TrCtx *prev;
   L51Reader *R;
   lua_State *L;
   L51Proto *p;
@@ -436,6 +460,14 @@ typedef struct TrCtx {
   uint32_t capfixups;
   /* Map from Lua 5.1 PC -> emitted LuaJIT PC. */
   uint32_t *pcmap;
+  /* Pass-1 analysis buffers (owned by TrCtx for leak-free error unwind). */
+  uint8_t *is_jtarget;
+  int32_t *back_loop_end;
+  int32_t *for_pair;
+  uint8_t *mr_shift;
+  int32_t *mr_prod_reg;
+  uint8_t *mr_chain_head;
+  uint8_t *mr_chain_member;
   /* Scratch registers & frame size. */
   uint32_t tmp0, tmp1, tmp2;
   uint32_t framesize;
@@ -455,13 +487,28 @@ static void tr_free(TrCtx *T)
   free(T->kext);
   free(T->fixups);
   free(T->pcmap);
+  free(T->is_jtarget);
+  free(T->back_loop_end);
+  free(T->for_pair);
+  free(T->mr_shift);
+  free(T->mr_prod_reg);
+  free(T->mr_chain_head);
+  free(T->mr_chain_member);
+  memset(&T->bc, 0, sizeof(*T) - offsetof(TrCtx, bc));
+}
+
+static void tr_free_chain(TrCtx *T)
+{
+  while (T) {
+    TrCtx *prev = T->prev;
+    tr_free(T);
+    T = prev;
+  }
 }
 
 static LJ_NOINLINE void tr_error(TrCtx *T, const char *msg)
 {
-  L51Reader *R = T->R;
-  tr_free(T);
-  l51_error(R, msg);
+  l51_error(T->R, msg);
 }
 
 static uint32_t tr_emit(TrCtx *T, BCIns ins, int32_t line)
@@ -659,6 +706,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   GCproto *pt;
 
   memset(&T, 0, sizeof(T));
+  T.prev = R->active_tr;
+  R->active_tr = &T;
   T.R = R;
   T.L = R->L;
   T.p = p;
@@ -666,17 +715,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   T.uv_count = uv_count;
 
   T.pcmap = (uint32_t *)calloc(p->sizecode + 1, sizeof(uint32_t));
-  is_jtarget = (uint8_t *)calloc(p->sizecode + 1, 1);
-  back_loop_end = (int32_t *)calloc(p->sizecode + 1, sizeof(int32_t));
-  for_pair = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
-  mr_shift = (uint8_t *)calloc(p->sizecode + 1, 1);
-  mr_prod_reg = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
-  mr_chain_head = (uint8_t *)calloc(p->sizecode + 1, 1);
-  mr_chain_member = (uint8_t *)calloc(p->sizecode + 1, 1);
+  T.is_jtarget = is_jtarget = (uint8_t *)calloc(p->sizecode + 1, 1);
+  T.back_loop_end = back_loop_end = (int32_t *)calloc(p->sizecode + 1, sizeof(int32_t));
+  T.for_pair = for_pair = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
+  T.mr_shift = mr_shift = (uint8_t *)calloc(p->sizecode + 1, 1);
+  T.mr_prod_reg = mr_prod_reg = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
+  T.mr_chain_head = mr_chain_head = (uint8_t *)calloc(p->sizecode + 1, 1);
+  T.mr_chain_member = mr_chain_member = (uint8_t *)calloc(p->sizecode + 1, 1);
   if (!T.pcmap || !is_jtarget || !back_loop_end || !for_pair || !mr_shift || !mr_prod_reg ||
       !mr_chain_head || !mr_chain_member) {
-    free(is_jtarget); free(back_loop_end); free(for_pair); free(mr_shift); free(mr_prod_reg);
-    free(mr_chain_head); free(mr_chain_member);
     tr_error(&T, "out of memory");
   }
   for (pc51 = 0; pc51 <= p->sizecode; pc51++) {
@@ -684,34 +731,90 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     mr_prod_reg[pc51] = -1;
   }
 
-  /* -- Pass 1: CFG jump targets, canonical FOR pairs, MULTRES shift chain - */
+  /* -- Pass 1: CFG jump targets, validation, canonical FOR pairs, MULTRES - */
   for (pc51 = 0; pc51 < p->sizecode; pc51++) {
     uint32_t ins = p->code[pc51];
     uint32_t op = L51_GET_OP(ins);
     uint32_t a = L51_GET_A(ins);
     uint32_t b = L51_GET_B(ins);
     uint32_t c = L51_GET_C(ins);
+    if (op >= L51_NUM_OPCODES)
+      tr_error(&T, "unknown opcode in Lua 5.1 bytecode");
     switch (op) {
+    case L51_OP_MOVE:
+    case L51_OP_UNM: case L51_OP_NOT: case L51_OP_LEN:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b + 1 > max_reg) max_reg = b + 1;
+      break;
+    case L51_OP_LOADK: case L51_OP_LOADBOOL:
+    case L51_OP_GETGLOBAL: case L51_OP_SETGLOBAL:
+    case L51_OP_NEWTABLE: case L51_OP_CLOSE:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      break;
+    case L51_OP_LOADNIL:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b + 1 > max_reg) max_reg = b + 1;
+      break;
+    case L51_OP_GETUPVAL:
+    case L51_OP_SETUPVAL:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b >= p->nups)
+        tr_error(&T, "upvalue index out of bounds in Lua 5.1 bytecode");
+      break;
+    case L51_OP_GETTABLE:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b + 1 > max_reg) max_reg = b + 1;
+      if (!L51_ISK(c) && c + 1 > max_reg) max_reg = c + 1;
+      break;
+    case L51_OP_SETTABLE:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (!L51_ISK(b) && b + 1 > max_reg) max_reg = b + 1;
+      if (!L51_ISK(c) && c + 1 > max_reg) max_reg = c + 1;
+      break;
+    case L51_OP_SELF:
+      if (a + 2 > max_reg) max_reg = a + 2;
+      if (b + 1 > max_reg) max_reg = b + 1;
+      if (!L51_ISK(c) && c + 1 > max_reg) max_reg = c + 1;
+      break;
+    case L51_OP_ADD: case L51_OP_SUB: case L51_OP_MUL:
+    case L51_OP_DIV: case L51_OP_MOD: case L51_OP_POW:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (!L51_ISK(b) && b + 1 > max_reg) max_reg = b + 1;
+      if (!L51_ISK(c) && c + 1 > max_reg) max_reg = c + 1;
+      break;
+    case L51_OP_CONCAT:
+      if (b > c)
+        tr_error(&T, "invalid CONCAT range in Lua 5.1 bytecode");
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (c + 1 > max_reg) max_reg = c + 1;
+      break;
     case L51_OP_JMP:
     case L51_OP_FORLOOP:
     case L51_OP_FORPREP: {
       int32_t tgt = (int32_t)pc51 + 1 + L51_GET_sBx(ins);
-      if (tgt >= 0 && (uint32_t)tgt <= p->sizecode) {
-        is_jtarget[tgt] = 1;
-        if (op == L51_OP_JMP && tgt <= (int32_t)pc51) {
-          /* Backward JMP target -> emit BC_LOOP so while/repeat loops JIT! */
-          if ((int32_t)pc51 + 1 > back_loop_end[tgt])
-            back_loop_end[tgt] = (int32_t)pc51 + 1;
-        }
+      if (op != L51_OP_JMP && a + 4 > max_reg) max_reg = a + 4;
+      if (tgt < 0 || (uint32_t)tgt > p->sizecode)
+        tr_error(&T, "jump target out of bounds in Lua 5.1 bytecode");
+      is_jtarget[tgt] = 1;
+      if (op == L51_OP_JMP && tgt <= (int32_t)pc51) {
+        /* Backward JMP target -> emit BC_LOOP so while/repeat loops JIT! */
+        if ((int32_t)pc51 + 1 > back_loop_end[tgt])
+          back_loop_end[tgt] = (int32_t)pc51 + 1;
       }
       break;
     }
-    case L51_OP_LOADBOOL:
-      if (c != 0 && pc51 + 2 <= p->sizecode)
-        is_jtarget[pc51 + 2] = 1;
-      break;
     case L51_OP_EQ: case L51_OP_LT: case L51_OP_LE:
-    case L51_OP_TEST: case L51_OP_TESTSET:
+      if (!L51_ISK(b) && b + 1 > max_reg) max_reg = b + 1;
+      if (!L51_ISK(c) && c + 1 > max_reg) max_reg = c + 1;
+      if (pc51 + 2 <= p->sizecode) is_jtarget[pc51 + 2] = 1;
+      break;
+    case L51_OP_TEST:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (pc51 + 2 <= p->sizecode) is_jtarget[pc51 + 2] = 1;
+      break;
+    case L51_OP_TESTSET:
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b + 1 > max_reg) max_reg = b + 1;
       if (pc51 + 2 <= p->sizecode) is_jtarget[pc51 + 2] = 1;
       break;
     case L51_OP_TFORLOOP:
@@ -721,18 +824,37 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       break;
     case L51_OP_CALL:
     case L51_OP_TAILCALL:
+      if (a + 2 > max_reg) max_reg = a + 2;
       if (b > 0 && a + b + 1 > max_reg) max_reg = a + b + 1;
+      if (op == L51_OP_CALL && c > 1 && a + c - 1 > max_reg) max_reg = a + c - 1;
+      break;
+    case L51_OP_RETURN:
+      if (b > 1 && a + b - 1 > max_reg) max_reg = a + b - 1;
+      break;
+    case L51_OP_VARARG:
+      if (b > 1 && a + b - 1 > max_reg) max_reg = a + b - 1;
+      else if (a + 1 > max_reg) max_reg = a + 1;
       break;
     case L51_OP_SETLIST:
-      if (c == 0 && pc51 + 1 < p->sizecode) pc51++;
+      if (a + 1 + b > max_reg) max_reg = a + 1 + b;
+      if (c == 0) {
+        if (pc51 + 1 >= p->sizecode)
+          tr_error(&T, "truncated SETLIST in Lua 5.1 bytecode");
+        pc51++;
+      }
       break;
     case L51_OP_CLOSURE: {
       uint32_t bx = L51_GET_Bx(ins);
-      if (bx < p->sizep) pc51 += p->p[bx]->nups;
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (bx >= p->sizep || pc51 + p->p[bx]->nups >= p->sizecode)
+        tr_error(&T, "invalid CLOSURE in Lua 5.1 bytecode");
+      pc51 += p->p[bx]->nups;
       break;
     }
     default: break;
     }
+    if (op == L51_OP_LOADBOOL && c != 0 && pc51 + 2 <= p->sizecode)
+      is_jtarget[pc51 + 2] = 1;
   }
 
   /* Detect canonical FORPREP <-> FORLOOP pairs for native BC_FORI/BC_FORL. */
@@ -827,18 +949,34 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     max_reg = p->numparams + ((p->is_vararg & L51_VARARG_HASARG) ? 1u : 0u);
   if (max_reg < 2) max_reg = 2;
   max_reg += max_shift + 1;
-  if (max_reg > 246) max_reg = 246;
+  if (max_reg > 246)
+    tr_error(&T, "register overflow in Lua 5.1 bytecode");
   T.tmp0 = max_reg;
   T.tmp1 = max_reg + 1;
   T.tmp2 = max_reg + 2;
   T.framesize = max_reg + 3;
-  if (T.framesize > 249) T.framesize = 249;
 
   /* Emit function header placeholder at bc[0]. */
   if (p->is_vararg) T.lj_flags |= PROTO_VARARG;
   tr_emit(&T, BCINS_AD((T.lj_flags & PROTO_VARARG) ? BC_FUNCV : BC_FUNCF,
                        T.framesize, 0),
           p->linedefined > 0 ? p->linedefined : 0);
+
+  /* PUC-Rio Lua 5.1 guarantees fresh stack slots [first_nonparam..maxstack-1]
+  ** start as nil, and luac5.1 elides OP_LOADNIL at pc==0. Clear them once on
+  ** entry (before pcmap[0]) so transpiled .luac never reads stale stack slots.
+  */
+  {
+    uint32_t first_nonparam = p->numparams + ((p->is_vararg & L51_VARARG_HASARG) ? 1u : 0u);
+    uint32_t clear_lim = p->maxstacksize > max_reg ? max_reg : p->maxstacksize;
+    int32_t pline = p->linedefined > 0 ? p->linedefined : 0;
+    if (clear_lim > first_nonparam) {
+      if (clear_lim == first_nonparam + 1)
+        tr_emit(&T, BCINS_AD(BC_KPRI, first_nonparam, 0), pline);
+      else
+        tr_emit(&T, BCINS_AD(BC_KNIL, first_nonparam, clear_lim - 1), pline);
+    }
+  }
 
   /* -- Pass 2: Emit LuaJIT 2 bytecode for all 38 Lua 5.1 opcodes ---------- */
   for (pc51 = 0; pc51 < p->sizecode; pc51++) {
@@ -1426,8 +1564,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       uint32_t lj_pc = T.fixups[i].lj_pc;
       int32_t tgt51 = T.fixups[i].target51;
       uint32_t tgt_lj;
-      if (tgt51 < 0) tgt51 = 0;
-      if ((uint32_t)tgt51 > p->sizecode) tgt51 = (int32_t)p->sizecode;
+      if (tgt51 < 0 || (uint32_t)tgt51 > p->sizecode)
+        tr_error(&T, "jump target out of bounds in Lua 5.1 bytecode");
       tgt_lj = T.pcmap[tgt51];
       setbc_j(&T.bc[lj_pc], (int32_t)tgt_lj - (int32_t)(lj_pc + 1));
     }
@@ -1495,8 +1633,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         char *wp;
         if (spc51 > p->sizecode) spc51 = p->sizecode;
         if (epc51 > p->sizecode) epc51 = p->sizecode;
-        spc = T.pcmap[spc51] > 0 ? T.pcmap[spc51] - 1 : 0;
-        epc = T.pcmap[epc51] > 0 ? T.pcmap[epc51] - 1 : 0;
+        spc = (spc51 == 0) ? 0 : T.pcmap[spc51];
+        epc = T.pcmap[epc51];
         if (spc < lastpc) spc = lastpc;
         if (epc < spc) epc = spc;
         if (vn && vn->len > 0) {
@@ -1597,27 +1735,38 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         setmref(pt->varinfo, NULL);
       }
 
-      /* Save original Lua 5.1 proto payload (header + proto body) for PR-4 string.dump. */
-      if (p->raw_end > p->raw_start) {
+      /* Save original Lua 5.1 proto payload (header + proto body) for PR-4 string.dump
+      ** when input matches the native host header format. If this is a child proto whose
+      ** raw source field was empty (0), splice in the inherited parent source so standalone
+      ** string.dump(child) preserves the chunk name identically to PUC-Rio Lua 5.1.
+      */
+      if (R->native_hdr && p->raw_end > p->raw_start) {
         size_t body_len = p->raw_end - p->raw_start;
-        size_t total_len = 12 + body_len;
-        pt->sj_luac51 = (uint8_t *)lj_mem_new(T.L, (MSize)total_len);
-        pt->sj_luac51_len = (MSize)total_len;
-        memcpy(pt->sj_luac51, R->raw_header, 12);
-        memcpy(pt->sj_luac51 + 12, R->data + p->raw_start, body_len);
+        if (p->raw_src_empty && p->source && body_len >= sizeof(size_t)) {
+          size_t slen = p->source->len + 1;
+          size_t total_len = 12 + sizeof(size_t) + slen + (body_len - sizeof(size_t));
+          pt->sj_luac51 = (uint8_t *)lj_mem_new(T.L, (MSize)total_len);
+          pt->sj_luac51_len = (MSize)total_len;
+          memcpy(pt->sj_luac51, R->raw_header, 12);
+          memcpy(pt->sj_luac51 + 12, &slen, sizeof(size_t));
+          memcpy(pt->sj_luac51 + 12 + sizeof(size_t), strdata(p->source), p->source->len);
+          pt->sj_luac51[12 + sizeof(size_t) + p->source->len] = '\0';
+          memcpy(pt->sj_luac51 + 12 + sizeof(size_t) + slen,
+                 R->data + p->raw_start + sizeof(size_t), body_len - sizeof(size_t));
+        } else {
+          size_t total_len = 12 + body_len;
+          pt->sj_luac51 = (uint8_t *)lj_mem_new(T.L, (MSize)total_len);
+          pt->sj_luac51_len = (MSize)total_len;
+          memcpy(pt->sj_luac51, R->raw_header, 12);
+          memcpy(pt->sj_luac51 + 12, R->data + p->raw_start, body_len);
+        }
       }
 
       lj_buf_free(G(T.L), &sb);
     }
   }
 
-  free(is_jtarget);
-  free(back_loop_end);
-  free(for_pair);
-  free(mr_shift);
-  free(mr_prod_reg);
-  free(mr_chain_head);
-  free(mr_chain_member);
+  R->active_tr = T.prev;
   tr_free(&T);
   return pt;
 }
@@ -1651,6 +1800,7 @@ GCproto *sj_luac51_read(LexState *ls)
 
   memset(&R, 0, sizeof(R));
   R.L = L;
+  R.full_buf = &full;
   R.data = (const uint8_t *)full.b;
   R.len = sbuflen(&full);
   R.pos = 0;
@@ -1660,19 +1810,15 @@ GCproto *sj_luac51_read(LexState *ls)
   settabV(L, L->top++, R.anchor);
 
   /* Validate 12-byte PUC-Rio Lua 5.1 header. */
-  if (R.len < 12) {
-    lj_buf_free(G(L), &full);
+  if (R.len < 12)
     l51_error(&R, "truncated Lua 5.1 bytecode header");
-  }
   l51_read_bytes(&R, hdr, 12);
   memcpy(R.raw_header, hdr, 12);
   if (memcmp(hdr, L51_SIGNATURE, 4) != 0 ||
       hdr[4] != L51_VERSION ||
       hdr[5] != L51_FORMAT ||
-      hdr[9] != 4 || hdr[10] != 8 || hdr[11] != 0) {
-    lj_buf_free(G(L), &full);
+      hdr[9] != 4 || hdr[10] != 8 || hdr[11] != 0)
     l51_error(&R, "incompatible Lua 5.1 bytecode header");
-  }
   {
     int host_le = LJ_LE ? 1 : 0;
     R.swap = (hdr[6] != host_le);
@@ -1681,6 +1827,8 @@ GCproto *sj_luac51_read(LexState *ls)
   R.sz_sizet = hdr[8];
   R.sz_ins = hdr[9];
   R.sz_num = hdr[10];
+  R.native_hdr = (!R.swap && R.sz_int == 4 && R.sz_sizet == (uint8_t)sizeof(size_t) &&
+                  R.sz_ins == 4 && R.sz_num == (uint8_t)sizeof(lua_Number));
 
   chunkname = lj_str_newz(L, (ls->chunkarg && ls->chunkarg[0] != 0x1b) ? ls->chunkarg : "=?");
   l51_anchor_obj(&R, obj2gco(chunkname), LJ_TSTR);
@@ -1694,6 +1842,7 @@ GCproto *sj_luac51_read(LexState *ls)
 
   l51_free_proto(R.root);
   R.root = NULL;
+  R.full_buf = NULL;
   lj_buf_free(G(L), &full);
   L->top--; /* Pop anchor table. */
   return pt;
@@ -2000,6 +2149,35 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       }
     }
 
+    /* Propagate non-50-aligned BC_TSETM remainder shift backward onto all
+    ** producers in that MULTRES chain so existing elements [blk_start..idx0-1]
+    ** sit in tbl+1..tbl+rem and MULTRES lands at tbl+rem+1 for a single exact
+    ** OP_SETLIST (preserving nil holes and never using a temp table or OP_LEN).
+    */
+    for (pc = 1; pc < nbc; pc++) {
+      if (mr_chain_head[pc]) {
+        MSize tail = pc;
+        for (;;) {
+          MSize nxt = tail + 1;
+          while (nxt < nbc && skip_uclo[nxt]) nxt++;
+          if (nxt >= nbc || !mr_chain_member[nxt]) break;
+          tail = nxt;
+        }
+        if (bc_op(insbuf[tail]) == BC_TSETM) {
+          uint32_t idx0 = proto_knumtv(pt, bc_d(insbuf[tail]))->u32.lo;
+          uint32_t rem = (idx0 >= 1) ? ((idx0 - 1u) % 50u) : 0u;
+          if (rem > 0) {
+            MSize cur = pc;
+            while (cur < tail) {
+              if (!skip_uclo[cur])
+                rev_shift[cur] = (uint8_t)(rev_shift[cur] + rem);
+              cur++;
+            }
+          }
+        }
+      }
+    }
+
     /* Scratch registers above pt->framesize + max upward shift. */
     {
       uint32_t max_up = 0;
@@ -2010,7 +2188,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       C.tmp2 = C.tmp0 + 2;
       C.tmp3 = C.tmp0 + 3;
       C.maxstack = C.tmp0 + 4;
-      if (C.maxstack > 250) C.maxstack = 250;
+      if (C.maxstack > 250) { C.err = 1; }
     }
 
     for (pc = 1; pc < nbc && !C.err; pc++) {
@@ -2027,52 +2205,74 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
 
       if (skip_uclo[pc]) continue;
 
-      /* Before the head of a MULTRES chain, pre-align all outer consumer
-      ** registers (from innermost consumer outward) so every MULTRES producer
+      /* Before the head of a MULTRES chain, pre-align the head (highest regs)
+      ** and all outer consumers (innermost outward) so every MULTRES producer
       ** is IMMEDIATELY followed by its consumer (required by luaG_checkopenop).
       */
       if (mr_chain_head[pc]) {
-        MSize cur = pc;
-        for (;;) {
-          MSize nxt = cur + 1;
-          while (nxt < nbc && skip_uclo[nxt]) nxt++;
-          if (nxt >= nbc || !mr_chain_member[nxt]) break;
-          {
-            BCIns nins = insbuf[nxt];
-            BCOp nop = bc_op(nins);
-            uint32_t na = bc_a(nins);
-            uint32_t sh = rev_shift[nxt];
-            if (nop == BC_CALLM || nop == BC_CALLMT) {
-              uint32_t dst = na + sh;
-              uint32_t nfixed = (nop == BC_CALLM) ? bc_c(nins) : bc_d(nins);
-              uint32_t k;
-              for (k = nfixed; k >= 1; k--) {
-                if (dst + k != na + LJ_FR2 + k)
-                  rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst + k, na + LJ_FR2 + k, 0), line);
-              }
-              if (sh > 0)
-                rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst, na, 0), line);
-            } else if (nop == BC_RETM) {
-              uint32_t nfixed = bc_d(nins);
-              if (sh > 0 && nfixed > 0) {
+        if (op == BC_CALL) {
+          uint32_t sh0 = rev_shift[pc];
+          uint32_t dst0 = a + sh0;
+          uint32_t nargs = c - 1;
+          uint32_t k;
+          if (dst0 > a + LJ_FR2) {
+            for (k = nargs; k >= 1; k--)
+              rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst0 + k, a + LJ_FR2 + k, 0), line);
+          } else if (dst0 < a + LJ_FR2) {
+            for (k = 1; k <= nargs; k++)
+              rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst0 + k, a + LJ_FR2 + k, 0), line);
+          }
+          if (sh0 > 0)
+            rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst0, a, 0), line);
+        }
+        {
+          MSize cur = pc;
+          for (;;) {
+            MSize nxt = cur + 1;
+            while (nxt < nbc && skip_uclo[nxt]) nxt++;
+            if (nxt >= nbc || !mr_chain_member[nxt]) break;
+            {
+              BCIns nins = insbuf[nxt];
+              BCOp nop = bc_op(nins);
+              uint32_t na = bc_a(nins);
+              uint32_t sh = rev_shift[nxt];
+              if (nop == BC_CALLM || nop == BC_CALLMT) {
+                uint32_t dst = na + sh;
+                uint32_t nfixed = (nop == BC_CALLM) ? bc_c(nins) : bc_d(nins);
                 uint32_t k;
-                for (k = nfixed; k-- > 0; )
-                  rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, na + sh + k, na + k, 0), line);
-              }
-            } else if (nop == BC_TSETM) {
-              uint32_t idx0 = proto_knumtv(pt, bc_d(nins))->u32.lo;
-              uint32_t orig_tbl = na - 1;
-              uint32_t tbl = orig_tbl + sh;
-              if (idx0 >= 1 && ((idx0 - 1) % 50) == 0) {
+                for (k = nfixed; k >= 1; k--) {
+                  if (dst + k != na + LJ_FR2 + k)
+                    rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst + k, na + LJ_FR2 + k, 0), line);
+                }
+                if (sh > 0)
+                  rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst, na, 0), line);
+              } else if (nop == BC_RETM) {
+                uint32_t nfixed = bc_d(nins);
+                if (sh > 0 && nfixed > 0) {
+                  uint32_t k;
+                  for (k = nfixed; k-- > 0; )
+                    rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, na + sh + k, na + k, 0), line);
+                }
+              } else if (nop == BC_TSETM) {
+                uint32_t idx0 = proto_knumtv(pt, bc_d(nins))->u32.lo;
+                uint32_t orig_tbl = na - 1;
+                uint32_t tbl = orig_tbl + sh;
+                uint32_t rem = (idx0 >= 1) ? ((idx0 - 1u) % 50u) : 0u;
                 if (sh > 0)
                   rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, tbl, orig_tbl, 0), line);
-              } else {
-                rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, C.tmp0, orig_tbl, 0), line);
-                rev_emit(&C, L51_PACK_ABC(L51_OP_NEWTABLE, tbl, 0, 0), line);
+                if (rem > 0) {
+                  uint32_t base_idx = idx0 - rem;
+                  uint32_t i;
+                  for (i = 1; i <= rem; i++) {
+                    uint32_t rk = rev_rk_or_load(&C, rev_knum(&C, (lua_Number)(base_idx + i - 1u)),
+                                                 C.tmp0, line);
+                    rev_emit(&C, L51_PACK_ABC(L51_OP_GETTABLE, tbl + i, tbl, rk), line);
+                  }
+                }
               }
             }
+            cur = nxt;
           }
-          cur = nxt;
         }
       }
 
@@ -2213,41 +2413,14 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
         uint32_t idx0 = proto_knumtv(pt, d)->u32.lo;
         uint32_t orig_tbl = a - 1;
         uint32_t tbl = orig_tbl + sh;
-        if (idx0 >= 1 && ((idx0 - 1) % 50) == 0) {
-          uint32_t blk = ((idx0 - 1) / 50) + 1;
-          if (blk <= 511) {
-            rev_emit(&C, L51_PACK_ABC(L51_OP_SETLIST, tbl, 0, blk), line);
-          } else {
-            rev_emit(&C, L51_PACK_ABC(L51_OP_SETLIST, tbl, 0, 0), line);
-            rev_emit(&C, blk, line);
-          }
-          if (sh > 0) rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, orig_tbl, tbl, 0), line);
+        uint32_t blk = (idx0 >= 1) ? (((idx0 - 1u) / 50u) + 1u) : 1u;
+        if (blk <= 511) {
+          rev_emit(&C, L51_PACK_ABC(L51_OP_SETLIST, tbl, 0, blk), line);
         } else {
-          /* Pre-chain already saved orig_tbl -> C.tmp0 and put fresh table in tbl!
-          ** Emit SETLIST IMMEDIATELY to satisfy luaG_checkopenop!
-          */
-          uint32_t t_save = C.tmp0;
-          uint32_t lbase = C.tmp1;
-          uint32_t rval = lbase + 4;
-          uint32_t rdst = lbase + 5;
-          uint32_t k_one = rev_knum(&C, 1.0);
-          uint32_t k_off = rev_knum(&C, (lua_Number)idx0 - 1.0);
-          uint32_t p_prep, p_loop;
-          if (rdst + 1 > C.maxstack) C.maxstack = rdst + 1;
-          rev_emit(&C, L51_PACK_ABC(L51_OP_SETLIST, tbl, 0, 1), line);
-          rev_emit(&C, L51_PACK_ABx(L51_OP_LOADK, lbase, k_one), line);
-          rev_emit(&C, L51_PACK_ABC(L51_OP_LEN, lbase + 1, tbl, 0), line);
-          rev_emit(&C, L51_PACK_ABx(L51_OP_LOADK, lbase + 2, k_one), line);
-          p_prep = rev_emit(&C, L51_PACK_AsBx(L51_OP_FORPREP, lbase, 0), line);
-          rev_emit(&C, L51_PACK_ABC(L51_OP_GETTABLE, rval, tbl, lbase + 3), line);
-          rev_emit(&C, L51_PACK_ABx(L51_OP_LOADK, rdst, k_off), line);
-          rev_emit(&C, L51_PACK_ABC(L51_OP_ADD, rdst, rdst, lbase + 3), line);
-          rev_emit(&C, L51_PACK_ABC(L51_OP_SETTABLE, t_save, rdst, rval), line);
-          p_loop = rev_emit(&C, L51_PACK_AsBx(L51_OP_FORLOOP, lbase, 0), line);
-          C.code[p_prep] = L51_PACK_AsBx(L51_OP_FORPREP, lbase, (int32_t)p_loop - (int32_t)(p_prep + 1));
-          C.code[p_loop] = L51_PACK_AsBx(L51_OP_FORLOOP, lbase, (int32_t)(p_prep + 1) - (int32_t)(p_loop + 1));
-          rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, orig_tbl, t_save, 0), line);
+          rev_emit(&C, L51_PACK_ABC(L51_OP_SETLIST, tbl, 0, 0), line);
+          rev_emit(&C, blk, line);
         }
+        if (sh > 0) rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, orig_tbl, tbl, 0), line);
         break;
       }
       case BC_ADDVV: case BC_SUBVV: case BC_MULVV: case BC_DIVVV: case BC_MODVV:
@@ -2383,11 +2556,16 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       }
 
       case BC_CALL: {
-        uint32_t nargs = c - 1;
-        uint32_t k;
-        for (k = 1; k <= nargs; k++)
-          rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, a + k, a + LJ_FR2 + k, 0), line);
-        rev_emit(&C, L51_PACK_ABC(L51_OP_CALL, a, c, b), line);
+        if (mr_chain_head[pc]) {
+          /* Args & func were already aligned before the MULTRES chain head! */
+          rev_emit(&C, L51_PACK_ABC(L51_OP_CALL, a + rev_shift[pc], c, b), line);
+        } else {
+          uint32_t nargs = c - 1;
+          uint32_t k;
+          for (k = 1; k <= nargs; k++)
+            rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, a + k, a + LJ_FR2 + k, 0), line);
+          rev_emit(&C, L51_PACK_ABC(L51_OP_CALL, a, c, b), line);
+        }
         break;
       }
 
@@ -2425,7 +2603,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       }
 
       case BC_VARG:
-        rev_emit(&C, L51_PACK_ABC(L51_OP_VARARG, a, b, 0), line);
+        rev_emit(&C, L51_PACK_ABC(L51_OP_VARARG, a + rev_shift[pc], b, 0), line);
         break;
 
       case BC_RET0:

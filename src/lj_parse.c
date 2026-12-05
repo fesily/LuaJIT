@@ -199,18 +199,41 @@ LJ_STATIC_ASSERT((int)BC_MODVV-(int)BC_ADDVV == (int)OPR_MOD-(int)OPR_ADD);
 
 /* -- Error handling ------------------------------------------------------ */
 
+#ifdef STARVEJIT
+static void fs_cleanup_kpinned(LexState *ls)
+{
+  FuncState *fs;
+  for (fs = ls->fs; fs != NULL; fs = fs->prev) {
+    if (fs->kpinned) {
+      lj_mem_free(G(fs->L), fs->kpinned, fs->capkpinned * sizeof(*fs->kpinned));
+      fs->kpinned = NULL;
+      fs->nkpinned = fs->capkpinned = 0;
+    }
+  }
+}
+#endif
+
 LJ_NORET LJ_NOINLINE static void err_syntax(LexState *ls, ErrMsg em)
 {
+#ifdef STARVEJIT
+  fs_cleanup_kpinned(ls);
+#endif
   lj_lex_error(ls, ls->tok, em);
 }
 
 LJ_NORET LJ_NOINLINE static void err_token(LexState *ls, LexToken tok)
 {
+#ifdef STARVEJIT
+  fs_cleanup_kpinned(ls);
+#endif
   lj_lex_error(ls, ls->tok, LJ_ERR_XTOKEN, lj_lex_token2str(ls, tok));
 }
 
 LJ_NORET static void err_limit(FuncState *fs, uint32_t limit, const char *what)
 {
+#ifdef STARVEJIT
+  fs_cleanup_kpinned(fs->ls);
+#endif
   if (fs->minline == 0)
     lj_lex_error(fs->ls, 0, LJ_ERR_XLIMM, limit, what);
   else
