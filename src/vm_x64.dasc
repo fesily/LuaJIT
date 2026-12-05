@@ -4293,6 +4293,15 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |
     |  mov LFUNC:RB, [BASE-16]
     |3:
+#ifdef STARVEJIT
+    |  mov L:RB, SAVE_L
+    |  mov L:RB->base, BASE
+    |  mov L:CARG1, L:RB
+    |  mov CARG2, BASE
+    |  call extern sj_tailcall_record
+    |  mov BASE, L:RB->base
+    |  mov LFUNC:RB, [BASE-16]
+#endif
     |  cleartp LFUNC:RB
     |  mov NARGS:RDd, MULTRES
     |  cmp byte LFUNC:RB->ffid, 1	// (> FF_C) Calling a fast function?
@@ -4517,6 +4526,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  shl RAd, 3
     }
     |1:
+#ifdef STARVEJIT
+    |  mov L:TMPR, SAVE_L
+    |  mov ITYPEd, L:TMPR->sj_tc_len
+    |  test ITYPEd, ITYPEd
+    |  jnz >9
+    |8:
+#endif
     |  mov PC, [BASE-8]
     |  mov MULTRES, RDd			// Save nresults+1.
     |  test PCd, FRAME_TYPE		// Check frame type marker.
@@ -4580,6 +4596,22 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  add RA, RB
     }
     |  jmp <1
+#ifdef STARVEJIT
+    |9:
+    |  mov KBASE, BASE
+    |  sub KBASE, 8
+    |  sub KBASE, L:TMPR->stack
+    |  shr KBASE, 3
+    |  mov RB, L:TMPR->sj_tc
+    |4:
+    |  cmp dword [RB+ITYPE*8-8], KBASEd
+    |  jl >9
+    |  sub ITYPEd, 1
+    |  jnz <4
+    |9:
+    |  mov L:TMPR->sj_tc_len, ITYPEd
+    |  jmp <8
+#endif
     break;
 
   /* -- Loops and branches ------------------------------------------------ */

@@ -27,6 +27,11 @@ typedef struct lj_Debug {
 } lj_Debug;
 
 LJ_FUNC cTValue *lj_debug_frame(lua_State *L, int level, int *size);
+#ifdef STARVEJIT
+#define SJ_TAILCALL_CI	(-1)
+LJ_FUNCA void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base);
+LJ_FUNC cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail);
+#endif
 LJ_FUNC BCLine LJ_FASTCALL lj_debug_line(GCproto *pt, BCPos pc);
 LJ_FUNC const char *lj_debug_uvname(GCproto *pt, uint32_t idx);
 LJ_FUNC const char *lj_debug_uvnamev(cTValue *o, uint32_t idx, TValue **tvp,

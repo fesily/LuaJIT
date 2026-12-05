@@ -700,6 +700,13 @@ typedef struct global_State {
 #define hook_restore(g, h) \
   ((g)->hookmask = ((g)->hookmask & HOOK_EVENTMASK) | (h))
 
+#ifdef STARVEJIT
+typedef struct SJTailCall {
+  int32_t frame_slot;	/* (frame - stack) slot index of the surviving frame. */
+  int32_t count;	/* Number of tailcalls collapsed into this frame. */
+} SJTailCall;
+#endif
+
 /* Per-thread state object. */
 struct lua_State {
   GCHeader;
@@ -715,6 +722,11 @@ struct lua_State {
   GCRef env;		/* Thread environment (table of globals). */
   void *cframe;		/* End of C stack frame chain. */
   MSize stacksize;	/* True stack size (incl. LJ_STACK_EXTRA). */
+#ifdef STARVEJIT
+  SJTailCall *sj_tc;	/* Active tail-call counters per stack frame. */
+  uint32_t sj_tc_len;	/* Number of active tail-call entries. */
+  uint32_t sj_tc_cap;	/* Capacity of sj_tc array. */
+#endif
 };
 
 #define G(L)			(mref(L->glref, global_State))

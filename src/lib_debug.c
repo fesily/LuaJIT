@@ -18,6 +18,9 @@
 #include "lj_err.h"
 #include "lj_debug.h"
 #include "lj_lib.h"
+#if defined(STARVEJIT) && LJ_HASJIT
+#include "lj_trace.h"
+#endif
 
 /* ------------------------------------------------------------------------ */
 
@@ -337,6 +340,10 @@ LJLIB_CF(debug_sethook)
   (L->top++)->u64 = KEY_HOOK;
   lua_pushvalue(L, arg+1);
   lua_rawset(L, LUA_REGISTRYINDEX);
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (mask != 0 && !(G(L)->hookmask & HOOK_EVENTMASK))
+    lj_trace_flushall(L);
+#endif
   lua_sethook(L, func, mask, count);
   return 0;
 }
