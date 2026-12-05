@@ -890,6 +890,21 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
     J->base[func+1] = TREF_FRAME;
   memmove(&J->base[-1-LJ_FR2], &J->base[func], sizeof(TRef)*(J->maxslot+1+LJ_FR2));
   /* Note: the new TREF_FRAME is now at J->base[-1] (even for slot #0). */
+#ifdef STARVEJIT
+  if (isluafunc(J->fn) && J->baseslot <= 255) {
+    uint8_t rslot = (uint8_t)J->baseslot;
+    while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] > rslot)
+      J->sj_tc_rec_len--;
+    if (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] == rslot) {
+      if (J->sj_tc_rec_cnt[J->sj_tc_rec_len - 1] < 255)
+        J->sj_tc_rec_cnt[J->sj_tc_rec_len - 1]++;
+    } else if (J->sj_tc_rec_len < 8) {
+      J->sj_tc_rec_slot[J->sj_tc_rec_len] = rslot;
+      J->sj_tc_rec_cnt[J->sj_tc_rec_len] = 1;
+      J->sj_tc_rec_len++;
+    }
+  }
+#endif
   /* Tailcalls can form a loop, so count towards the loop unroll limit. */
   if (++J->tailcalled > J->loopunroll)
     lj_trace_err(J, LJ_TRERR_LUNROLL);
@@ -984,6 +999,10 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     for (i = 0; i < nresults; i++)  /* Adjust results. */
       J->base[i-1-LJ_FR2] = i < gotresults ? J->base[rbase+i] : TREF_NIL;
     J->maxslot = cbase+(BCReg)nresults;
+#ifdef STARVEJIT
+    while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] >= J->baseslot)
+      J->sj_tc_rec_len--;
+#endif
     if (J->framedepth > 0) {  /* Return to a frame that is part of the trace. */
       J->framedepth--;
       lj_assertJ(J->baseslot > cbase+1+LJ_FR2, "bad baseslot for return");

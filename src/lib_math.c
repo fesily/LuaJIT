@@ -144,16 +144,17 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
     setnumV(L->top++, d);
     return 1;
   case 1: {
-    int32_t u = lj_lib_checkint(L, 1);
+    int32_t u = (int32_t)(int64_t)lj_lib_checknum(L, 1);
     luaL_argcheck(L, 1 <= u, 1, "interval is empty");
     setnumV(L->top++, lj_vm_floor(d * (double)u) + 1.0);
     return 1;
   }
   case 2: {
-    int32_t l = lj_lib_checkint(L, 1);
-    int32_t u = lj_lib_checkint(L, 2);
+    int32_t l = (int32_t)(int64_t)lj_lib_checknum(L, 1);
+    int32_t u = (int32_t)(int64_t)lj_lib_checknum(L, 2);
+    int32_t span = (int32_t)((uint32_t)u - (uint32_t)l + 1u);
     luaL_argcheck(L, l <= u, 2, "interval is empty");
-    setnumV(L->top++, lj_vm_floor(d * (double)(u - l + 1)) + (double)l);
+    setnumV(L->top++, lj_vm_floor(d * (double)span) + (double)l);
     return 1;
   }
   default:
@@ -213,7 +214,7 @@ LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
 #ifdef STARVEJIT
-  sj_prng_seed((unsigned int)lj_lib_checkint(L, 1));
+  sj_prng_seed((unsigned int)(int64_t)lj_lib_checknum(L, 1));
   return 0;
 #else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));

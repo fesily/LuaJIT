@@ -98,6 +98,13 @@ LJ_DATADEF const char *lj_err_allmsg =
 LJ_NOINLINE static void unwindstack(lua_State *L, TValue *top)
 {
   lj_func_closeuv(L, top);
+#ifdef STARVEJIT
+  if (L->sj_tc_len > 0) {
+    int32_t slot = (int32_t)(top - tvref(L->stack));
+    while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
+      L->sj_tc_len--;
+  }
+#endif
   if (top < L->top-1) {
     copyTV(L, top, L->top-1);
     L->top = top+1;

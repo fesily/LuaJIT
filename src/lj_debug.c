@@ -14,6 +14,9 @@
 #include "lj_state.h"
 #include "lj_frame.h"
 #include "lj_bc.h"
+#ifdef STARVEJIT
+#include "lj_ff.h"
+#endif
 #include "lj_strfmt.h"
 #if LJ_HASJIT
 #include "lj_jit.h"
@@ -45,9 +48,25 @@ void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
 
 void LJ_FASTCALL sj_tailcall_pop(lua_State *L, TValue *base)
 {
-  int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
-  while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
-    L->sj_tc_len--;
+  /* Preserve active tail-call frames across stack-inspecting / reentrant fast
+  ** and C functions (which return via vm_returnc or error unwind, where sj_tc
+  ** is pruned cleanly afterwards). Only leaf inline-ASM fast functions that
+  ** return directly via ins_next need eager popping here.
+  */
+  cTValue *fnv = base - 1 - LJ_FR2;
+  if (tvisfunc(fnv)) {
+    uint8_t ffid = funcV(fnv)->c.ffid;
+    if (ffid == FF_pcall || ffid == FF_xpcall || ffid == FF_error ||
+        ffid == FF_getfenv || ffid == FF_setfenv || ffid == FF_assert ||
+        ffid == FF_coroutine_resume || ffid == FF_coroutine_wrap_aux ||
+        (ffid >= FF_debug_getregistry && ffid <= FF_debug_traceback))
+      return;
+  }
+  {
+    int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
+    while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
+      L->sj_tc_len--;
+  }
 }
 
 static int32_t sj_tailcall_count(lua_State *L, cTValue *frame)

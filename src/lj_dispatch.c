@@ -342,12 +342,20 @@ LUA_API void LUAJIT_VERSION_SYM(void)
 LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
 {
   global_State *g = G(L);
+#if defined(STARVEJIT) && LJ_HASJIT
+  uint8_t oldmask = g->hookmask;
+#endif
   mask &= HOOK_EVENTMASK;
   if (func == NULL || mask == 0) { mask = 0; func = NULL; }  /* Consistency. */
   g->hookf = func;
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (mask != 0 && !(oldmask & HOOK_EVENTMASK) &&
+      !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
+    lj_trace_flushall(L);
+#endif
   lj_dispatch_update(g, 0);
   return 1;
 }

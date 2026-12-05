@@ -229,6 +229,12 @@ static void loop_subst_snap(jit_State *J, SnapShot *osnap,
   snap->nslots = nslots;
   snap->topslot = osnap->topslot;
   snap->count = 0;
+#ifdef STARVEJIT
+  snap->sj_tc_slot[0] = osnap->sj_tc_slot[0];
+  snap->sj_tc_slot[1] = osnap->sj_tc_slot[1];
+  snap->sj_tc_cnt[0] = osnap->sj_tc_cnt[0];
+  snap->sj_tc_cnt[1] = osnap->sj_tc_cnt[1];
+#endif
   nmap = &J->cur.snapmap[nmapofs];
   /* Substitute snapshot slots. */
   on = ln = nn = 0;

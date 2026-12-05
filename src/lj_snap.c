@@ -21,6 +21,9 @@
 #include "lj_trace.h"
 #include "lj_snap.h"
 #include "lj_target.h"
+#ifdef STARVEJIT
+#include "lj_debug.h"
+#endif
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #include "lj_cdata.h"
@@ -174,6 +177,18 @@ static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
   snap->mcofs = 0;
   snap->nslots = (uint8_t)nslots;
   snap->count = 0;
+#ifdef STARVEJIT
+  snap->sj_tc_slot[0] = snap->sj_tc_slot[1] = 0;
+  snap->sj_tc_cnt[0] = snap->sj_tc_cnt[1] = 0;
+  if (J->sj_tc_rec_len > 0) {
+    int start = J->sj_tc_rec_len > 2 ? (int)J->sj_tc_rec_len - 2 : 0;
+    int dst = 0, idx;
+    for (idx = start; idx < (int)J->sj_tc_rec_len; idx++, dst++) {
+      snap->sj_tc_slot[dst] = J->sj_tc_rec_slot[idx];
+      snap->sj_tc_cnt[dst] = J->sj_tc_rec_cnt[idx];
+    }
+  }
+#endif
   J->cur.nsnapmap = (uint32_t)(nsnapmap + nent);
 }
 
@@ -513,6 +528,17 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
   BloomFilter seen = 0;
   int pass23 = 0;
   J->framedepth = 0;
+#ifdef STARVEJIT
+  J->sj_tc_rec_len = 0;
+  {
+    int k;
+    for (k = 0; k < 2 && snap->sj_tc_cnt[k] != 0; k++) {
+      J->sj_tc_rec_slot[J->sj_tc_rec_len] = snap->sj_tc_slot[k];
+      J->sj_tc_rec_cnt[J->sj_tc_rec_len] = snap->sj_tc_cnt[k];
+      J->sj_tc_rec_len++;
+    }
+  }
+#endif
   /* Emit IR for slots inherited from parent snapshot. */
   for (n = 0; n < nent; n++) {
     SnapEntry sn = map[n];
@@ -1015,6 +1041,17 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   }
 #if LJ_FR2
   L->base += (map[nent+LJ_BE] & 0xff);
+#endif
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(snap->sj_tc_cnt[0] != 0)) {
+    int k;
+    for (k = 0; k < 2 && snap->sj_tc_cnt[k] != 0; k++) {
+      TValue *tc_base = frame + snap->sj_tc_slot[k];
+      uint32_t c;
+      for (c = 0; c < snap->sj_tc_cnt[k]; c++)
+        sj_tailcall_record(L, tc_base);
+    }
+  }
 #endif
   lj_assertJ(map + nent == flinks, "inconsistent frames in snapshot");
 

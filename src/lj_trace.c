@@ -470,6 +470,9 @@ static void trace_start(jit_State *J)
   lj_resetsplit(J);
   J->retryrec = 0;
   J->ktrace = 0;
+#ifdef STARVEJIT
+  J->sj_tc_rec_len = 0;
+#endif
   setgcref(J->cur.startpt, obj2gco(J->pt));
 
   lj_vmevent_send_(J2G(J), TRACE,

@@ -740,24 +740,38 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
     TRef tr1 = lj_ir_tonum(J, J->base[0]);
     if (J->base[1]) {
       TRef tr2 = lj_ir_tonum(J, J->base[1]);
+      TRef trspan;
       if (J->base[2]) lj_trace_err(J, LJ_TRERR_NYIFFU);
-      if (!tvisnumber(&rd->argv[0]) || !tvisnumber(&rd->argv[1]) ||
-          lj_num2int(numberVnum(&rd->argv[0])) > lj_num2int(numberVnum(&rd->argv[1])))
+      if (!tvisnumber(&rd->argv[0]) || !tvisnumber(&rd->argv[1]))
         lj_trace_err(J, LJ_TRERR_NYIFFU);
+      {
+        lua_Number nl = numberVnum(&rd->argv[0]);
+        lua_Number nu = numberVnum(&rd->argv[1]);
+        int64_t il = (int64_t)nl, iu = (int64_t)nu;
+        if (il < -2147483648LL || il > 2147483647LL ||
+            iu < -2147483648LL || iu > 2147483647LL ||
+            il > iu || (iu - il + 1LL) > 2147483647LL)
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+      }
       tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
       tr2 = emitir(IRTI(IR_CONV), tr2, IRCONV_INT_NUM);
       emitir(IRTGI(IR_LE), tr1, tr2);
+      trspan = emitir(IRTGI(IR_SUBOV), tr2, tr1);
+      trspan = emitir(IRTGI(IR_ADDOV), trspan, lj_ir_kint(J, 1));
       tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
-      tr2 = emitir(IRTN(IR_CONV), tr2, IRCONV_NUM_INT);
+      trspan = emitir(IRTN(IR_CONV), trspan, IRCONV_NUM_INT);
       tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
-      tr2 = emitir(IRTN(IR_SUB), tr2, tr1);
-      tr2 = emitir(IRTN(IR_ADD), tr2, one);
-      tr = emitir(IRTN(IR_MUL), tr, tr2);
+      tr = emitir(IRTN(IR_MUL), tr, trspan);
       tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
       tr = emitir(IRTN(IR_ADD), tr, tr1);
     } else {
-      if (!tvisnumber(&rd->argv[0]) || lj_num2int(numberVnum(&rd->argv[0])) < 1)
+      if (!tvisnumber(&rd->argv[0]))
         lj_trace_err(J, LJ_TRERR_NYIFFU);
+      {
+        int64_t iu = (int64_t)numberVnum(&rd->argv[0]);
+        if (iu < 1 || iu > 2147483647LL)
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+      }
       tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
       emitir(IRTGI(IR_GE), tr1, lj_ir_kint(J, 1));
       tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);

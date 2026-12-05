@@ -185,6 +185,10 @@ typedef struct SnapShot {
   uint8_t topslot;	/* Maximum frame extent. */
   uint8_t nent;		/* Number of compressed entries. */
   uint8_t count;	/* Count of taken exits for this snapshot. */
+#ifdef STARVEJIT
+  uint8_t sj_tc_slot[2]; /* Relative baseslots with recorded tail calls. */
+  uint8_t sj_tc_cnt[2];  /* Tail call count at each recorded baseslot. */
+#endif
 } SnapShot;
 
 #define SNAPCOUNT_DONE	255	/* Already compiled and linked a side trace. */
@@ -445,6 +449,11 @@ typedef struct jit_State {
   int32_t tailcalled;	/* Number of successive tailcalls. */
   int32_t framedepth;	/* Current frame depth. */
   int32_t retdepth;	/* Return frame depth (count of RETF). */
+#ifdef STARVEJIT
+  uint8_t sj_tc_rec_slot[8]; /* Active tail-call baseslots during recording. */
+  uint8_t sj_tc_rec_cnt[8];  /* Active tail-call counts during recording. */
+  uint8_t sj_tc_rec_len;     /* Number of active tail-call entries. */
+#endif
 
 #if LJ_K32__USED
   uint32_t k32[LJ_K32__MAX];  /* Common 4 byte constants used by backends. */
