@@ -411,6 +411,25 @@ static void build_subroutines(BuildCtx *ctx)
   |  add RDd, 1				// RD = nresults+1
   |  jz ->vm_unwind_yield
   |  mov MULTRES, RDd
+#ifdef STARVEJIT
+  |  mov L:TMPR, SAVE_L
+  |  mov ITYPEd, L:TMPR->sj_tc_len
+  |  test ITYPEd, ITYPEd
+  |  jz >8
+  |  mov KBASE, BASE
+  |  sub KBASE, 8
+  |  sub KBASE, L:TMPR->stack
+  |  shr KBASE, 3
+  |  mov RB, L:TMPR->sj_tc
+  |9:
+  |  cmp dword [RB+ITYPE*8-8], KBASEd
+  |  jl >7
+  |  sub ITYPEd, 1
+  |  jnz <9
+  |7:
+  |  mov L:TMPR->sj_tc_len, ITYPEd
+  |8:
+#endif
   |  test PC, FRAME_TYPE
   |  jz ->BC_RET_Z			// Handle regular return to Lua.
   |
@@ -4293,6 +4312,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |
     |  mov LFUNC:RB, [BASE-16]
     |3:
+    |  cleartp LFUNC:RB
+    |  cmp byte LFUNC:RB->ffid, 1	// (> FF_C) Calling a fast function?
+    |  ja >5
 #ifdef STARVEJIT
     |  mov L:RB, SAVE_L
     |  mov L:RB->base, BASE
@@ -4301,15 +4323,28 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  call extern sj_tailcall_record
     |  mov BASE, L:RB->base
     |  mov LFUNC:RB, [BASE-16]
-#endif
     |  cleartp LFUNC:RB
+#endif
     |  mov NARGS:RDd, MULTRES
-    |  cmp byte LFUNC:RB->ffid, 1	// (> FF_C) Calling a fast function?
-    |  ja >5
     |4:
     |  ins_callt
     |
     |5:  // Tailcall to a fast function.
+#ifdef STARVEJIT
+    |  mov L:TMPR, SAVE_L
+    |  cmp dword L:TMPR->sj_tc_len, 0
+    |  je >6
+    |  mov L:RB, L:TMPR
+    |  mov L:RB->base, BASE
+    |  mov L:CARG1, L:RB
+    |  mov CARG2, BASE
+    |  call extern sj_tailcall_pop
+    |  mov BASE, L:RB->base
+    |  mov LFUNC:RB, [BASE-16]
+    |  cleartp LFUNC:RB
+    |6:
+#endif
+    |  mov NARGS:RDd, MULTRES
     |  test PCd, FRAME_TYPE		// Lua frame below?
     |  jnz <4
     |  movzx RAd, PC_RA

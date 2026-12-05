@@ -651,6 +651,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   int32_t *for_pair = NULL;
   uint8_t *mr_shift = NULL;
   int32_t *mr_prod_reg = NULL;
+  uint8_t *mr_chain_head = NULL;
+  uint8_t *mr_chain_member = NULL;
   uint32_t max_shift = 0;
   uint32_t max_reg = p->maxstacksize;
   GCproto *pt;
@@ -667,8 +669,12 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   for_pair = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
   mr_shift = (uint8_t *)calloc(p->sizecode + 1, 1);
   mr_prod_reg = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
-  if (!T.pcmap || !is_jtarget || !for_pair || !mr_shift || !mr_prod_reg) {
+  mr_chain_head = (uint8_t *)calloc(p->sizecode + 1, 1);
+  mr_chain_member = (uint8_t *)calloc(p->sizecode + 1, 1);
+  if (!T.pcmap || !is_jtarget || !for_pair || !mr_shift || !mr_prod_reg ||
+      !mr_chain_head || !mr_chain_member) {
     free(is_jtarget); free(for_pair); free(mr_shift); free(mr_prod_reg);
+    free(mr_chain_head); free(mr_chain_member);
     tr_error(&T, "out of memory");
   }
   for (pc51 = 0; pc51 <= p->sizecode; pc51++) {
@@ -780,7 +786,11 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     }
     (void)cur_mr_pc;
 
-    /* Backward pass: propagate +1 shift through CALL/TAILCALL B==0 chains. */
+    /* Backward pass: propagate +1 shift through CALL/TAILCALL B==0 chains,
+    ** and mark MULTRES chains so all fixed-arg MOVEs are emitted BEFORE the
+    ** chain head (preserving LuaJIT's invariant that a MULTRES producer is
+    ** immediately followed by its consumer with zero intervening instructions).
+    */
     for (pc51 = p->sizecode; pc51-- > 1; ) {
       uint32_t ins = p->code[pc51];
       uint32_t op = L51_GET_OP(ins);
@@ -793,8 +803,14 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
           uint8_t s = (uint8_t)(mr_shift[pc51] + 1);
           mr_shift[pc51 - 1] = s;
           if (s > max_shift) max_shift = s;
+          mr_chain_member[pc51 - 1] = 1;
+          mr_chain_member[pc51] = 1;
         }
       }
+    }
+    for (pc51 = 0; pc51 < p->sizecode; pc51++) {
+      if (mr_chain_member[pc51] && (pc51 == 0 || !mr_chain_member[pc51 - 1]))
+        mr_chain_head[pc51] = 1;
     }
   }
 
@@ -1115,6 +1131,30 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
           tr_emit(&T, BCINS_AD(BC_MOV, dst + LJ_FR2 + k, a + k), line);
         if (sh > 0)
           tr_emit(&T, BCINS_AD(BC_MOV, dst, a), line);
+        /* If this CALL is the head of a MULTRES chain, pre-align all outer
+        ** CALLM/CALLMT fixed args NOW (before BC_CALL) so BC_CALL is
+        ** immediately followed by BC_CALLM with zero intervening MOVEs!
+        */
+        if (mr_chain_head[pc51]) {
+          uint32_t cur = pc51 + 1;
+          while (cur < p->sizecode && mr_chain_member[cur]) {
+            uint32_t cins = p->code[cur];
+            uint32_t cop = L51_GET_OP(cins);
+            if ((cop == L51_OP_CALL || cop == L51_OP_TAILCALL) && L51_GET_B(cins) == 0) {
+              uint32_t ca = L51_GET_A(cins);
+              uint32_t csh = mr_shift[cur];
+              uint32_t cdst = ca + csh;
+              int32_t cm = mr_prod_reg[cur];
+              uint32_t cnfixed = (cm > (int32_t)ca) ? (uint32_t)(cm - (int32_t)ca - 1) : 0u;
+              uint32_t ck;
+              for (ck = cnfixed; ck >= 1; ck--)
+                tr_emit(&T, BCINS_AD(BC_MOV, cdst + LJ_FR2 + ck, ca + ck), line);
+              if (csh > 0)
+                tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
+            }
+            cur++;
+          }
+        }
         if (is_tail) {
           if (p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
           tr_emit(&T, BCINS_AD(BC_CALLT, dst, b), line);
@@ -1125,11 +1165,13 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         /* B == 0: MULTRES arguments starting at M = mr_prod_reg[pc51]. */
         int32_t m = mr_prod_reg[pc51];
         uint32_t nfixed = (m > (int32_t)a) ? (uint32_t)(m - (int32_t)a - 1) : 0u;
-        uint32_t k;
-        for (k = nfixed; k >= 1; k--)
-          tr_emit(&T, BCINS_AD(BC_MOV, dst + LJ_FR2 + k, a + k), line);
-        if (sh > 0)
-          tr_emit(&T, BCINS_AD(BC_MOV, dst, a), line);
+        if (!mr_chain_member[pc51]) {
+          uint32_t k;
+          for (k = nfixed; k >= 1; k--)
+            tr_emit(&T, BCINS_AD(BC_MOV, dst + LJ_FR2 + k, a + k), line);
+          if (sh > 0)
+            tr_emit(&T, BCINS_AD(BC_MOV, dst, a), line);
+        }
         if (is_tail) {
           if (p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
           tr_emit(&T, BCINS_AD(BC_CALLMT, dst, nfixed), line);
@@ -1322,6 +1364,26 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
 
     case L51_OP_VARARG: {
       uint32_t sh = mr_shift[pc51];
+      if (mr_chain_head[pc51]) {
+        uint32_t cur = pc51 + 1;
+        while (cur < p->sizecode && mr_chain_member[cur]) {
+          uint32_t cins = p->code[cur];
+          uint32_t cop = L51_GET_OP(cins);
+          if ((cop == L51_OP_CALL || cop == L51_OP_TAILCALL) && L51_GET_B(cins) == 0) {
+            uint32_t ca = L51_GET_A(cins);
+            uint32_t csh = mr_shift[cur];
+            uint32_t cdst = ca + csh;
+            int32_t cm = mr_prod_reg[cur];
+            uint32_t cnfixed = (cm > (int32_t)ca) ? (uint32_t)(cm - (int32_t)ca - 1) : 0u;
+            uint32_t ck;
+            for (ck = cnfixed; ck >= 1; ck--)
+              tr_emit(&T, BCINS_AD(BC_MOV, cdst + LJ_FR2 + ck, ca + ck), line);
+            if (csh > 0)
+              tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
+          }
+          cur++;
+        }
+      }
       tr_emit(&T, BCINS_ABC(BC_VARG, a + sh, b, p->numparams), line);
       break;
     }
@@ -1385,13 +1447,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     int has_dbg = (p->sizelineinfo > 0 || p->sizelocvars > 0 || p->sizeupvalues > 0);
 
     for (i = 1; i < sizebc; i++) {
-      if (T.bcline[i] > 0 && (firstline == 0 || T.bcline[i] < firstline))
+      if (firstline > 0 && T.bcline[i] > 0 && T.bcline[i] < firstline)
         firstline = T.bcline[i];
       if (T.bcline[i] > maxline)
         maxline = T.bcline[i];
     }
     if (p->lastlinedefined > maxline) maxline = p->lastlinedefined;
     numline = (maxline >= firstline) ? (maxline - firstline) : 0;
+    /* In LuaJIT, main chunks are identified by (firstline == 0 && numline > 0). */
+    if (firstline == 0 && numline == 0) numline = 1;
 
     lj_buf_init(T.L, &sb);
     /* Build uvinfo + varinfo buffer. */
@@ -1534,6 +1598,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   free(for_pair);
   free(mr_shift);
   free(mr_prod_reg);
+  free(mr_chain_head);
+  free(mr_chain_member);
   tr_free(&T);
   return pt;
 }

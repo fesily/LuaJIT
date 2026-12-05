@@ -30,6 +30,7 @@ LJ_FUNC cTValue *lj_debug_frame(lua_State *L, int level, int *size);
 #ifdef STARVEJIT
 #define SJ_TAILCALL_CI	(-1)
 LJ_FUNCA void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base);
+LJ_FUNCA void LJ_FASTCALL sj_tailcall_pop(lua_State *L, TValue *base);
 LJ_FUNC cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail);
 #endif
 LJ_FUNC BCLine LJ_FASTCALL lj_debug_line(GCproto *pt, BCPos pc);

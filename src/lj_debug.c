@@ -43,6 +43,13 @@ void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
   L->sj_tc_len++;
 }
 
+void LJ_FASTCALL sj_tailcall_pop(lua_State *L, TValue *base)
+{
+  int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
+  while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
+    L->sj_tc_len--;
+}
+
 static int32_t sj_tailcall_count(lua_State *L, cTValue *frame)
 {
   int32_t slot, i;
