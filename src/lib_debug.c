@@ -18,9 +18,6 @@
 #include "lj_err.h"
 #include "lj_debug.h"
 #include "lj_lib.h"
-#if defined(STARVEJIT) && LJ_HASJIT
-#include "lj_trace.h"
-#endif
 
 /* ------------------------------------------------------------------------ */
 
@@ -295,31 +292,107 @@ LJLIB_CF(debug_setuservalue)
 
 #ifdef STARVEJIT
 static const char SJ_KEY_HOOK = 'h';
+static const char SJ_KEY_HOOKMETA = 'm';
+static const char SJ_KEY_HOOKREM = 'r';
 
-static void gethooktable(lua_State *L)
+static lua_Number sj_pack_hookmeta(int mask, int count)
 {
-  lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
+  uint64_t u = ((uint64_t)(uint32_t)(int32_t)count << 4) |
+               (uint64_t)(mask & 0xf);
+  return (lua_Number)u;
+}
+
+static int sj_unpack_mask(lua_Number mv)
+{
+  return (int)((uint64_t)mv & 0xf);
+}
+
+static int sj_unpack_count(lua_Number mv)
+{
+  return (int)(int32_t)((uint64_t)mv >> 4);
+}
+
+static void gethooktable_key(lua_State *L, const void *key)
+{
+  lua_pushlightuserdata(L, (void *)key);
   lua_rawget(L, LUA_REGISTRYINDEX);
   if (!lua_istable(L, -1)) {
     lua_pop(L, 1);
     lua_createtable(L, 0, 1);
-    lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
+    lua_pushlightuserdata(L, (void *)key);
     lua_pushvalue(L, -2);
     lua_rawset(L, LUA_REGISTRYINDEX);
   }
+}
+
+static void resetregtable_key(lua_State *L, const void *key)
+{
+  lua_pushlightuserdata(L, (void *)key);
+  lua_createtable(L, 0, 1);
+  lua_rawset(L, LUA_REGISTRYINDEX);
 }
 
 static void hookf(lua_State *L, lua_Debug *ar)
 {
   static const char *const hooknames[] =
     {"call", "return", "line", "count", "tail return"};
+  static const int eventmask[] = {
+    LUA_MASKCALL, LUA_MASKRET, LUA_MASKLINE, LUA_MASKCOUNT, LUA_MASKRET
+  };
+  int ev = (int)ar->event;
+  int evbit = (ev >= 0 && ev <= 4) ? eventmask[ev] : 0;
+  /* Filter against this thread's own hook mask & count BEFORE pushing the
+  ** Lua 5.1 hook table, so debug.getlocal() sees the exact PUC-Rio layout. */
+  lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOKMETA);
+  lua_rawget(L, LUA_REGISTRYINDEX);
+  if (lua_istable(L, -1)) {
+    lua_pushlightuserdata(L, L);
+    lua_rawget(L, -2);
+    if (lua_isnumber(L, -1)) {
+      lua_Number mv = lua_tonumber(L, -1);
+      int tmask = sj_unpack_mask(mv);
+      int tcount = sj_unpack_count(mv);
+      lua_pop(L, 2);  /* pop meta value and meta table */
+      if (!(tmask & evbit))
+        return;
+      if (evbit == LUA_MASKCOUNT && tcount > 1 && G(L)->hookcstart == 1) {
+        int rem;
+        lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOKREM);
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        if (lua_istable(L, -1)) {
+          lua_pushlightuserdata(L, L);
+          lua_rawget(L, -2);
+          rem = lua_isnumber(L, -1) ? (int)lua_tointeger(L, -1) : tcount;
+          lua_pop(L, 1);
+          if (--rem > 0) {
+            lua_pushlightuserdata(L, L);
+            lua_pushinteger(L, rem);
+            lua_rawset(L, -3);
+            lua_pop(L, 1);
+            return;
+          }
+          lua_pushlightuserdata(L, L);
+          lua_pushinteger(L, tcount);
+          lua_rawset(L, -3);
+        }
+        lua_pop(L, 1);
+      }
+    } else {
+      lua_pop(L, 2);
+      return;
+    }
+  } else {
+    lua_pop(L, 1);
+    return;
+  }
+  /* Push PUC-Rio Lua 5.1 registry hook table below hook_fn on the stack. */
   lua_pushlightuserdata(L, (void *)&SJ_KEY_HOOK);
   lua_rawget(L, LUA_REGISTRYINDEX);
   if (lua_istable(L, -1)) {
     lua_pushlightuserdata(L, L);
     lua_rawget(L, -2);
     if (lua_isfunction(L, -1)) {
-      lua_pushstring(L, hooknames[(int)ar->event]);
+      lua_pushstring(L, hooknames[ev]);
       if (ar->currentline >= 0)
         lua_pushinteger(L, ar->currentline);
       else lua_pushnil(L);
@@ -386,28 +459,69 @@ LJLIB_CF(debug_sethook)
     func = hookf; mask = makemask(smask, count);
   }
 #ifdef STARVEJIT
-  gethooktable(L);
-  lua_pushlightuserdata(L, L1);
-  lua_pushvalue(L, arg+1);
-  lua_rawset(L, -3);  /* set new hook */
-  if (func == NULL && lua_gethook(L1) == hookf) {
-    /* Only turn off global hook dispatch if no other thread still has a hook. */
-    int has_other = 0;
-    lua_pushnil(L);
-    if (lua_next(L, -2) != 0) {
-      has_other = 1;
-      lua_pop(L, 2);
+  {
+    int union_mask = 0;
+    int count_threads = 0;
+    int single_count = 0;
+    int multi_count = 0;
+
+    /* If hooks were previously disabled or replaced externally via C API,
+    ** clear any stale per-thread mask/rem entries before recording L1. */
+    if (lua_gethook(L1) != hookf) {
+      resetregtable_key(L, &SJ_KEY_HOOKMETA);
+      resetregtable_key(L, &SJ_KEY_HOOKREM);
     }
-    lua_pop(L, 1);  /* remove hook table */
-    if (!has_other)
+
+    gethooktable_key(L, &SJ_KEY_HOOK);
+    lua_pushlightuserdata(L, L1);
+    lua_pushvalue(L, arg+1);
+    lua_rawset(L, -3);  /* set new hook */
+    lua_pop(L, 1);      /* remove hook table */
+
+    gethooktable_key(L, &SJ_KEY_HOOKMETA);
+    lua_pushlightuserdata(L, L1);
+    if (func == NULL)
+      lua_pushnil(L);
+    else
+      lua_pushnumber(L, sj_pack_hookmeta(mask, count));
+    lua_rawset(L, -3);
+
+    gethooktable_key(L, &SJ_KEY_HOOKREM);
+    lua_pushlightuserdata(L, L1);
+    if (func != NULL && (mask & LUA_MASKCOUNT) && count > 0)
+      lua_pushinteger(L, count);
+    else
+      lua_pushnil(L);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);  /* pop hookrem table; hookmeta table is now at -1 */
+
+    /* Recompute union of active per-thread masks and count cadence. */
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0) {
+      if (lua_isnumber(L, -1)) {
+        lua_Number mv = lua_tonumber(L, -1);
+        int tm = sj_unpack_mask(mv);
+        int tc = sj_unpack_count(mv);
+        union_mask |= tm;
+        if ((tm & LUA_MASKCOUNT) && tc > 0) {
+          if (count_threads == 0)
+            single_count = tc;
+          else if (tc != single_count)
+            multi_count = 1;
+          count_threads++;
+        }
+      }
+      lua_pop(L, 1);  /* pop value, keep key for next */
+    }
+    lua_pop(L, 1);  /* remove hookmeta table */
+
+    if (union_mask == 0) {
       lua_sethook(L1, NULL, 0, 0);
-  } else {
-    lua_pop(L, 1);  /* remove hook table */
-#if LJ_HASJIT
-    if (mask != 0 && !(G(L1)->hookmask & HOOK_EVENTMASK))
-      lj_trace_flushall(L1);
-#endif
-    lua_sethook(L1, func, mask, count);
+    } else {
+      int gcount = (union_mask & LUA_MASKCOUNT) ?
+                   (multi_count ? 1 : single_count) : 0;
+      lua_sethook(L1, hookf, union_mask, gcount);
+    }
   }
 #else
   UNUSED(L1);
@@ -432,17 +546,31 @@ LJLIB_CF(debug_gethook)
     lua_pushstring(L, unmakemask(mask, buff));
     lua_pushinteger(L, lua_gethookcount(L1));
   } else {
-    gethooktable(L);
+    int tmask = 0, tcount = 0;
+    gethooktable_key(L, &SJ_KEY_HOOK);
     lua_pushlightuserdata(L, L1);
     lua_rawget(L, -2);   /* get hook */
     lua_remove(L, -2);   /* remove hook table */
-    if (lua_isnil(L, -1)) {
-      lua_pushliteral(L, "");
-      lua_pushinteger(L, 0);
-    } else {
-      lua_pushstring(L, unmakemask(mask, buff));
-      lua_pushinteger(L, lua_gethookcount(L1));
+    if (!lua_isnil(L, -1)) {
+      gethooktable_key(L, &SJ_KEY_HOOKMETA);
+      lua_pushlightuserdata(L, L1);
+      lua_rawget(L, -2);
+      if (lua_isnumber(L, -1)) {
+        lua_Number mv = lua_tonumber(L, -1);
+        int sm = sj_unpack_mask(mv);
+        int sc = sj_unpack_count(mv);
+        if (hook == hookf) {
+          tmask = sm;
+          tcount = sc;
+        } else if (sm == 0) {
+          tmask = 0;
+          tcount = sc;
+        }
+      }
+      lua_pop(L, 2);  /* pop meta value and meta table */
     }
+    lua_pushstring(L, unmakemask(tmask, buff));
+    lua_pushinteger(L, tcount);
   }
   return 3;
 #else

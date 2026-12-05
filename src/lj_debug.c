@@ -825,7 +825,9 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
   if (msg) lua_pushfstring(L, "%s\n", msg);
   lua_pushliteral(L, "stack traceback:");
   while (lua_getstack(L1, level++, &ar)) {
+#ifndef STARVEJIT
     GCfunc *fn;
+#endif
     if (level > lim) {
       if (!lua_getstack(L1, level + TRACEBACK_LEVELS2, &ar)) {
 	level--;
@@ -837,21 +839,23 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
       lim = 2147483647;
       continue;
     }
-    lua_getinfo(L1, "Snlf", &ar);
 #ifdef STARVEJIT
+    lua_getinfo(L1, "Snl", &ar);
     if (*ar.what == 't') {
-      L1->top--;
       lua_pushliteral(L, "\n\t(tail call): ?");
       if ((int)(L->top - L->base) - top >= 15)
         lua_concat(L, (int)(L->top - L->base) - top);
       continue;
     }
-#endif
+    lua_pushfstring(L, "\n\t%s:", ar.short_src);
+#else
+    lua_getinfo(L1, "Snlf", &ar);
     fn = funcV(L1->top-1); L1->top--;
     if (isffunc(fn) && !*ar.namewhat)
       lua_pushfstring(L, "\n\t[builtin#%d]:", fn->c.ffid);
     else
       lua_pushfstring(L, "\n\t%s:", ar.short_src);
+#endif
     if (ar.currentline > 0)
       lua_pushfstring(L, "%d:", ar.currentline);
     if (*ar.namewhat) {
@@ -860,7 +864,11 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
       if (*ar.what == 'm') {
 	lua_pushliteral(L, " in main chunk");
       } else if (*ar.what == 'C') {
+#ifdef STARVEJIT
+	lua_pushliteral(L, " ?");
+#else
 	lua_pushfstring(L, " at %p", fn->c.f);
+#endif
       } else {
 	lua_pushfstring(L, " in function <%s:%d>",
 			ar.short_src, ar.linedefined);

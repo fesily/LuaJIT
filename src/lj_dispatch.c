@@ -352,7 +352,7 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (mask != 0 && !(oldmask & HOOK_EVENTMASK) &&
+  if ((mask & ~oldmask) != 0 &&
       !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
     lj_trace_flushall(L);
 #endif
@@ -430,7 +430,14 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   const BCIns *oldpc = cframe_pc(cf);
   global_State *g = G(L);
   BCReg slots;
-  setcframe_pc(cf, pc);
+#ifdef STARVEJIT
+  if (pt->firstline != ~(BCLine)0
+#if LJ_HASJIT
+      || G2J(g)->state != LJ_TRACE_IDLE
+#endif
+  )
+#endif
+    setcframe_pc(cf, pc);
   slots = cur_topslot(pt, pc, cframe_multres_n(cf));
   L->top = L->base + slots;  /* Fix top. */
 #if LJ_HASJIT
@@ -474,6 +481,18 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   }
   if ((g->hookmask & LUA_MASKRET) && bc_isret(bc_op(pc[-1])))
     callhook(L, LUA_HOOKRET, -1);
+#ifdef STARVEJIT
+  if (pt->firstline == ~(BCLine)0 && bc_isret(bc_op(pc[-1]))) {
+    /* Restore nearest enclosing Lua caller PC so line hooks don't fire a
+    ** duplicate line event after returning from an LJLIB_LUA builtin. */
+    cTValue *p = L->base - 1;
+    cTValue *bot = tvref(L->stack) + LJ_FR2;
+    while (p > bot && !frame_islua(p) && frame_ispcall(p))
+      p = frame_prevd(p);
+    if (p > bot && frame_islua(p))
+      setcframe_pc(cf, frame_pc(p));
+  }
+#endif
   ERRNO_RESTORE
 }
 
@@ -530,6 +549,11 @@ ASMFunction LJ_FASTCALL lj_dispatch_call(lua_State *L, const BCIns *pc)
 #endif
   if ((g->hookmask & LUA_MASKCALL)) {
     int i;
+#ifdef STARVEJIT
+    /* C-function call hook parity: don't pad unpassed optional params on
+    ** LJLIB_LUA builtins (e.g. table.remove(t)). */
+    if (islibluafunc(fn)) missing = 0;
+#endif
     for (i = 0; i < missing; i++)  /* Add missing parameters. */
       setnilV(L->top++);
     callhook(L, LUA_HOOKCALL, -1);
