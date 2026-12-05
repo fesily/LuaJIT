@@ -829,7 +829,7 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
 }
 
 /* Record call setup. */
-static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
+static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
   RecordIndex ix;
   TValue *functv = &J->L->base[func];
@@ -859,12 +859,13 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   fbase[0] = kfunc | TREF_FRAME;
 #endif
   J->maxslot = (BCReg)nargs;
+  return funcV(functv);
 }
 
 /* Record call. */
 void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
-  rec_call_setup(J, func, nargs);
+  (void)rec_call_setup(J, func, nargs);
   /* Bump frame. */
   J->framedepth++;
   J->base += func+1+LJ_FR2;
@@ -876,7 +877,22 @@ void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 /* Record tail call. */
 void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
-  rec_call_setup(J, func, nargs);
+#ifdef STARVEJIT
+  GCfunc *fn = rec_call_setup(J, func, nargs);
+  if (!isluafunc(fn)) {
+    /* Lua 5.1 parity: tail-calling a C/fast function preserves the Lua caller
+    ** frame and returns to the paired BC_RETM immediately after BC_CALLT.
+    */
+    J->framedepth++;
+    J->base += func+1+LJ_FR2;
+    J->baseslot += func+1+LJ_FR2;
+    if (J->baseslot + J->maxslot >= LJ_MAX_JSLOTS)
+      lj_trace_err(J, LJ_TRERR_STACKOV);
+    return;
+  }
+#else
+  (void)rec_call_setup(J, func, nargs);
+#endif
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
     if (--J->framedepth < 0)

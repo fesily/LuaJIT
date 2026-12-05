@@ -46,29 +46,6 @@ void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
   L->sj_tc_len++;
 }
 
-void LJ_FASTCALL sj_tailcall_pop(lua_State *L, TValue *base)
-{
-  /* Preserve active tail-call frames across stack-inspecting / reentrant fast
-  ** and C functions (which return via vm_returnc or error unwind, where sj_tc
-  ** is pruned cleanly afterwards). Only leaf inline-ASM fast functions that
-  ** return directly via ins_next need eager popping here.
-  */
-  cTValue *fnv = base - 1 - LJ_FR2;
-  if (tvisfunc(fnv)) {
-    uint8_t ffid = funcV(fnv)->c.ffid;
-    if (ffid == FF_pcall || ffid == FF_xpcall || ffid == FF_error ||
-        ffid == FF_getfenv || ffid == FF_setfenv || ffid == FF_assert ||
-        ffid == FF_coroutine_resume || ffid == FF_coroutine_wrap_aux ||
-        (ffid >= FF_debug_getregistry && ffid <= FF_debug_traceback))
-      return;
-  }
-  {
-    int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
-    while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
-      L->sj_tc_len--;
-  }
-}
-
 static int32_t sj_tailcall_count(lua_State *L, cTValue *frame)
 {
   int32_t slot, i;
@@ -571,7 +548,7 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
         if (ext) { ar->nparams = 0; ar->isvararg = 0; }
       } else if (*what == 'n') {
         ar->namewhat = "";
-        ar->name = NULL;
+        ar->name = "";
       } else if (*what == 'f') {
         opt_f = 1;
       } else if (*what == 'L') {
@@ -632,6 +609,12 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
 	}
       }
     } else if (*what == 'n') {
+#ifdef STARVEJIT
+      if (frame && sj_tailcall_count(L, frame) > 0) {
+        ar->namewhat = "";
+        ar->name = NULL;
+      } else
+#endif
       ar->namewhat = frame ? lj_debug_funcname(L, frame, &ar->name) : NULL;
       if (ar->namewhat == NULL) {
 	ar->namewhat = "";

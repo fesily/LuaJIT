@@ -4294,6 +4294,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov LFUNC:RB, [RA-16]
     |  checktp_nc LFUNC:RB, LJ_TFUNC, ->vmeta_call
     |->BC_CALLT_Z:
+#ifdef STARVEJIT
+    |  mov TMPR, LFUNC:RB
+    |  cleartp TMPR
+    |  cmp byte LFUNC:TMPR->ffid, 0	// Not a Lua function (C or fast func)?
+    |  jne >9
+#endif
     |  mov PC, [BASE-8]
     |  test PCd, FRAME_TYPE
     |  jnz >7
@@ -4313,8 +4319,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov LFUNC:RB, [BASE-16]
     |3:
     |  cleartp LFUNC:RB
-    |  cmp byte LFUNC:RB->ffid, 1	// (> FF_C) Calling a fast function?
-    |  ja >5
 #ifdef STARVEJIT
     |  mov L:RB, SAVE_L
     |  mov L:RB->base, BASE
@@ -4324,26 +4328,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov BASE, L:RB->base
     |  mov LFUNC:RB, [BASE-16]
     |  cleartp LFUNC:RB
-#endif
+    |  mov NARGS:RDd, MULTRES
+    |4:
+    |  ins_callt
+#else
+    |  cmp byte LFUNC:RB->ffid, 1	// (> FF_C) Calling a fast function?
+    |  ja >5
     |  mov NARGS:RDd, MULTRES
     |4:
     |  ins_callt
     |
     |5:  // Tailcall to a fast function.
-#ifdef STARVEJIT
-    |  mov L:TMPR, SAVE_L
-    |  cmp dword L:TMPR->sj_tc_len, 0
-    |  je >6
-    |  mov L:RB, L:TMPR
-    |  mov L:RB->base, BASE
-    |  mov L:CARG1, L:RB
-    |  mov CARG2, BASE
-    |  call extern sj_tailcall_pop
-    |  mov BASE, L:RB->base
-    |  mov LFUNC:RB, [BASE-16]
-    |  cleartp LFUNC:RB
-    |6:
-#endif
     |  mov NARGS:RDd, MULTRES
     |  test PCd, FRAME_TYPE		// Lua frame below?
     |  jnz <4
@@ -4354,6 +4349,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov KBASE, LFUNC:KBASE->pc
     |  mov KBASE, [KBASE+PC2PROTO(k)]
     |  jmp <4
+#endif
     |
     |7:  // Tailcall from a vararg function.
     |  sub PC, FRAME_VARG
@@ -4366,6 +4362,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |8:
     |  add PCd, FRAME_VARG
     |  jmp <1
+#ifdef STARVEJIT
+    |9:  // Tail-calling a C or fast function: preserve Lua caller frame (Lua 5.1 parity).
+    |  mov LFUNC:KBASE, [BASE-16]	// Restore caller KBASE (clobbered by KBASE=BASE above).
+    |  cleartp LFUNC:KBASE
+    |  mov KBASE, LFUNC:KBASE->pc
+    |  mov KBASE, [KBASE+PC2PROTO(k)]
+    |  mov LFUNC:RB, TMPR
+    |  mov BASE, RA
+    |  ins_call
+#endif
     break;
 
   case BC_ITERC:

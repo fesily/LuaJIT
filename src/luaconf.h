@@ -49,11 +49,15 @@
 #define LUA_RCPATH
 #endif
 
+#ifdef STARVEJIT
+#define LUA_JPATH
+#else
 #ifndef LUA_LJDIR
 #define LUA_LJDIR	LUA_JROOT "/share/luajit-2.1"
 #endif
 
 #define LUA_JPATH	";" LUA_LJDIR "/?.lua"
+#endif
 #define LUA_LLDIR	LUA_LROOT "/share" LUA_LUADIR
 #define LUA_LCDIR	LUA_LROOT "/" LUA_LMULTILIB LUA_LUADIR
 #define LUA_LLPATH	";" LUA_LLDIR "?.lua;" LUA_LLDIR "?/init.lua"
@@ -96,7 +100,11 @@
 
 /* Configuration for the frontend (the luajit executable). */
 #if defined(luajit_c)
+#ifdef STARVEJIT
+#define LUA_PROGNAME	"starvejit"  /* Fallback frontend name. */
+#else
 #define LUA_PROGNAME	"luajit"  /* Fallback frontend name. */
+#endif
 #define LUA_PROMPT	"> "	/* Interactive prompt. */
 #define LUA_PROMPT2	">> "	/* Continuation prompt. */
 #define LUA_MAXINPUT	512	/* Max. input line length. */

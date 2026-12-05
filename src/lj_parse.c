@@ -1904,7 +1904,27 @@ static void fs_fixup_ret(FuncState *fs)
       BCIns ins = fs->bcbase[pc].ins;
       BCPos offset;
       switch (bc_op(ins)) {
+#ifdef STARVEJIT
       case BC_CALLMT: case BC_CALLT:
+	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
+	fs->bcbase[offset].line = fs->bcbase[pc].line;
+	{
+	  BCPos retpc = bcemit_AD(fs, BC_RETM, bc_a(ins), 0);
+	  fs->bcbase[retpc].line = fs->bcbase[pc].line;
+	}
+	offset = offset-(pc+1)+BCBIAS_J;
+	if (offset > BCMAX_D)
+	  err_syntax(fs->ls, LJ_ERR_XFIXUP);
+	/* Replace with UCLO plus branch. */
+	fs->bcbase[pc].ins = BCINS_AD(BC_UCLO, 0, offset);
+	if (pc + 1 < lastpc && bc_op(fs->bcbase[pc + 1].ins) == BC_RETM &&
+	    bc_a(fs->bcbase[pc + 1].ins) == bc_a(ins) &&
+	    bc_d(fs->bcbase[pc + 1].ins) == 0)
+	  pc++;  /* Skip paired RETM after CALLT/CALLMT. */
+	break;
+#else
+      case BC_CALLMT: case BC_CALLT:
+#endif
       case BC_RETM: case BC_RET: case BC_RET0: case BC_RET1:
 	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
 	fs->bcbase[offset].line = fs->bcbase[pc].line;
@@ -2994,6 +3014,10 @@ static void parse_return(LexState *ls, int eflags)
   if (fs->flags & PROTO_CHILD)
     bcemit_AJ(fs, BC_UCLO, 0, 0);  /* May need to close upvalues first. */
   bcemit_INS(fs, ins);
+#ifdef STARVEJIT
+  if (bc_op(ins) == BC_CALLT || bc_op(ins) == BC_CALLMT)
+    bcemit_AD(fs, BC_RETM, bc_a(ins), 0);
+#endif
 }
 
 /* Parse 'break' statement. */
