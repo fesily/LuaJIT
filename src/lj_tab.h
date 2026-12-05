@@ -42,7 +42,15 @@ static LJ_AINLINE Node *hashmask(const GCtab *t, uint32_t hash)
 #define hashstr(t, s)		hashmask(t, (s)->sid)
 
 #define hashlohi(t, lo, hi)	hashmask((t), hashrot((lo), (hi)))
+#ifdef STARVEJIT
+static LJ_AINLINE Node *hashnum(const GCtab *t, cTValue *o)
+{
+  if (numV(o) == 0.0) return noderef(t->node);
+  return &noderef(t->node)[(o->u32.lo + o->u32.hi) % (t->hmask | 1u)];
+}
+#else
 #define hashnum(t, o)		hashlohi((t), (o)->u32.lo, ((o)->u32.hi << 1))
+#endif
 #if LJ_GC64
 #define hashgcref(t, r) \
   hashlohi((t), (uint32_t)gcrefu(r), (uint32_t)(gcrefu(r) >> 32))
@@ -79,7 +87,11 @@ LJ_FUNCA TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key);
 LJ_FUNC TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key);
 LJ_FUNC TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key);
 
+#ifdef STARVEJIT
+#define inarray(t, key)		((MSize)(key) > 0u && (MSize)(key) < (MSize)(t)->asize)
+#else
 #define inarray(t, key)		((MSize)(key) < (MSize)(t)->asize)
+#endif
 #define arrayslot(t, i)		(&tvref((t)->array)[(i)])
 #define lj_tab_getint(t, key) \
   (inarray((t), (key)) ? arrayslot((t), (key)) : lj_tab_getinth((t), (key)))

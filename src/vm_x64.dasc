@@ -3887,6 +3887,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tgetv		// Generic numeric key? Use fallback.
     |.endif
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tgetv			// Key 0 lives in hash part (Lua 5.1 parity).
+#endif
     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
     |  jae ->vmeta_tgetv		// Not in array part? Use fallback.
     |  shl RCd, 3
@@ -3954,6 +3958,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
     |  mov TAB:RB, [BASE+RB*8]
     |  checktab TAB:RB, ->vmeta_tgetb
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tgetb
+#endif
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tgetb
     |  shl RCd, 3
@@ -3983,6 +3991,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.else
     |  cvttsd2si RCd, qword [BASE+RC*8]
     |.endif
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tgetr
+#endif
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tgetr		// Not in array part? Use fallback.
     |  shl RCd, 3
@@ -4013,6 +4025,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tsetv		// Generic numeric key? Use fallback.
     |.endif
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tsetv
+#endif
     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
     |  jae ->vmeta_tsetv
     |  shl RCd, 3
@@ -4114,6 +4130,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = src, RB = table, RC = byte literal
     |  mov TAB:RB, [BASE+RB*8]
     |  checktab TAB:RB, ->vmeta_tsetb
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tsetb
+#endif
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetb
     |  shl RCd, 3

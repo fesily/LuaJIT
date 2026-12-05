@@ -1884,7 +1884,11 @@ static void expr_table(LexState *ls, ExpDesc *e)
     if (ls->tok == '[') {
       expr_bracket(ls, &key);  /* Already calls expr_toval. */
       if (!expr_isk(&key)) expr_index(fs, e, &key);
+#ifdef STARVEJIT
+      nhash++;
+#else
       if (expr_isnumk(&key) && expr_numiszero(&key)) needarr = 1; else nhash++;
+#endif
       lex_check(ls, '=');
     } else if (lex_isname(ls->tok) && lj_lex_lookahead(ls) == '=') {
       expr_str(ls, &key);
@@ -1897,6 +1901,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
       needarr = vcall = 1;
     }
     expr(ls, &val, 0);
+#ifndef STARVEJIT
     if (expr_isk(&key) && key.k != VKNIL &&
 	(key.k == VKSTR || expr_isk_nojump(&val))) {
       TValue k, *v;
@@ -1918,8 +1923,12 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	settabV(fs->L, v, t);
 	goto nonconst;
       }
-    } else {
+    } else
+#endif
+    {
+#ifndef STARVEJIT
     nonconst:
+#endif
       if (val.k != VCALL) {
 	expr_toanyreg(fs, &val);
 	vcall = 0;
@@ -1953,10 +1962,29 @@ static void expr_table(LexState *ls, ExpDesc *e)
   }
   if (!t) {  /* Construct TNEW RD: hhhhhaaaaaaaaaaa. */
     BCIns *ip = &fs->bcbase[pc].ins;
+#ifdef STARVEJIT
+    /* Match PUC-Rio Lua 5.1 luaO_fb2int(luaO_int2fb(x)) table constructor sizing. */
+    uint32_t na = needarr ? (narr - 1) : 0;
+    uint32_t nh = nhash;
+    if (na >= 8) {
+      uint32_t e_na = 0, x = na;
+      while (x >= 16) { x = (x + 1) >> 1; e_na++; }
+      na = (x < 8) ? x : (((x & 7) + 8) << e_na);
+    }
+    if (nh >= 8) {
+      uint32_t e_nh = 0, x = nh;
+      while (x >= 16) { x = (x + 1) >> 1; e_nh++; }
+      nh = (x < 8) ? x : (((x & 7) + 8) << e_nh);
+    }
+    narr = na ? (na + 1) : 0;
+    if (narr > 0x7ff) narr = 0x7ff;
+    setbc_d(ip, narr|(hsize2hbits(nh)<<11));
+#else
     if (!needarr) narr = 0;
     else if (narr < 3) narr = 3;
     else if (narr > 0x7ff) narr = 0x7ff;
     setbc_d(ip, narr|(hsize2hbits(nhash)<<11));
+#endif
   } else {
     if (needarr && t->asize < narr)
       lj_tab_reasize(fs->L, t, narr-1);

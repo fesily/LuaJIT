@@ -324,7 +324,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     TValue *array = tvref(t->array);
     uint32_t i;
     t->asize = asize;  /* Note: This 'shrinks' even colocated arrays. */
+#ifdef STARVEJIT
+    for (i = asize ? asize : 1; i < oldasize; i++)  /* Reinsert old array values (1-based). */
+#else
     for (i = asize; i < oldasize; i++)  /* Reinsert old array values. */
+#endif
       if (!tvisnil(&array[i]))
 	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
     /* Physically shrink only separated arrays. */
@@ -335,11 +339,20 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   if (oldhmask > 0) {  /* Reinsert pairs from old hash part. */
     global_State *g;
     uint32_t i;
+#ifdef STARVEJIT
+    /* PUC-Rio Lua 5.1 reinserts old hash nodes in reverse order. */
+    for (i = oldhmask + 1; i-- > 0; ) {
+      Node *n = &oldnode[i];
+      if (!tvisnil(&n->val))
+	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
+    }
+#else
     for (i = 0; i <= oldhmask; i++) {
       Node *n = &oldnode[i];
       if (!tvisnil(&n->val))
 	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
     }
+#endif
     g = G(L);
     lj_mem_freevec(g, oldnode, oldhmask+1, Node);
   }
@@ -351,10 +364,17 @@ static uint32_t countint(cTValue *key, uint32_t *bins)
   if (tvisnum(key)) {
     int64_t i64;
     int32_t k;
+#ifdef STARVEJIT
+    if (lj_num2int_cond(numV(key), i64, k, (uint32_t)(i64 - 1) < LJ_MAX_ASIZE - 1)) {
+      bins[(k == 1 ? 0 : 1 + lj_fls((uint32_t)(k - 1)))]++;
+      return 1;
+    }
+#else
     if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < LJ_MAX_ASIZE)) {
       bins[(k > 2 ? lj_fls((uint32_t)(k-1)) : 0)]++;
       return 1;
     }
+#endif
   }
   return 0;
 }
@@ -363,6 +383,23 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
 {
   uint32_t na, b, i;
   if (t->asize == 0) return 0;
+#ifdef STARVEJIT
+  for (na = 0, i = 1, b = 0; b < LJ_MAX_ABITS; b++) {
+    uint32_t n, top = 1u << b;
+    TValue *array;
+    if (top >= t->asize) {
+      top = t->asize - 1;
+      if (i > top)
+	break;
+    }
+    array = tvref(t->array);
+    for (n = 0; i <= top; i++)
+      if (!tvisnil(&array[i]))
+	n++;
+    bins[b] += n;
+    na += n;
+  }
+#else
   for (na = i = b = 0; b < LJ_MAX_ABITS; b++) {
     uint32_t n, top = 2u << b;
     TValue *array;
@@ -378,6 +415,7 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
     bins[b] += n;
     na += n;
   }
+#endif
   return na;
 }
 
@@ -399,11 +437,19 @@ static uint32_t counthash(const GCtab *t, uint32_t *bins, uint32_t *narray)
 static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
 {
   uint32_t b, sum, na = 0, sz = 0, nn = *narray;
+#ifdef STARVEJIT
+  for (b = 0, sum = 0; 2*nn > (1u<<b) && sum != nn; b++)
+    if (bins[b] > 0 && 2*(sum += bins[b]) > (1u<<b)) {
+      sz = (1u<<b) + 1;
+      na = sum;
+    }
+#else
   for (b = 0, sum = 0; 2*nn > (1u<<b) && sum != nn; b++)
     if (bins[b] > 0 && 2*(sum += bins[b]) > (1u<<b)) {
       sz = (2u<<b)+1;
       na = sum;
     }
+#endif
   *narray = sz;
   return na;
 }
@@ -629,14 +675,18 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
   TValue tmp;
   if (tvisint(key)) {
     int32_t k = intV(key);
-    if ((uint32_t)k < t->asize)
+    if (inarray(t, k))
       return (uint32_t)k + 1;
     setnumV(&tmp, (lua_Number)k);
     key = &tmp;
   } else if (tvisnum(key)) {
     int64_t i64;
     int32_t k;
+#ifdef STARVEJIT
+    if (lj_num2int_cond(numV(key), i64, k, i64 > 0 && (uint32_t)i64 < t->asize))
+#else
     if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < t->asize))
+#endif
       return (uint32_t)k + 1;
   }
   if (!tvisnil(key)) {
