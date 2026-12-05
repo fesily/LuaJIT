@@ -4299,6 +4299,24 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cleartp TMPR
     |  cmp byte LFUNC:TMPR->ffid, 0	// Not a Lua function (C or fast func)?
     |  jne >9
+    |  mov L:TMPR, SAVE_L
+    |  mov UPVAL:ITYPE, L:TMPR->openupval
+    |  test UPVAL:ITYPE, UPVAL:ITYPE
+    |  jz >6
+    |  cmp aword UPVAL:ITYPE->v, BASE
+    |  jb >6
+    |  mov MULTRES, NARGS:RDd		// Save nargs+1 and RA offset across C call.
+    |  sub RA, BASE
+    |  mov TMP1hi, RAd
+    |  mov L:TMPR->base, BASE
+    |  mov CARG2, BASE
+    |  mov L:CARG1, L:TMPR
+    |  call extern lj_func_closeuv	// Close caller open upvalues before frame collapse.
+    |  mov BASE, KBASE			// KBASE == BASE (callee-saved).
+    |  mov RAd, TMP1hi
+    |  add RA, BASE
+    |  mov NARGS:RDd, MULTRES
+    |6:
 #endif
     |  mov PC, [BASE-8]
     |  test PCd, FRAME_TYPE
@@ -4558,6 +4576,25 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_RETM:
     |  ins_AD	// RA = results, RD = extra_nresults
     |  add RDd, MULTRES			// MULTRES >=1, so RD >=1.
+#ifdef STARVEJIT
+    |  mov L:TMPR, SAVE_L
+    |  mov UPVAL:ITYPE, L:TMPR->openupval
+    |  test UPVAL:ITYPE, UPVAL:ITYPE
+    |  jz >4
+    |  cmp aword UPVAL:ITYPE->v, BASE
+    |  jb >4
+    |  mov MULTRES, RDd
+    |  mov TMP1hi, RAd
+    |  mov L:TMPR->base, BASE
+    |  mov CARG2, BASE
+    |  mov L:CARG1, L:TMPR
+    |  call extern lj_func_closeuv
+    |  mov L:TMPR, SAVE_L
+    |  mov BASE, L:TMPR->base
+    |  mov RAd, TMP1hi
+    |  mov RDd, MULTRES
+    |4:
+#endif
     |  // Fall through. Assumes BC_RET follows and ins_AD is a no-op.
     break;
 

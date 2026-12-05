@@ -468,6 +468,7 @@ typedef struct TrCtx {
   int32_t *mr_prod_reg;
   uint8_t *mr_chain_head;
   uint8_t *mr_chain_member;
+  int32_t *mr_chain_next;
   /* Scratch registers & frame size. */
   uint32_t tmp0, tmp1, tmp2;
   uint32_t framesize;
@@ -494,6 +495,7 @@ static void tr_free(TrCtx *T)
   free(T->mr_prod_reg);
   free(T->mr_chain_head);
   free(T->mr_chain_member);
+  free(T->mr_chain_next);
   memset(&T->bc, 0, sizeof(*T) - offsetof(TrCtx, bc));
 }
 
@@ -701,6 +703,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   int32_t *mr_prod_reg = NULL;
   uint8_t *mr_chain_head = NULL;
   uint8_t *mr_chain_member = NULL;
+  int32_t *mr_chain_next = NULL;
   uint32_t max_shift = 0;
   uint32_t max_reg = p->maxstacksize;
   GCproto *pt;
@@ -722,13 +725,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   T.mr_prod_reg = mr_prod_reg = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
   T.mr_chain_head = mr_chain_head = (uint8_t *)calloc(p->sizecode + 1, 1);
   T.mr_chain_member = mr_chain_member = (uint8_t *)calloc(p->sizecode + 1, 1);
+  T.mr_chain_next = mr_chain_next = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
   if (!T.pcmap || !is_jtarget || !back_loop_end || !for_pair || !mr_shift || !mr_prod_reg ||
-      !mr_chain_head || !mr_chain_member) {
+      !mr_chain_head || !mr_chain_member || !mr_chain_next) {
     tr_error(&T, "out of memory");
   }
   for (pc51 = 0; pc51 <= p->sizecode; pc51++) {
     for_pair[pc51] = -1;
     mr_prod_reg[pc51] = -1;
+    mr_chain_next[pc51] = -1;
   }
 
   /* -- Pass 1: CFG jump targets, validation, canonical FOR pairs, MULTRES - */
@@ -933,13 +938,13 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
           uint8_t s = (uint8_t)(mr_shift[pc51] + 1);
           mr_shift[pc51 - 1] = s;
           if (s > max_shift) max_shift = s;
-          mr_chain_member[pc51 - 1] = 1;
+          mr_chain_next[pc51 - 1] = (int32_t)pc51;
           mr_chain_member[pc51] = 1;
         }
       }
     }
     for (pc51 = 0; pc51 < p->sizecode; pc51++) {
-      if (mr_chain_member[pc51] && (pc51 == 0 || !mr_chain_member[pc51 - 1]))
+      if (mr_chain_next[pc51] >= 0 && !mr_chain_member[pc51])
         mr_chain_head[pc51] = 1;
     }
   }
@@ -1291,8 +1296,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         ** immediately followed by BC_CALLM with zero intervening MOVEs!
         */
         if (mr_chain_head[pc51]) {
-          uint32_t cur = pc51 + 1;
-          while (cur < p->sizecode && mr_chain_member[cur]) {
+          int32_t cur = mr_chain_next[pc51];
+          while (cur >= 0) {
             uint32_t cins = p->code[cur];
             uint32_t cop = L51_GET_OP(cins);
             if ((cop == L51_OP_CALL || cop == L51_OP_TAILCALL) && L51_GET_B(cins) == 0) {
@@ -1307,11 +1312,10 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
               if (csh > 0)
                 tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
             }
-            cur++;
+            cur = mr_chain_next[cur];
           }
         }
         if (is_tail) {
-          if (p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
           tr_emit(&T, BCINS_AD(BC_CALLT, dst, b), line);
           tr_emit(&T, BCINS_AD(BC_RETM, dst, 0), line);
         } else {
@@ -1329,7 +1333,6 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
             tr_emit(&T, BCINS_AD(BC_MOV, dst, a), line);
         }
         if (is_tail) {
-          if (p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
           tr_emit(&T, BCINS_AD(BC_CALLMT, dst, nfixed), line);
           tr_emit(&T, BCINS_AD(BC_RETM, dst, 0), line);
         } else {
@@ -1340,7 +1343,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     }
 
     case L51_OP_RETURN: {
-      if (p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
+      if (b > 0 && p->sizep > 0) tr_emit(&T, BCINS_AJ(BC_UCLO, 0, 0), line);
       if (b == 1) {
         tr_emit(&T, BCINS_AD(BC_RET0, a, 1), line);
       } else if (b == 2) {
@@ -1522,8 +1525,8 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     case L51_OP_VARARG: {
       uint32_t sh = mr_shift[pc51];
       if (mr_chain_head[pc51]) {
-        uint32_t cur = pc51 + 1;
-        while (cur < p->sizecode && mr_chain_member[cur]) {
+        int32_t cur = mr_chain_next[pc51];
+        while (cur >= 0) {
           uint32_t cins = p->code[cur];
           uint32_t cop = L51_GET_OP(cins);
           if ((cop == L51_OP_CALL || cop == L51_OP_TAILCALL) && L51_GET_B(cins) == 0) {
@@ -1538,7 +1541,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
             if (csh > 0)
               tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
           }
-          cur++;
+          cur = mr_chain_next[cur];
         }
       }
       tr_emit(&T, BCINS_ABC(BC_VARG, a + sh, b, p->numparams), line);
@@ -2106,12 +2109,14 @@ static void rev_load_tv(RevCtx *C, uint32_t reg, cTValue *v, int32_t line)
 }
 
 static void rev_load_num_tracked(RevCtx *C, uint32_t a, lua_Number n, int32_t line,
-                                 uint8_t *reg_int_valid, lua_Number *reg_int)
+                                 uint8_t *reg_int_valid, lua_Number *reg_int,
+                                 const uint8_t *reg_captured)
 {
   int is_exact_int = (n != 0.0 && n > -4503599627370496.0 &&
                       n < 4503599627370496.0 && (lua_Number)(int64_t)n == n);
-  if (is_exact_int && reg_int_valid[a] && reg_int[a] + 1.0 == n &&
-      (n >= 32768.0 || C->nk >= 256u)) {
+  int track_ok = (is_exact_int && !reg_captured[a]);
+  int high_k = (C->nk >= 32768u || C->pt->sizekn + C->pt->sizekext >= 65536u);
+  if (track_ok && high_k && reg_int_valid[a] && reg_int[a] + 1.0 == n) {
     uint32_t rk1 = rev_rk_or_load(C, rev_knum(C, 1.0), C->tmp0, line);
     rev_emit(C, L51_PACK_ABC(L51_OP_ADD, a, a, rk1), line);
     reg_int[a] = n;
@@ -2120,7 +2125,7 @@ static void rev_load_num_tracked(RevCtx *C, uint32_t a, lua_Number n, int32_t li
   }
   if (is_exact_int && C->nk >= 240000u) {
     /* Constant-pool pressure fallback: synthesize exact integer via base-4096
-    ** (or base-4096^2) arithmetic using <= 8,192 reusable constants.
+    ** (2-limb up to 4096^2, 3-limb up to 4096^3) using reusable constants.
     */
     int neg = (n < 0.0);
     double an = neg ? -n : n;
@@ -2134,13 +2139,34 @@ static void rev_load_num_tracked(RevCtx *C, uint32_t a, lua_Number n, int32_t li
         rev_emit(C, L51_PACK_ABC(L51_OP_ADD, a, a, rlo), line);
       }
       if (neg) rev_emit(C, L51_PACK_ABC(L51_OP_UNM, a, a, 0), line);
-      reg_int[a] = n;
-      reg_int_valid[a] = 1;
+      if (track_ok) { reg_int[a] = n; reg_int_valid[a] = 1; }
+      else reg_int_valid[a] = 0;
+      return;
+    } else if (an < 68719476736.0) {
+      uint64_t u = (uint64_t)an;
+      uint32_t q2 = (uint32_t)(u / 16777216ULL);
+      uint32_t rem = (uint32_t)(u % 16777216ULL);
+      uint32_t hi = (rem / 4096u) * 4096u;
+      uint32_t lo = rem % 4096u;
+      uint32_t rk_base = rev_rk_or_load(C, rev_knum(C, 16777216.0), C->tmp0, line);
+      rev_emit(C, L51_PACK_ABx(L51_OP_LOADK, a, rev_knum(C, (lua_Number)q2)), line);
+      rev_emit(C, L51_PACK_ABC(L51_OP_MUL, a, a, rk_base), line);
+      if (hi != 0u) {
+        uint32_t rhi = rev_rk_or_load(C, rev_knum(C, (lua_Number)hi), C->tmp0, line);
+        rev_emit(C, L51_PACK_ABC(L51_OP_ADD, a, a, rhi), line);
+      }
+      if (lo != 0u) {
+        uint32_t rlo = rev_rk_or_load(C, rev_knum(C, (lua_Number)lo), C->tmp0, line);
+        rev_emit(C, L51_PACK_ABC(L51_OP_ADD, a, a, rlo), line);
+      }
+      if (neg) rev_emit(C, L51_PACK_ABC(L51_OP_UNM, a, a, 0), line);
+      if (track_ok) { reg_int[a] = n; reg_int_valid[a] = 1; }
+      else reg_int_valid[a] = 0;
       return;
     }
   }
   rev_emit(C, L51_PACK_ABx(L51_OP_LOADK, a, rev_knum(C, n)), line);
-  if (is_exact_int) {
+  if (track_ok) {
     reg_int[a] = n;
     reg_int_valid[a] = 1;
   } else {
@@ -2220,17 +2246,37 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
     */
     uint8_t *skip_uclo = (uint8_t *)calloc(nbc + 1, 1);
     uint8_t *mr_chain_head = (uint8_t *)calloc(nbc + 1, 1);
-    uint8_t *mr_chain_member = (uint8_t *)calloc(nbc + 1, 1);
+    uint8_t *mr_is_consumer = (uint8_t *)calloc(nbc + 1, 1);
+    int32_t *mr_chain_next = (int32_t *)malloc((nbc + 1) * sizeof(int32_t));
     uint8_t *is_jtarget = (uint8_t *)calloc(nbc + 1, 1);
     uint8_t reg_int_valid[256];
+    uint8_t reg_captured[256];
     lua_Number reg_int[256];
-    if (!skip_uclo || !mr_chain_head || !mr_chain_member || !is_jtarget) {
-      free(skip_uclo); free(mr_chain_head); free(mr_chain_member); free(is_jtarget);
+    if (!skip_uclo || !mr_chain_head || !mr_is_consumer || !mr_chain_next || !is_jtarget) {
+      free(skip_uclo); free(mr_chain_head); free(mr_is_consumer);
+      free(mr_chain_next); free(is_jtarget);
       free(insbuf); free(rev_shift); rev_free(&C);
       return 1;
     }
+    for (pc = 0; pc <= nbc; pc++) mr_chain_next[pc] = -1;
     memset(reg_int_valid, 0, sizeof(reg_int_valid));
+    memset(reg_captured, 0, sizeof(reg_captured));
     memset(reg_int, 0, sizeof(reg_int));
+    if (pt->flags & PROTO_CHILD) {
+      MSize kgc_i;
+      for (kgc_i = 0; kgc_i < pt->sizekgc; kgc_i++) {
+        GCobj *o = proto_kgc(pt, ~(ptrdiff_t)kgc_i);
+        if (o->gch.gct == ~LJ_TPROTO) {
+          GCproto *cpt = gco2pt(o);
+          uint32_t u;
+          for (u = 0; u < cpt->sizeuv; u++) {
+            uint16_t uv = proto_uv(cpt)[u];
+            if (uv & PROTO_UV_LOCAL)
+              reg_captured[uv & 0xffu] = 1;
+          }
+        }
+      }
+    }
 
     for (pc = 1; pc < nbc; pc++) {
       BCIns ins = insbuf[pc];
@@ -2292,18 +2338,20 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
         if (next < nbc) {
           BCOp nop = bc_op(insbuf[next]);
           if (nop == BC_CALLM || nop == BC_CALLMT) {
-            if (!mr_chain_member[pc]) mr_chain_head[pc] = 1;
-            mr_chain_member[pc] = 1;
-            mr_chain_member[next] = 1;
+            mr_chain_next[pc] = (int32_t)next;
+            mr_is_consumer[next] = 1;
             rev_shift[next] = (uint8_t)(rev_shift[pc] + LJ_FR2);
           } else if (nop == BC_RETM || nop == BC_TSETM) {
-            if (!mr_chain_member[pc]) mr_chain_head[pc] = 1;
-            mr_chain_member[pc] = 1;
-            mr_chain_member[next] = 1;
+            mr_chain_next[pc] = (int32_t)next;
+            mr_is_consumer[next] = 1;
             rev_shift[next] = rev_shift[pc];
           }
         }
       }
+    }
+    for (pc = 1; pc < nbc; pc++) {
+      if (mr_chain_next[pc] >= 0 && !mr_is_consumer[pc])
+        mr_chain_head[pc] = 1;
     }
 
     /* Propagate non-50-aligned BC_TSETM remainder shift backward onto all
@@ -2314,21 +2362,15 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
     for (pc = 1; pc < nbc; pc++) {
       if (mr_chain_head[pc]) {
         MSize tail = pc;
-        for (;;) {
-          MSize nxt = tail + 1;
-          while (nxt < nbc && skip_uclo[nxt]) nxt++;
-          if (nxt >= nbc || !mr_chain_member[nxt]) break;
-          tail = nxt;
-        }
+        while (mr_chain_next[tail] >= 0) tail = (MSize)mr_chain_next[tail];
         if (bc_op(insbuf[tail]) == BC_TSETM) {
           uint32_t idx0 = proto_knumtv(pt, bc_d(insbuf[tail]))->u32.lo;
           uint32_t rem = (idx0 >= 1) ? ((idx0 - 1u) % 50u) : 0u;
           if (rem > 0) {
             MSize cur = pc;
-            while (cur < tail) {
-              if (!skip_uclo[cur])
-                rev_shift[cur] = (uint8_t)(rev_shift[cur] + rem);
-              cur++;
+            while (cur != tail) {
+              rev_shift[cur] = (uint8_t)(rev_shift[cur] + rem);
+              cur = (MSize)mr_chain_next[cur];
             }
           }
         }
@@ -2385,11 +2427,8 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
             rev_emit(&C, L51_PACK_ABC(L51_OP_MOVE, dst0, a, 0), line);
         }
         {
-          MSize cur = pc;
-          for (;;) {
-            MSize nxt = cur + 1;
-            while (nxt < nbc && skip_uclo[nxt]) nxt++;
-            if (nxt >= nbc || !mr_chain_member[nxt]) break;
+          int32_t nxt = mr_chain_next[pc];
+          while (nxt >= 0) {
             {
               BCIns nins = insbuf[nxt];
               BCOp nop = bc_op(nins);
@@ -2430,7 +2469,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
                 }
               }
             }
-            cur = nxt;
+            nxt = mr_chain_next[nxt];
           }
         }
       }
@@ -2445,12 +2484,13 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
         reg_int_valid[a] = 0;
         break;
       case BC_KSHORT:
-        rev_load_num_tracked(&C, a, (lua_Number)(int16_t)d, line, reg_int_valid, reg_int);
+        rev_load_num_tracked(&C, a, (lua_Number)(int16_t)d, line,
+                             reg_int_valid, reg_int, reg_captured);
         break;
       case BC_KNUM: {
         cTValue *tv = proto_knumtv(pt, d);
         lua_Number n = tvisint(tv) ? (lua_Number)intV(tv) : numV(tv);
-        rev_load_num_tracked(&C, a, n, line, reg_int_valid, reg_int);
+        rev_load_num_tracked(&C, a, n, line, reg_int_valid, reg_int, reg_captured);
         break;
       }
       case BC_KPRI:
@@ -2468,7 +2508,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
         cTValue *tv = &pt->kext[kidx];
         if (tvisnum(tv) || tvisint(tv)) {
           lua_Number n = tvisint(tv) ? (lua_Number)intV(tv) : numV(tv);
-          rev_load_num_tracked(&C, a, n, line, reg_int_valid, reg_int);
+          rev_load_num_tracked(&C, a, n, line, reg_int_valid, reg_int, reg_captured);
         } else {
           rev_emit(&C, L51_PACK_ABx(L51_OP_LOADK, a, rev_ktv(&C, tv)), line);
           reg_int_valid[a] = 0;
@@ -3028,7 +3068,8 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
 
     free(skip_uclo);
     free(mr_chain_head);
-    free(mr_chain_member);
+    free(mr_is_consumer);
+    free(mr_chain_next);
     free(is_jtarget);
     free(insbuf);
     free(rev_shift);

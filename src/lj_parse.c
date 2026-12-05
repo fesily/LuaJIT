@@ -1906,26 +1906,24 @@ static void fs_fixup_ret(FuncState *fs)
       switch (bc_op(ins)) {
 #ifdef STARVEJIT
       case BC_CALLMT: case BC_CALLT:
-	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
-	fs->bcbase[offset].line = fs->bcbase[pc].line;
-	{
-	  BCPos retpc = bcemit_AD(fs, BC_RETM, bc_a(ins), 0);
-	  fs->bcbase[retpc].line = fs->bcbase[pc].line;
-	}
-	offset = offset-(pc+1)+BCBIAS_J;
-	if (offset > BCMAX_D)
-	  err_syntax(fs->ls, LJ_ERR_XFIXUP);
-	/* Replace with UCLO plus branch. */
-	fs->bcbase[pc].ins = BCINS_AD(BC_UCLO, 0, offset);
+	/* StarveJIT closes open upvalues dynamically in BC_CALLT (before Lua
+	** frame collapse) and in the paired BC_RETM (after C/fast return).
+	*/
 	if (pc + 1 < lastpc && bc_op(fs->bcbase[pc + 1].ins) == BC_RETM &&
 	    bc_a(fs->bcbase[pc + 1].ins) == bc_a(ins) &&
 	    bc_d(fs->bcbase[pc + 1].ins) == 0)
 	  pc++;  /* Skip paired RETM after CALLT/CALLMT. */
 	break;
+      case BC_RETM:
+	/* BC_RETM closes open upvalues dynamically at runtime, preserving
+	** MULTRES producer->BC_RETM adjacency without a UCLO trampoline.
+	*/
+	break;
 #else
       case BC_CALLMT: case BC_CALLT:
+      case BC_RETM:
 #endif
-      case BC_RETM: case BC_RET: case BC_RET0: case BC_RET1:
+      case BC_RET: case BC_RET0: case BC_RET1:
 	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
 	fs->bcbase[offset].line = fs->bcbase[pc].line;
 	offset = offset-(pc+1)+BCBIAS_J;
@@ -3011,8 +3009,15 @@ static void parse_return(LexState *ls, int eflags)
       }
     }
   }
+#ifdef STARVEJIT
+  if ((fs->flags & PROTO_CHILD) &&
+      bc_op(ins) != BC_CALLT && bc_op(ins) != BC_CALLMT &&
+      bc_op(ins) != BC_RETM)
+    bcemit_AJ(fs, BC_UCLO, 0, 0);  /* May need to close upvalues first. */
+#else
   if (fs->flags & PROTO_CHILD)
     bcemit_AJ(fs, BC_UCLO, 0, 0);  /* May need to close upvalues first. */
+#endif
   bcemit_INS(fs, ins);
 #ifdef STARVEJIT
   if (bc_op(ins) == BC_CALLT || bc_op(ins) == BC_CALLMT)

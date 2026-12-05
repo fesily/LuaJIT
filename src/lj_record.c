@@ -890,6 +890,11 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
       lj_trace_err(J, LJ_TRERR_STACKOV);
     return;
   }
+  if (J->pt && (J->pt->flags & PROTO_CHILD)) {
+    /* Caller may hold open upvalues that must be closed before frame collapse. */
+    setintV(&J->errinfo, (int32_t)BC_UCLO);
+    lj_trace_err_info(J, LJ_TRERR_NYIBC);
+  }
 #else
   (void)rec_call_setup(J, func, nargs);
 #endif
@@ -2752,6 +2757,13 @@ void lj_record_ins(jit_State *J)
   /* -- Returns ----------------------------------------------------------- */
 
   case BC_RETM:
+#ifdef STARVEJIT
+    if (J->pt && (J->pt->flags & PROTO_CHILD)) {
+      /* Caller may hold open upvalues that must be closed on return. */
+      setintV(&J->errinfo, (int32_t)BC_UCLO);
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    }
+#endif
     /* L->top is set to L->base+ra+rc+NRESULTS-1, see lj_dispatch_ins(). */
     rc = (BCReg)(J->L->top - J->L->base) - ra + 1;
     /* fallthrough */
