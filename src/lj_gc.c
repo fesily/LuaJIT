@@ -283,6 +283,13 @@ static void gc_traverse_proto(global_State *g, GCproto *pt)
   gc_mark_str(proto_chunkname(pt));
   for (i = -(ptrdiff_t)pt->sizekgc; i < 0; i++)  /* Mark collectable consts. */
     gc_markobj(g, proto_kgc(pt, i));
+#ifdef STARVEJIT
+  if (pt->kext) {
+    MSize k;
+    for (k = 0; k < pt->sizekext; k++)
+      gc_marktv(g, &pt->kext[k]);
+  }
+#endif
 #if LJ_HASJIT
   if (pt->trace) gc_marktrace(g, pt->trace);
 #endif

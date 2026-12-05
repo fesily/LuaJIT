@@ -395,6 +395,12 @@ typedef struct GCproto {
   MRef lineinfo;	/* Compressed map from bytecode ins. to source line. */
   MRef uvinfo;		/* Upvalue names. */
   MRef varinfo;		/* Names and compressed extents of local variables. */
+#ifdef STARVEJIT
+  TValue *kext;		/* Extended constant pool (>65,535 constants). */
+  MSize sizekext;	/* Number of extended constants. */
+  uint8_t *sj_luac51;	/* Optional original Lua 5.1 bytecode payload. */
+  MSize sj_luac51_len;	/* Byte length of sj_luac51. */
+#endif
 } GCproto;
 
 /* Flags for prototype. */

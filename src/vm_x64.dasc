@@ -3656,6 +3656,22 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jbe <1
     |  ins_next
     break;
+  case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
+  case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+#ifdef STARVEJIT
+    |  ins_AD	// RA = dst, RD = low 16 bits of extended constant index
+    |  mov LFUNC:RB, [BASE-16]
+    |  cleartp LFUNC:RB
+    |  mov RB, LFUNC:RB->pc
+    |  mov RB, [RB+PC2PROTO(kext)]
+    if (op != BC_KEXT0) {
+      |  add RDd, (op - BC_KEXT0) * 65536
+    }
+    |  mov RC, [RB+RD*8]
+    |  mov [BASE+RA*8], RC
+    |  ins_next
+#endif
+    break;
 
   /* -- Upvalue and function ops ------------------------------------------ */
 

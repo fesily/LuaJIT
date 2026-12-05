@@ -152,6 +152,12 @@ typedef struct FuncState {
   BCReg freereg;		/* First free register. */
   BCReg nactvar;		/* Number of active local variables. */
   BCReg nkn, nkgc;		/* Number of lua_Number/GCobj constants */
+#ifdef STARVEJIT
+  uint32_t nkext;		/* Number of extended constants (>65,535). */
+  uint32_t nkpinned;		/* Count of globals pinned to low 16-bit k. */
+  uint32_t capkpinned;
+  struct { GCobj *gc; uint16_t slot; } *kpinned;
+#endif
   BCLine minline, maxline;	/* Min/max line number. */
   MSize vbase;			/* Base of variable stack for this function. */
   uint8_t flags;		/* Prototype flags. */
@@ -223,6 +229,55 @@ LJ_NORET static void err_limit(FuncState *fs, uint32_t limit, const char *what)
 #define tvhaskslot(o)	((o)->u32.hi == 0)
 #define tvkslot(o)	((o)->u32.lo)
 
+#ifdef STARVEJIT
+#define SJ_KEXT_FLAG		0x40000000u
+#define SJ_KEXT_MASK		0x7ffffu
+#define SJ_KBASE_STR_LIMIT	61440u
+#define SJ_KBASE_NUM_LIMIT	65000u
+#define SJ_KEXT_MAX		524288u
+
+static LJ_AINLINE BCIns bcins_kext(BCReg reg, uint32_t idx)
+{
+  uint32_t k = idx & SJ_KEXT_MASK;
+  return BCINS_AD((BCOp)(BC_KEXT0 + (k >> 16)), reg, k & 0xffffu);
+}
+
+static uint32_t const_num_ext(FuncState *fs, ExpDesc *e)
+{
+  lua_State *L = fs->L;
+  TValue *o;
+  lj_assertFS(expr_isnumk(e), "bad usage");
+  o = lj_tab_set(L, fs->kt, &e->u.nval);
+  if (tvhaskslot(o))
+    return tvkslot(o);
+  if (fs->nkn < SJ_KBASE_NUM_LIMIT) {
+    o->u64 = fs->nkn;
+    return fs->nkn++;
+  }
+  checklimit(fs, fs->nkext, SJ_KEXT_MAX, "constants");
+  o->u64 = SJ_KEXT_FLAG | fs->nkext;
+  return SJ_KEXT_FLAG | (fs->nkext++);
+}
+
+static uint32_t const_str_ext(FuncState *fs, ExpDesc *e)
+{
+  lua_State *L = fs->L;
+  TValue key, *o;
+  lj_assertFS(expr_isstrk(e) || e->k == VGLOBAL, "bad usage");
+  setgcV(L, &key, obj2gco(e->u.sval), LJ_TSTR);
+  o = lj_tab_set(L, fs->kt, &key);
+  if (tvhaskslot(o))
+    return tvkslot(o);
+  if (fs->nkgc < SJ_KBASE_STR_LIMIT) {
+    o->u64 = fs->nkgc;
+    return fs->nkgc++;
+  }
+  checklimit(fs, fs->nkext, SJ_KEXT_MAX, "constants");
+  o->u64 = SJ_KEXT_FLAG | fs->nkext;
+  return SJ_KEXT_FLAG | (fs->nkext++);
+}
+#endif
+
 /* Add a number constant. */
 static BCReg const_num(FuncState *fs, ExpDesc *e)
 {
@@ -236,7 +291,7 @@ static BCReg const_num(FuncState *fs, ExpDesc *e)
   return fs->nkn++;
 }
 
-/* Add a GC object constant. */
+/* Add a GC object constant (pinned to low 16-bit pool for GGET/GSET/FNEW). */
 static BCReg const_gc(FuncState *fs, GCobj *gc, uint32_t itype)
 {
   lua_State *L = fs->L;
@@ -244,8 +299,29 @@ static BCReg const_gc(FuncState *fs, GCobj *gc, uint32_t itype)
   setgcV(L, &key, gc, itype);
   /* NOBARRIER: the key is new or kept alive. */
   o = lj_tab_set(L, fs->kt, &key);
-  if (tvhaskslot(o))
+  if (tvhaskslot(o)) {
+#ifdef STARVEJIT
+    if ((tvkslot(o) & SJ_KEXT_FLAG)) {
+      uint32_t i;
+      for (i = 0; i < fs->nkpinned; i++)
+	if (fs->kpinned[i].gc == gc)
+	  return fs->kpinned[i].slot;
+      checklimit(fs, fs->nkgc, BCMAX_D+1, "constants");
+      if (fs->nkpinned >= fs->capkpinned) {
+	uint32_t ncap = fs->capkpinned ? fs->capkpinned * 2 : 16;
+	fs->kpinned = lj_mem_realloc(L, fs->kpinned,
+	  fs->capkpinned * sizeof(*fs->kpinned),
+	  ncap * sizeof(*fs->kpinned));
+	fs->capkpinned = ncap;
+      }
+      fs->kpinned[fs->nkpinned].gc = gc;
+      fs->kpinned[fs->nkpinned].slot = (uint16_t)fs->nkgc;
+      fs->nkpinned++;
+      return fs->nkgc++;
+    }
+#endif
     return tvkslot(o);
+  }
   o->u64 = fs->nkgc;
   return fs->nkgc++;
 }
@@ -543,7 +619,12 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
   BCIns ins;
   expr_discharge(fs, e);
   if (e->k == VKSTR) {
+#ifdef STARVEJIT
+    uint32_t idx = const_str_ext(fs, e);
+    ins = (idx & SJ_KEXT_FLAG) ? bcins_kext(reg, idx) : BCINS_AD(BC_KSTR, reg, idx);
+#else
     ins = BCINS_AD(BC_KSTR, reg, const_str(fs, e));
+#endif
   } else if (e->k == VKNUM) {
 #if LJ_DUALNUM
     cTValue *tv = expr_numtv(e);
@@ -557,7 +638,14 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)k);
     else
 #endif
+    {
+#ifdef STARVEJIT
+      uint32_t idx = const_num_ext(fs, e);
+      ins = (idx & SJ_KEXT_FLAG) ? bcins_kext(reg, idx) : BCINS_AD(BC_KNUM, reg, idx);
+#else
       ins = BCINS_AD(BC_KNUM, reg, const_num(fs, e));
+#endif
+    }
 #if LJ_HASFFI
   } else if (e->k == VKCDATA) {
     fs->flags |= PROTO_FFI;
@@ -663,11 +751,27 @@ static void bcemit_store(FuncState *fs, ExpDesc *var, ExpDesc *e)
     expr_toval(fs, e);
     if (e->k <= VKTRUE)
       ins = BCINS_AD(BC_USETP, var->u.s.info, const_pri(e));
-    else if (e->k == VKSTR)
+    else if (e->k == VKSTR) {
+#ifdef STARVEJIT
+      uint32_t idx = const_str_ext(fs, e);
+      if (idx & SJ_KEXT_FLAG)
+	ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
+      else
+	ins = BCINS_AD(BC_USETS, var->u.s.info, idx);
+#else
       ins = BCINS_AD(BC_USETS, var->u.s.info, const_str(fs, e));
-    else if (e->k == VKNUM)
+#endif
+    } else if (e->k == VKNUM) {
+#ifdef STARVEJIT
+      uint32_t idx = const_num_ext(fs, e);
+      if (idx & SJ_KEXT_FLAG)
+	ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
+      else
+	ins = BCINS_AD(BC_USETN, var->u.s.info, idx);
+#else
       ins = BCINS_AD(BC_USETN, var->u.s.info, const_num(fs, e));
-    else
+#endif
+    } else
       ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
   } else if (var->k == VGLOBAL) {
     BCReg ra = expr_toanyreg(fs, e);
@@ -704,6 +808,21 @@ static void bcemit_method(FuncState *fs, ExpDesc *e, ExpDesc *key)
   fr2 = fs->ls->fr2;
   bcemit_AD(fs, BC_MOV, func+1+fr2, obj);  /* Copy object to 1st argument. */
   lj_assertFS(expr_isstrk(key), "bad usage");
+#ifdef STARVEJIT
+  idx = const_str_ext(fs, key);
+  if (idx <= BCMAX_C) {
+    bcreg_reserve(fs, 2+fr2);
+    bcemit_ABC(fs, BC_TGETS, func, obj, idx);
+  } else {
+    bcreg_reserve(fs, 3+fr2);
+    if (idx & SJ_KEXT_FLAG)
+      bcemit_INS(fs, bcins_kext(func+2+fr2, idx));
+    else
+      bcemit_AD(fs, BC_KSTR, func+2+fr2, idx);
+    bcemit_ABC(fs, BC_TGETV, func, obj, func+2+fr2);
+    fs->freereg--;
+  }
+#else
   idx = const_str(fs, key);
   if (idx <= BCMAX_C) {
     bcreg_reserve(fs, 2+fr2);
@@ -714,6 +833,7 @@ static void bcemit_method(FuncState *fs, ExpDesc *e, ExpDesc *key)
     bcemit_ABC(fs, BC_TGETV, func, obj, func+2+fr2);
     fs->freereg--;
   }
+#endif
   e->u.s.info = func;
   e->k = VNONRELOC;
 }
@@ -861,7 +981,11 @@ static void bcemit_arith(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
     op = opr-OPR_ADD+BC_ADDVV;
     /* Must discharge 2nd operand first since VINDEXED might free regs. */
     expr_toval(fs, e2);
+#ifdef STARVEJIT
+    if (expr_isnumk(e2) && (rc = const_num_ext(fs, e2)) <= BCMAX_C)
+#else
     if (expr_isnumk(e2) && (rc = const_num(fs, e2)) <= BCMAX_C)
+#endif
       op -= BC_ADDVV-BC_ADDVN;
     else
       rc = expr_toanyreg(fs, e2);
@@ -870,8 +994,13 @@ static void bcemit_arith(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
 		"bad expr type %d", e1->k);
     expr_toval(fs, e1);
     /* Avoid two consts to satisfy bytecode constraints. */
+#ifdef STARVEJIT
+    if (expr_isnumk(e1) && !expr_isnumk(e2) &&
+	(t = const_num_ext(fs, e1)) <= BCMAX_B) {
+#else
     if (expr_isnumk(e1) && !expr_isnumk(e2) &&
 	(t = const_num(fs, e1)) <= BCMAX_B) {
+#endif
       rb = rc; rc = t; op -= BC_ADDVV-BC_ADDNV;
     } else {
       rb = expr_toanyreg(fs, e1);
@@ -900,12 +1029,30 @@ static void bcemit_comp(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
     case VKNIL: case VKFALSE: case VKTRUE:
       ins = BCINS_AD(op+(BC_ISEQP-BC_ISEQV), ra, const_pri(e2));
       break;
-    case VKSTR:
+    case VKSTR: {
+#ifdef STARVEJIT
+      uint32_t idx = const_str_ext(fs, e2);
+      if (idx & SJ_KEXT_FLAG)
+	ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
+      else
+	ins = BCINS_AD(op+(BC_ISEQS-BC_ISEQV), ra, idx);
+#else
       ins = BCINS_AD(op+(BC_ISEQS-BC_ISEQV), ra, const_str(fs, e2));
+#endif
       break;
-    case VKNUM:
+    }
+    case VKNUM: {
+#ifdef STARVEJIT
+      uint32_t idx = const_num_ext(fs, e2);
+      if (idx & SJ_KEXT_FLAG)
+	ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
+      else
+	ins = BCINS_AD(op+(BC_ISEQN-BC_ISEQV), ra, idx);
+#else
       ins = BCINS_AD(op+(BC_ISEQN-BC_ISEQV), ra, const_num(fs, e2));
+#endif
       break;
+    }
     default:
       ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
       break;
@@ -1513,6 +1660,19 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   MSize i, hmask;
   checklimitgt(fs, fs->nkn, BCMAX_D+1, "constants");
   checklimitgt(fs, fs->nkgc, BCMAX_D+1, "constants");
+#ifdef STARVEJIT
+  checklimitgt(fs, fs->nkext, SJ_KEXT_MAX, "constants");
+  pt->kext = NULL;
+  pt->sizekext = 0;
+  pt->sj_luac51 = NULL;
+  pt->sj_luac51_len = 0;
+  if (fs->nkext > 0) {
+    pt->kext = lj_mem_newvec(fs->L, fs->nkext, TValue);
+    pt->sizekext = fs->nkext;
+    for (i = 0; i < fs->nkext; i++)
+      setnilV(&pt->kext[i]);
+  }
+#endif
   setmref(pt->k, kptr);
   pt->sizekn = fs->nkn;
   pt->sizekgc = fs->nkgc;
@@ -1520,7 +1680,14 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   array = tvref(kt->array);
   for (i = 0; i < kt->asize; i++)
     if (tvhaskslot(&array[i])) {
+#ifdef STARVEJIT
+      uint32_t slot = tvkslot(&array[i]);
+      TValue *tv = (slot & SJ_KEXT_FLAG)
+	? &pt->kext[slot & SJ_KEXT_MASK]
+	: &((TValue *)kptr)[slot];
+#else
       TValue *tv = &((TValue *)kptr)[tvkslot(&array[i])];
+#endif
       if (LJ_DUALNUM)
 	setintV(tv, (int32_t)i);
       else
@@ -1531,7 +1698,22 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   for (i = 0; i <= hmask; i++) {
     Node *n = &node[i];
     if (tvhaskslot(&n->val)) {
+#ifdef STARVEJIT
+      uint32_t rawslot = tvkslot(&n->val);
+      if (rawslot & SJ_KEXT_FLAG) {
+	TValue *tv = &pt->kext[rawslot & SJ_KEXT_MASK];
+	*tv = n->key;
+	if (tvisgcv(&n->key)) {
+	  lj_gc_objbarrier(fs->L, pt, gcV(&n->key));
+	  if (tvisproto(&n->key))
+	    fs_fixup_uv2(fs, gco2pt(gcV(&n->key)));
+	}
+	continue;
+      }
+      ptrdiff_t kidx = (ptrdiff_t)rawslot;
+#else
       ptrdiff_t kidx = (ptrdiff_t)tvkslot(&n->val);
+#endif
       lj_assertFS(!tvisint(&n->key), "unexpected integer key");
       if (tvisnum(&n->key)) {
 	TValue *tv = &((TValue *)kptr)[kidx];
@@ -1555,6 +1737,18 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
       }
     }
   }
+#ifdef STARVEJIT
+  if (fs->kpinned) {
+    for (i = 0; i < fs->nkpinned; i++) {
+      GCobj *o = fs->kpinned[i].gc;
+      setgcref(((GCRef *)kptr)[~(ptrdiff_t)fs->kpinned[i].slot], o);
+      lj_gc_objbarrier(fs->L, pt, o);
+    }
+    lj_mem_free(G(fs->L), fs->kpinned, fs->capkpinned * sizeof(*fs->kpinned));
+    fs->kpinned = NULL;
+    fs->nkpinned = fs->capkpinned = 0;
+  }
+#endif
 }
 
 /* Fixup upvalues for prototype, step #1. */
@@ -1772,6 +1966,12 @@ static void fs_init(LexState *ls, FuncState *fs)
   fs->freereg = 0;
   fs->nkgc = 0;
   fs->nkn = 0;
+#ifdef STARVEJIT
+  fs->nkext = 0;
+  fs->nkpinned = 0;
+  fs->capkpinned = 0;
+  fs->kpinned = NULL;
+#endif
   fs->nactvar = 0;
   fs->nuv = 0;
   fs->bl = NULL;
@@ -1821,7 +2021,11 @@ static void expr_index(FuncState *fs, ExpDesc *t, ExpDesc *e)
     }
 #endif
   } else if (expr_isstrk(e)) {
+#ifdef STARVEJIT
+    uint32_t idx = const_str_ext(fs, e);
+#else
     BCReg idx = const_str(fs, e);
+#endif
     if (idx <= BCMAX_C) {
       t->u.s.aux = ~idx;  /* -256..-1: const string key */
       return;

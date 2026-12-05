@@ -2604,6 +2604,24 @@ void lj_record_ins(jit_State *J)
       J->base[ra++] = TREF_NIL;
     if (rc >= J->maxslot) J->maxslot = rc+1;
     break;
+  case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
+  case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7: {
+#ifdef STARVEJIT
+    uint32_t kidx = ((uint32_t)(op - BC_KEXT0) << 16) + rc;
+    cTValue *tv = &J->pt->kext[kidx];
+    if (tvisstr(tv))
+      rc = lj_ir_kstr(J, strV(tv));
+    else if (tvisnum(tv))
+      rc = lj_ir_knum(J, numV(tv));
+    else if (tvispri(tv))
+      rc = TREF_PRI(itype2irt(tv));
+    else
+      lj_trace_err(J, LJ_TRERR_NYIBC);
+#else
+    lj_trace_err(J, LJ_TRERR_NYIBC);
+#endif
+    break;
+  }
 #if LJ_HASFFI
   case BC_KCDATA:
     rc = lj_ir_kgc(J, proto_kgc(J->pt, ~(ptrdiff_t)rc), IRT_CDATA);
