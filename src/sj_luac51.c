@@ -648,6 +648,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   TrCtx T;
   uint32_t pc51;
   uint8_t *is_jtarget = NULL;
+  int32_t *back_loop_end = NULL;
   int32_t *for_pair = NULL;
   uint8_t *mr_shift = NULL;
   int32_t *mr_prod_reg = NULL;
@@ -666,14 +667,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
 
   T.pcmap = (uint32_t *)calloc(p->sizecode + 1, sizeof(uint32_t));
   is_jtarget = (uint8_t *)calloc(p->sizecode + 1, 1);
+  back_loop_end = (int32_t *)calloc(p->sizecode + 1, sizeof(int32_t));
   for_pair = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
   mr_shift = (uint8_t *)calloc(p->sizecode + 1, 1);
   mr_prod_reg = (int32_t *)malloc((p->sizecode + 1) * sizeof(int32_t));
   mr_chain_head = (uint8_t *)calloc(p->sizecode + 1, 1);
   mr_chain_member = (uint8_t *)calloc(p->sizecode + 1, 1);
-  if (!T.pcmap || !is_jtarget || !for_pair || !mr_shift || !mr_prod_reg ||
+  if (!T.pcmap || !is_jtarget || !back_loop_end || !for_pair || !mr_shift || !mr_prod_reg ||
       !mr_chain_head || !mr_chain_member) {
-    free(is_jtarget); free(for_pair); free(mr_shift); free(mr_prod_reg);
+    free(is_jtarget); free(back_loop_end); free(for_pair); free(mr_shift); free(mr_prod_reg);
     free(mr_chain_head); free(mr_chain_member);
     tr_error(&T, "out of memory");
   }
@@ -694,8 +696,14 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     case L51_OP_FORLOOP:
     case L51_OP_FORPREP: {
       int32_t tgt = (int32_t)pc51 + 1 + L51_GET_sBx(ins);
-      if (tgt >= 0 && (uint32_t)tgt <= p->sizecode)
+      if (tgt >= 0 && (uint32_t)tgt <= p->sizecode) {
         is_jtarget[tgt] = 1;
+        if (op == L51_OP_JMP && tgt <= (int32_t)pc51) {
+          /* Backward JMP target -> emit BC_LOOP so while/repeat loops JIT! */
+          if ((int32_t)pc51 + 1 > back_loop_end[tgt])
+            back_loop_end[tgt] = (int32_t)pc51 + 1;
+        }
+      }
       break;
     }
     case L51_OP_LOADBOOL:
@@ -844,6 +852,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     int32_t line = tr_line(p, pc51);
 
     T.pcmap[pc51] = T.nbc;
+
+    /* Emit BC_LOOP header for while/repeat loops (backward JMP targets)
+    ** that aren't already canonical FORLOOP/TFORLOOP headers.
+    */
+    if (back_loop_end[pc51] > 0 &&
+        !(pc51 > 0 && for_pair[pc51 - 1] >= 0)) {
+      uint32_t lpc = tr_emit(&T, BCINS_AJ(BC_LOOP, T.framesize, 0), line);
+      tr_add_fixup(&T, lpc, back_loop_end[pc51]);
+    }
 
     switch (op) {
     case L51_OP_MOVE:
@@ -1595,6 +1612,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   }
 
   free(is_jtarget);
+  free(back_loop_end);
   free(for_pair);
   free(mr_shift);
   free(mr_prod_reg);
