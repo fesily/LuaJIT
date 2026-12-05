@@ -4874,8 +4874,30 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  movzx RDd, PC_RD
       |  jmp =>BC_JLOOP
     } else {
+#ifdef STARVEJIT
+      |  movzx RBd, byte [PC-4+PC2PROTO(sj_flags)]
+      |  test RBd, RBd
+      |  jnz >4
+      |5:
+#endif
       |  mov KBASE, [PC-4+PC2PROTO(k)]
       |  ins_next
+#ifdef STARVEJIT
+      |4:
+      |  test RBd, SJ_PROTO_NEEDSARG
+      |  jnz >6
+      |  movzx RBd, byte [PC-4+PC2PROTO(numparams)]
+      |  mov aword [BASE+RB*8], LJ_TNIL
+      |  jmp <5
+      |6:
+      |  mov L:RB, SAVE_L
+      |  mov L:RB->base, BASE
+      |  mov SAVE_PC, PC
+      |  mov L:CARG1, L:RB
+      |  call extern lj_tab_new_arg
+      |  mov BASE, L:RB->base
+      |  jmp <5
+#endif
     }
     |
     |3:  // Clear missing parameters.

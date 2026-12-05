@@ -734,6 +734,44 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
+#ifdef STARVEJIT
+  one = lj_ir_knum_one(J);
+  if (J->base[0]) {
+    TRef tr1 = lj_ir_tonum(J, J->base[0]);
+    if (J->base[1]) {
+      TRef tr2 = lj_ir_tonum(J, J->base[1]);
+      if (J->base[2]) lj_trace_err(J, LJ_TRERR_NYIFFU);
+      if (!tvisnumber(&rd->argv[0]) || !tvisnumber(&rd->argv[1]) ||
+          lj_num2int(numberVnum(&rd->argv[0])) > lj_num2int(numberVnum(&rd->argv[1])))
+        lj_trace_err(J, LJ_TRERR_NYIFFU);
+      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
+      tr2 = emitir(IRTI(IR_CONV), tr2, IRCONV_INT_NUM);
+      emitir(IRTGI(IR_LE), tr1, tr2);
+      tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
+      tr2 = emitir(IRTN(IR_CONV), tr2, IRCONV_NUM_INT);
+      tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+      tr2 = emitir(IRTN(IR_SUB), tr2, tr1);
+      tr2 = emitir(IRTN(IR_ADD), tr2, one);
+      tr = emitir(IRTN(IR_MUL), tr, tr2);
+      tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
+      tr = emitir(IRTN(IR_ADD), tr, tr1);
+    } else {
+      if (!tvisnumber(&rd->argv[0]) || lj_num2int(numberVnum(&rd->argv[0])) < 1)
+        lj_trace_err(J, LJ_TRERR_NYIFFU);
+      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
+      emitir(IRTGI(IR_GE), tr1, lj_ir_kint(J, 1));
+      tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
+      tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+      tr = emitir(IRTN(IR_MUL), tr, tr1);
+      tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
+      tr = emitir(IRTN(IR_ADD), tr, one);
+    }
+  } else {
+    tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+  }
+  J->base[0] = tr;
+  UNUSED(rd);
+#else
   tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
   one = lj_ir_knum_one(J);
   tr = emitir(IRTN(IR_SUB), tr, one);
@@ -754,6 +792,7 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
   }
   J->base[0] = tr;
   UNUSED(rd);
+#endif
 }
 
 /* -- Bit library fast functions ------------------------------------------ */

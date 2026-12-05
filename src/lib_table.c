@@ -315,9 +315,21 @@ static int luaopen_table_clear(lua_State *L)
 
 #include "lj_libdef.h"
 
+#ifdef STARVEJIT
+static int sj_table_setn(lua_State *L)
+{
+  lj_lib_checktab(L, 1);
+  return luaL_error(L, LUA_QL("setn") " is obsolete");
+}
+#endif
+
 LUALIB_API int luaopen_table(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_TABLIBNAME, table);
+#ifdef STARVEJIT
+  lua_pushcfunction(L, sj_table_setn);
+  lua_setfield(L, -2, "setn");
+#endif
 #if LJ_52
   lua_getglobal(L, "unpack");
   lua_setfield(L, -2, "unpack");

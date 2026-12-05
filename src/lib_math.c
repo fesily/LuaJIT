@@ -4,6 +4,9 @@
 */
 
 #include <math.h>
+#ifdef STARVEJIT
+#include <stdlib.h>
+#endif
 
 #define lib_math_c
 #define LUA_LIB
@@ -110,6 +113,7 @@ LJLIB_PUSH(1e310) LJLIB_SET(huge)
 /* Union needed for bit-pattern conversion between uint64_t and double. */
 typedef union { uint64_t u64; double d; } U64double;
 
+#ifndef STARVEJIT
 /* PRNG seeding function. */
 static void random_seed(PRNGState *rs, double d)
 {
@@ -126,12 +130,36 @@ static void random_seed(PRNGState *rs, double d)
   for (i = 0; i < 10; i++)
     (void)lj_prng_u64(rs);
 }
+#endif
 
 /* PRNG extract function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_random)		LJLIB_REC(.)
 {
   int n = (int)(L->top - L->base);
+#ifdef STARVEJIT
+  double d = (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+  switch (n) {
+  case 0:
+    setnumV(L->top++, d);
+    return 1;
+  case 1: {
+    int32_t u = lj_lib_checkint(L, 1);
+    luaL_argcheck(L, 1 <= u, 1, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * (double)u) + 1.0);
+    return 1;
+  }
+  case 2: {
+    int32_t l = lj_lib_checkint(L, 1);
+    int32_t u = lj_lib_checkint(L, 2);
+    luaL_argcheck(L, l <= u, 2, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * (double)(u - l + 1)) + (double)l);
+    return 1;
+  }
+  default:
+    return luaL_error(L, "wrong number of arguments");
+  }
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   U64double u;
   double d;
@@ -177,18 +205,24 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
   }  /* else: d is a double in range [0, 1] */
   setnumV(L->top++, d);
   return 1;
+#endif
 }
 
 /* PRNG seed function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
+#ifdef STARVEJIT
+  srand((unsigned int)lj_lib_checkint(L, 1));
+  return 0;
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   if (L->base != L->top)
     random_seed(rs, lj_lib_checknum(L, 1));
   else if (!lj_prng_seed_secure(rs))
     lj_err_caller(L, LJ_ERR_PRNGSD);
   return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------------ */
@@ -200,6 +234,10 @@ LUALIB_API int luaopen_math(lua_State *L)
   PRNGState *rs = (PRNGState *)lua_newuserdata(L, sizeof(PRNGState));
   lj_prng_seed_fixed(rs);
   LJ_LIB_REG(L, LUA_MATHLIBNAME, math);
+#ifdef STARVEJIT
+  lua_getfield(L, -1, "fmod");
+  lua_setfield(L, -2, "mod");
+#endif
   return 1;
 }
 

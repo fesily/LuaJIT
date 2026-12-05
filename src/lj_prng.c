@@ -14,6 +14,9 @@
 #include "lj_def.h"
 #include "lj_arch.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include <stdlib.h>
+#endif
 
 /* -- PRNG step function -------------------------------------------------- */
 
@@ -54,10 +57,17 @@ LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64(PRNGState *rs)
 /* PRNG step function with double in uint64_t result. */
 LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs)
 {
+#ifdef STARVEJIT
+  union { uint64_t u64; double d; } u;
+  (void)rs;
+  u.d = (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+  return u.u64;
+#else
   uint64_t z, r = 0;
   TW223_STEP(rs, z, r)
   /* Returns a double bit pattern in the range 1.0 <= d < 2.0. */
   return (r & U64x(000fffff,ffffffff)) | U64x(3ff00000,00000000);
+#endif
 }
 
 /* Condition seed: ensure k[i] MSB of u[i] are non-zero. */
