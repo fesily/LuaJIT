@@ -28,6 +28,7 @@
 #ifndef _LUAJIT_H
 #define _LUAJIT_H
 
+#include <stdint.h>
 #include "lua.h"
 
 #define LUAJIT_VERSION		"LuaJIT 2.1.ROLLING"
@@ -82,6 +83,16 @@ LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx);
 LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
                                       unsigned int (*rand_fn)(void),
                                       double rand_max);
+
+/* StarveJIT Advanced Profiler (SJProf) C API for engine integration. */
+LUA_API void starvejit_profiler_set_static_range(uintptr_t base, size_t size);
+LUA_API void starvejit_profiler_set_host_info(const char *proc_name,
+                                              uintptr_t exe_base);
+LUA_API void starvejit_profiler_zone_push(const char *name, const char *file,
+                                          int line, unsigned char cat);
+LUA_API void starvejit_profiler_zone_pop(void);
+LUA_API void starvejit_profiler_lua_enter(lua_State *L);
+LUA_API void starvejit_profiler_lua_leave(lua_State *L);
 
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

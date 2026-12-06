@@ -28,6 +28,9 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
+#ifdef STARVEJIT
+#include "sj_profiler.h"
+#endif
 
 #define GCSTEPSIZE	1024u
 #define GCSWEEPMAX	40
@@ -811,6 +814,15 @@ static void gc_minor(lua_State *L)
   global_State *g = G(L);
   GCobj *o;
   size_t udsize;
+#ifdef STARVEJIT
+  uint64_t sj_t0 = 0, sj_c0 = 0;
+  size_t sj_b0 = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    sj_b0 = (size_t)g->gc.total;
+    sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_MINOR);
+    if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+  }
+#endif
 
   lj_assertG(tvref(g->jit_base) == NULL, "minor GC on trace");
   lj_assertG((g->gc.genflags & LJ_GC_GEN_ACTIVE) && g->gc.state == GCSpause,
@@ -933,6 +945,10 @@ static void gc_minor(lua_State *L)
     g->gc.state = GCSpause;
     g->gc.debt = 0;
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_t0))
+    sj_prof_gc_end(g, SJ_PROF_GC_MINOR, sj_t0, sj_c0, sj_b0);
+#endif
 }
 
 /* -- Collector ----------------------------------------------------------- */
@@ -941,6 +957,15 @@ static void gc_minor(lua_State *L)
 static void atomic(global_State *g, lua_State *L)
 {
   size_t udsize;
+#ifdef STARVEJIT
+  uint64_t sj_t0 = 0, sj_c0 = 0;
+  size_t sj_b0 = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    sj_b0 = (size_t)g->gc.total;
+    sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_ATOMIC);
+    if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+  }
+#endif
 
   gc_mark_uv(g);  /* Need to remark open upvalues (the thread may be dead). */
   gc_propagate_gray(g);  /* Propagate any left-overs. */
@@ -988,6 +1013,10 @@ static void atomic(global_State *g, lua_State *L)
     if (g->gcgen.strdirty)
       memset(g->gcgen.strdirty, 0, g->gcgen.strdirty_words * sizeof(uint32_t));
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_t0))
+    sj_prof_gc_end(g, SJ_PROF_GC_ATOMIC, sj_t0, sj_c0, sj_b0);
+#endif
 }
 
 /* GC state machine. Returns a cost estimate for each step performed. */
@@ -1110,14 +1139,33 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   }
   if (g->gc.total > g->gc.threshold)
     g->gc.debt += g->gc.total - g->gc.threshold;
+#ifdef STARVEJIT
+  {
+    uint64_t sj_t0 = 0, sj_c0 = 0;
+    size_t sj_b0 = 0;
+    if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+      sj_b0 = (size_t)g->gc.total;
+      sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_MAJOR_STEP);
+      if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+    }
+#endif
   do {
     lim -= (GCSize)gc_onestep(L);
     if (g->gc.state == GCSpause) {
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_t0))
+        sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
+#endif
       gc_set_threshold(g);
       g->vmstate = ostate;
       return 1;  /* Finished a GC cycle. */
     }
   } while (sizeof(lim) == 8 ? ((int64_t)lim > 0) : ((int32_t)lim > 0));
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_t0))
+      sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
+  }
+#endif
   if (g->gc.debt < GCSTEPSIZE) {
     g->gc.threshold = g->gc.total + GCSTEPSIZE;
     g->vmstate = ostate;
@@ -1157,6 +1205,15 @@ void lj_gc_fullgc(lua_State *L)
 {
   global_State *g = G(L);
   int32_t ostate = g->vmstate;
+#ifdef STARVEJIT
+  uint64_t sj_t0 = 0, sj_c0 = 0;
+  size_t sj_b0 = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    sj_b0 = (size_t)g->gc.total;
+    sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_FULL);
+    if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+  }
+#endif
   setvmstate(g, GC);
   g->gc.genflags &= (uint8_t)~(LJ_GC_GEN_MINORPEND | LJ_GC_GEN_WHITENING |
 			       LJ_GC_GEN_NEEDMAJOR);
@@ -1188,6 +1245,10 @@ void lj_gc_fullgc(lua_State *L)
   g->gc.genflags |= LJ_GC_GEN_MAJOR2GEN;
   do { gc_onestep(L); } while (g->gc.state != GCSpause);
   gc_set_threshold(g);
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_t0))
+    sj_prof_gc_end(g, SJ_PROF_GC_FULL, sj_t0, sj_c0, sj_b0);
+#endif
   g->vmstate = ostate;
 }
 

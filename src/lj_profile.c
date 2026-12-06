@@ -61,6 +61,11 @@ typedef struct ProfileState {
   void *data;			/* Profiler callback data. */
   SBuf sb;			/* String buffer for stack dumps. */
   int interval;			/* Sample interval in milliseconds. */
+#ifdef STARVEJIT
+  int interval_us;		/* Sample interval in microseconds (if > 0). */
+  int raw_vmstate;		/* Raw g->vmstate (TraceNo >= 0 or ~LJ_VMST_*). */
+  sj_profile_tick_fn tick_hook;	/* Optional async timer-thread tick hook. */
+#endif
   int samples;			/* Number of samples for next callback. */
   int vmstate;			/* VM state when profile timer triggered. */
 #if LJ_PROFILE_SIGPROF
@@ -68,6 +73,7 @@ typedef struct ProfileState {
 #elif LJ_PROFILE_PTHREAD
   pthread_mutex_t lock;		/* g->hookmask update lock. */
   pthread_t thread;		/* Timer thread. */
+  int thread_started;		/* Non-zero if pthread_create succeeded. */
   int abort;			/* Abort timer thread. */
 #elif LJ_PROFILE_WTHREAD
 #if LJ_TARGET_WINDOWS
@@ -88,6 +94,18 @@ typedef struct ProfileState {
 ** multiple VMs in multiple threads, but only profile one at a time.
 */
 static ProfileState profile_state;
+
+#ifdef STARVEJIT
+void lj_profile_set_tick_hook(sj_profile_tick_fn fn)
+{
+  __atomic_store_n(&profile_state.tick_hook, fn, __ATOMIC_RELEASE);
+}
+
+int lj_profile_last_vmstate(void)
+{
+  return profile_state.raw_vmstate;
+}
+#endif
 
 /* Default sample interval in milliseconds. */
 #define LJ_PROFILE_INTERVAL_DEFAULT	10
@@ -165,13 +183,37 @@ void LJ_FASTCALL lj_profile_interpreter(lua_State *L)
 /* Trigger profile hook. Asynchronous call from OS-specific profile timer. */
 static void profile_trigger(ProfileState *ps)
 {
-  global_State *g = ps->g;
+  global_State *g;
   uint8_t mask;
+#ifdef STARVEJIT
+  int st_snap = ~LJ_VMST_C;
+  sj_profile_tick_fn thook = NULL;
+  int arm_lua = 1;
+#endif
   profile_lock(ps);
+  g = ps->g;
+  if (!g) {
+    profile_unlock(ps);
+    return;
+  }
+#ifdef STARVEJIT
+  st_snap = g->vmstate;
+  thook = __atomic_load_n(&ps->tick_hook, __ATOMIC_ACQUIRE);
+  if (thook) arm_lua = thook(g, st_snap);
+  if (!arm_lua) {
+    profile_unlock(ps);
+    return;
+  }
+#endif
   ps->samples++;  /* Always increment number of samples. */
   mask = g->hookmask;
   if (!(mask & (HOOK_PROFILE|HOOK_VMEVENT|HOOK_GC))) {  /* Set profile hook. */
     int st = g->vmstate;
+#ifdef STARVEJIT
+    if (st >= 0 && __atomic_load_n(&g->sj_in_jit_ccall, __ATOMIC_RELAXED) != 0)
+      st = ~LJ_VMST_C;
+    ps->raw_vmstate = st;
+#endif
     ps->vmstate = st >= 0 ? 'N' :
 		  st == ~LJ_VMST_INTERP ? 'I' :
 		  st == ~LJ_VMST_C ? 'C' :
@@ -227,11 +269,19 @@ static void profile_timer_stop(ProfileState *ps)
 /* POSIX timer thread. */
 static void *profile_thread(ProfileState *ps)
 {
-  int interval = ps->interval;
 #if !LJ_TARGET_PS3
   struct timespec ts;
+#ifdef STARVEJIT
+  int us = ps->interval_us > 0 ? ps->interval_us : ps->interval * 1000;
+  ts.tv_sec = us / 1000000;
+  ts.tv_nsec = (us % 1000000) * 1000L;
+#else
+  int interval = ps->interval;
   ts.tv_sec = interval / 1000;
   ts.tv_nsec = (interval % 1000) * 1000000;
+#endif
+#else
+  int interval = ps->interval;
 #endif
   while (1) {
 #if LJ_TARGET_PS3
@@ -239,7 +289,7 @@ static void *profile_thread(ProfileState *ps)
 #else
     nanosleep(&ts, NULL);
 #endif
-    if (ps->abort) break;
+    if (__atomic_load_n(&ps->abort, __ATOMIC_ACQUIRE)) break;
     profile_trigger(ps);
   }
   return NULL;
@@ -249,15 +299,19 @@ static void *profile_thread(ProfileState *ps)
 static void profile_timer_start(ProfileState *ps)
 {
   pthread_mutex_init(&ps->lock, 0);
-  ps->abort = 0;
-  pthread_create(&ps->thread, NULL, (void *(*)(void *))profile_thread, ps);
+  __atomic_store_n(&ps->abort, 0, __ATOMIC_RELEASE);
+  ps->thread_started = (pthread_create(&ps->thread, NULL,
+                        (void *(*)(void *))profile_thread, ps) == 0);
 }
 
 /* Stop profiling timer thread. */
 static void profile_timer_stop(ProfileState *ps)
 {
-  ps->abort = 1;
-  pthread_join(ps->thread, NULL);
+  __atomic_store_n(&ps->abort, 1, __ATOMIC_RELEASE);
+  if (ps->thread_started) {
+    pthread_join(ps->thread, NULL);
+    ps->thread_started = 0;
+  }
   pthread_mutex_destroy(&ps->lock);
 }
 
@@ -268,16 +322,22 @@ static DWORD WINAPI profile_thread(void *psx)
 {
   ProfileState *ps = (ProfileState *)psx;
   int interval = ps->interval;
+#ifdef STARVEJIT
+  if (ps->interval_us > 0) {
+    interval = (ps->interval_us + 999) / 1000;
+    if (interval < 1) interval = 1;
+  }
+#endif
 #if LJ_TARGET_WINDOWS && !LJ_TARGET_UWP
-  ps->wmm_tbp(interval);
+  if (ps->wmm_tbp) ps->wmm_tbp(interval);
 #endif
   while (1) {
     Sleep(interval);
-    if (ps->abort) break;
+    if (__atomic_load_n(&ps->abort, __ATOMIC_ACQUIRE)) break;
     profile_trigger(ps);
   }
 #if LJ_TARGET_WINDOWS && !LJ_TARGET_UWP
-  ps->wmm_tep(interval);
+  if (ps->wmm_tep) ps->wmm_tep(interval);
 #endif
   return 0;
 }
@@ -293,21 +353,26 @@ static void profile_timer_start(ProfileState *ps)
       ps->wmm_tep = (WMM_TPFUNC)GetProcAddress(ps->wmm, "timeEndPeriod");
       if (!ps->wmm_tbp || !ps->wmm_tep) {
 	ps->wmm = NULL;
-	return;
+	ps->wmm_tbp = NULL;
+	ps->wmm_tep = NULL;
       }
     }
   }
 #endif
   InitializeCriticalSection(&ps->lock);
-  ps->abort = 0;
+  __atomic_store_n(&ps->abort, 0, __ATOMIC_RELEASE);
   ps->thread = CreateThread(NULL, 0, profile_thread, ps, 0, NULL);
 }
 
 /* Stop profiling timer thread. */
 static void profile_timer_stop(ProfileState *ps)
 {
-  ps->abort = 1;
-  WaitForSingleObject(ps->thread, INFINITE);
+  __atomic_store_n(&ps->abort, 1, __ATOMIC_RELEASE);
+  if (ps->thread) {
+    WaitForSingleObject(ps->thread, INFINITE);
+    CloseHandle(ps->thread);
+    ps->thread = NULL;
+  }
   DeleteCriticalSection(&ps->lock);
 }
 
@@ -321,6 +386,9 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 {
   ProfileState *ps = &profile_state;
   int interval = LJ_PROFILE_INTERVAL_DEFAULT;
+#ifdef STARVEJIT
+  int interval_us = 0;
+#endif
   while (*mode) {
     int m = *mode++;
     switch (m) {
@@ -330,6 +398,15 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 	interval = interval * 10 + (*mode++ - '0');
       if (interval <= 0) interval = 1;
       break;
+#ifdef STARVEJIT
+    case 'u':
+      interval_us = 0;
+      while (*mode >= '0' && *mode <= '9')
+	interval_us = interval_us * 10 + (*mode++ - '0');
+      if (interval_us < 100) interval_us = 100;
+      interval = (interval_us + 999) / 1000;
+      break;
+#endif
 #if LJ_HASJIT
     case 'l': case 'f':
       L2J(L)->prof_mode = m;
@@ -344,13 +421,24 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
     luaJIT_profile_stop(L);
     if (ps->g) return;  /* Profiler in use by another VM. */
   }
-  ps->g = G(L);
   ps->interval = interval;
+#ifdef STARVEJIT
+  ps->interval_us = interval_us;
+  ps->raw_vmstate = ~LJ_VMST_C;
+#endif
   ps->cb = cb;
   ps->data = data;
   ps->samples = 0;
   lj_buf_init(L, &ps->sb);
+#ifdef STARVEJIT
+  /* Publish ps->g on main thread before spawning timer thread (pthread_create
+     / CreateThread provides the release barrier for timer thread visibility). */
+  ps->g = G(L);
   profile_timer_start(ps);
+#else
+  ps->g = G(L);
+  profile_timer_start(ps);
+#endif
 }
 
 /* Stop profiling. */
@@ -359,13 +447,27 @@ LUA_API void luaJIT_profile_stop(lua_State *L)
   ProfileState *ps = &profile_state;
   global_State *g = ps->g;
   if (G(L) == g) {  /* Only stop profiler if started by this VM. */
+#ifdef STARVEJIT
+    /* Join timer thread BEFORE clearing ps->g, tick_hook, and ps->lock! */
+    profile_timer_stop(ps);
+    __atomic_store_n(&ps->tick_hook, NULL, __ATOMIC_RELEASE);
+    ps->g = NULL;
+#else
     ps->g = NULL;
     profile_timer_stop(ps);
+#endif
     g->hookmask &= ~HOOK_PROFILE;
     lj_dispatch_update(g, 0);
 #if LJ_HASJIT
+#ifdef STARVEJIT
+    if (G2J(g)->prof_mode) {
+      G2J(g)->prof_mode = 0;
+      lj_trace_flushall(L);
+    }
+#else
     G2J(g)->prof_mode = 0;
     lj_trace_flushall(L);
+#endif
 #endif
     lj_buf_free(g, &ps->sb);
     ps->sb.w = ps->sb.e = NULL;

@@ -31,6 +31,9 @@
 #include "lj_vmevent.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include "sj_profiler.h"
+#endif
 #include <stdlib.h>
 
 /* -- Error handling ------------------------------------------------------ */
@@ -402,6 +405,13 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
   uint32_t live_count = 0, nroots = 0, nvictim = 0, evicted = 0;
   TraceNo i;
   int result = 0;
+#ifdef STARVEJIT
+  uint64_t sj_t0 = 0, sj_c0 = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    sj_t0 = sj_prof_wall_ns();
+    sj_c0 = sj_prof_fast_cpu_ns();
+  }
+#endif
 
   if ((J2G(J)->hookmask & HOOK_GC) || N <= 2)
     return 0;
@@ -663,7 +673,13 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
 
   /* Phase D: Reclaim any MCode areas that are now completely empty. */
   {
+    size_t mc_before = J->szallmcarea;
     int mc_reclaimed = lj_mcode_reclaim(J);
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag && evicted > 0 && sj_t0))
+      sj_prof_trace_evict(J, evicted, mc_before, sj_t0, sj_c0);
+#endif
+    (void)mc_before;
     result = need_mcode ? mc_reclaimed : (evicted > 0);
   }
 
@@ -714,6 +730,10 @@ int lj_trace_flushall(lua_State *L)
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "flush"));
   );
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_flush(J);
+#endif
   return 0;
 }
 
@@ -1095,6 +1115,10 @@ static void trace_stop(jit_State *J)
     }
   }
   trace_save(J, T);
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_stop(J, T);
+#endif
 
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "stop"));
@@ -1169,6 +1193,10 @@ static int trace_abort(jit_State *J)
   /* Is there anything to abort? */
   traceno = J->cur.traceno;
   if (traceno) {
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_trace_abort(J, e);
+#endif
     J->cur.link = 0;
     J->cur.linktype = LJ_TRLINK_NONE;
     lj_vmevent_send(J2G(J), TRACE,
@@ -1270,6 +1298,10 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
       break;
 
     case LJ_TRACE_END:
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+	sj_prof_trace_compile_begin(J);
+#endif
       trace_pendpatch(J, 1);
       J->loopref = 0;
       if ((J->flags & JIT_F_OPT_LOOP) &&
@@ -1277,6 +1309,10 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
 	setvmstate(J2G(J), OPT);
 	lj_opt_dce(J);
 	if (lj_opt_loop(J)) {  /* Loop optimization failed? */
+#ifdef STARVEJIT
+	  if (LJ_UNLIKELY(sj_prof_vm_flag))
+	    sj_prof_trace_compile_cancel(J);
+#endif
 	  J->cur.link = 0;
 	  J->cur.linktype = LJ_TRLINK_NONE;
 	  J->loopref = J->cur.nins;
@@ -1517,6 +1553,8 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
   if (errcode) {
 #ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_trace_exit(J, J->parent, J->exitno, NULL);
     G(L)->sj_ccall_poly_flag = 0;
     G(L)->sj_ccall_grow_need = 0;
     if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush)) {
@@ -1526,6 +1564,10 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
 #endif
     return -errcode;  /* Return negated error code. */
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_exit(J, J->parent, J->exitno, exd.pc);
+#endif
 
   if (exitcode) copyTV(L, L->top++, &exiterr);  /* Anchor the error object. */
 

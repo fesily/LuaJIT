@@ -33,6 +33,9 @@
 #include "lj_vm.h"
 #include "lj_vmevent.h"
 #include "lj_lib.h"
+#ifdef STARVEJIT
+#include "sj_profiler.h"
+#endif
 
 #include "luajit.h"
 
@@ -749,6 +752,38 @@ static void jit_init(lua_State *L)
 }
 #endif
 
+#ifdef STARVEJIT
+/* Lazy __index loader for starvejit.profiler so startup GC heap accounting
+   stays unchanged until the profiler is actually accessed, while keeping
+   starvejit.profiler.* usable directly without require(). */
+static int sj_starvejit_index(lua_State *L)
+{
+  if (lua_type(L, 2) == LUA_TSTRING) {
+    size_t len = 0;
+    const char *key = lua_tolstring(L, 2, &len);
+    if (key && len == 8 && memcmp(key, "profiler", 8) == 0) {
+      luaL_findtable(L, LUA_REGISTRYINDEX, "_LOADED", 16);
+      lua_getfield(L, -1, LUA_STARVEJITLIBNAME ".profiler");
+      if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        sj_profiler_open(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, -3, LUA_STARVEJITLIBNAME ".profiler");
+      }
+      lua_remove(L, -2);
+      if (lua_istable(L, 1)) {
+        lua_pushvalue(L, 2);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, 1);
+      }
+      return 1;
+    }
+  }
+  lua_pushnil(L);
+  return 1;
+}
+#endif
+
 LUALIB_API int luaopen_jit(lua_State *L)
 {
 #if LJ_HASJIT
@@ -774,6 +809,20 @@ LUALIB_API int luaopen_jit(lua_State *L)
   LJ_LIB_REG(L, LUA_JITLIBNAME ".opt", jit_opt);
 #endif
   L->top -= 2;
+#ifdef STARVEJIT
+  /* Preload starvejit.profiler AND attach a lazy __index on starvejit so
+     starvejit.profiler.* works without require(), with zero startup bloat
+     and zero jit.* leakage (FR-4 stealth). */
+  lj_lib_prereg(L, LUA_STARVEJITLIBNAME ".profiler", sj_profiler_open, tabref(L->env));
+  lua_getfield(L, LUA_GLOBALSINDEX, LUA_STARVEJITLIBNAME);
+  if (lua_istable(L, -1)) {
+    lua_createtable(L, 0, 1);
+    lua_pushcfunction(L, sj_starvejit_index);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+  }
+  lua_pop(L, 1);
+#endif
   return 1;
 }
 
