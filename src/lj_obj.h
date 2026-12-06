@@ -652,6 +652,18 @@ typedef struct GCGenState {
   GCSize old_bytes;	/* Live heap size baseline after last major GC. */
   uint32_t *strdirty;	/* Bitset of string hash buckets with young strings. */
   MSize strdirty_words;	/* Allocated word count of strdirty bitset. */
+  /* Incremental GCSseparate state. */
+  MRef sep_p;		/* Current GCRef * cursor walking mainthread->nextgc. */
+  GCRef sep_head;	/* Original mainthread->nextgc head at atomic1 (S_new boundary). */
+  size_t sep_udsize;	/* Separated userdata bytes accumulated in GCSseparate. */
+  /* Adaptive nursery, LUA_GCSTEP, immediate-free finalizer & DST budget state. */
+  GCSize last_minor_after;	/* g->gc.total after last minor/major GC. */
+  GCSize step_accum;		/* Accumulated LUA_GCSTEP credit when auto_gc_disabled. */
+  uint32_t budget_skip_frames;	/* Consecutive budgeted UpdateGC calls skipping minor GC. */
+  uint8_t minor_backoff;	/* Adaptive nursery shift (0..2) after >75% survival. */
+  uint8_t in_finalizer;		/* Non-zero while running a candidate C __gc finalizer. */
+  uint8_t fin_dirty;		/* Set on any mutating/reentrant API call in C finalizer. */
+  uint8_t auto_gc_disabled;	/* Persistent Klei L+0xc0 == 0 auto-GC disable gate. */
 } GCGenState;
 
 /* String interning state. */

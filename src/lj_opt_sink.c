@@ -86,8 +86,12 @@ static void sink_mark_ins(jit_State *J)
     switch (ir->o) {
     case IR_BASE:
       return;  /* Finished. */
-    case IR_ALOAD: case IR_HLOAD: case IR_XLOAD: case IR_TBAR: case IR_ALEN:
+    case IR_ALOAD: case IR_HLOAD: case IR_XLOAD: case IR_ALEN:
       irt_setmark(IR(ir->op1)->t);  /* Mark ref for remaining loads. */
+      break;
+    case IR_TBAR:
+      irt_setmark(IR(ir->op1)->t);  /* Mark table and checked GC object. */
+      if (ir->op2 >= REF_FIRST) irt_setmark(IR(ir->op2)->t);
       break;
     case IR_FLOAD:
       if (irt_ismarked(ir->t) || ir->op2 == IRFL_TAB_META)

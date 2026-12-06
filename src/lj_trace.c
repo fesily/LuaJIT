@@ -783,7 +783,7 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
   /* Phase C: Maintain incremental GC tri-color invariant & age surviving hits. */
   {
     global_State *g = J2G(J);
-    int need_barrier = (g->gc.state == GCSpropagate || g->gc.state == GCSatomic);
+    int need_barrier = (g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2);
     for (i = 1; i < N; i++) {
       if (keep[i]) {
         GCtrace *T = traceref(J, i);
@@ -1792,7 +1792,8 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     } else if (G(L)->sj_ccall_poly_flag || G(L)->sj_ccall_grow_need ||
                G(L)->sj_ccall_need_flush) {
       sj_ehint = SJ_PROF_EXIT_CCALL_POLY;
-    } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize ||
+    } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
+               G(L)->gc.state == GCSfinalize ||
                (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND)) {
       sj_ehint = SJ_PROF_EXIT_GC;
     }
@@ -1863,7 +1864,8 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     return -exitcode;
   } else if (LJ_HASPROFILE && (G(L)->hookmask & HOOK_PROFILE)) {
     /* Just exit to interpreter. */
-  } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize ||
+  } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
+	     G(L)->gc.state == GCSfinalize ||
 	     (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND)) {
     if (!(G(L)->hookmask & HOOK_GC))
       lj_gc_step(L);  /* Exited because of GC: drive GC forward. */

@@ -188,14 +188,14 @@ void LJ_FASTCALL lj_tab_new_arg(lua_State *L)
     if (!tvisnil(src)) {
       TValue *dst = lj_tab_setint(L, t, i + 1);
       copyTV(L, dst, src);
-      lj_gc_anybarriert(L, t);
+      lj_gc_barriert(L, t, dst);
     }
   }
   nkey = lj_str_newlit(L, "n");
   {
     TValue *dst = lj_tab_setstr(L, t, nkey);
     setnumV(dst, (lua_Number)nvararg);
-    lj_gc_anybarriert(L, t);
+    lj_gc_objbarriert(L, t, nkey);
   }
   base = restorestack(L, base_off);
   settabV(L, base + pt->numparams, t);
@@ -609,7 +609,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   n->key.u64 = key->u64;
   if (LJ_UNLIKELY(tvismzero(&n->key)))
     n->key.u64 = 0;
-  lj_gc_anybarriert(L, t);
+  lj_gc_barriert(L, t, key);
   lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
   return &n->val;
 }

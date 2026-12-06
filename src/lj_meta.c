@@ -162,8 +162,8 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
   return NULL;  /* unreachable */
 }
 
-/* Helper for TSET*. __newindex chain and metamethod. */
-TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
+/* Helper for TSET*. __newindex chain and metamethod (with checked barrier). */
+TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
 {
   TValue tmp;
   int loop;
@@ -174,17 +174,32 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
       cTValue *tv = lj_tab_get(L, t, k);
       if (LJ_LIKELY(!tvisnil(tv))) {
 	t->nomm = 0;  /* Invalidate negative metamethod cache. */
-	lj_gc_anybarriert(L, t);
+	if (v) { lj_gc_barriert(L, t, v); }
+	else { lj_gc_anybarriert(L, t); }
 	return (TValue *)tv;
       } else if (!(mo = lj_meta_fast(L, tabref(t->metatable), MM_newindex))) {
 	t->nomm = 0;  /* Invalidate negative metamethod cache. */
-	lj_gc_anybarriert(L, t);
-	if (tv != niltv(L))
+	if (tv != niltv(L)) {
+	  /* Recycled nil slot (may be hash tombstone with GC key). */
+	  if (v) {
+	    if (!tvisnil(v)) {
+	      lj_gc_barriert(L, t, k);
+	      lj_gc_barriert(L, t, v);
+	    }
+	  } else {
+	    lj_gc_anybarriert(L, t);
+	  }
 	  return (TValue *)tv;
+	}
 	if (tvisnil(k)) lj_err_msg(L, LJ_ERR_NILIDX);
 	else if (tvisint(k)) { setnumV(&tmp, (lua_Number)intV(k)); k = &tmp; }
 	else if (tvisnum(k) && tvisnan(k)) lj_err_msg(L, LJ_ERR_NANIDX);
-	return lj_tab_newkey(L, t, k);
+	{
+	  TValue *res = lj_tab_newkey(L, t, k);
+	  if (v) { lj_gc_barriert(L, t, v); }
+	  else { lj_gc_anybarriert(L, t); }
+	  return res;
+	}
       }
     } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_newindex))) {
       lj_err_optype(L, o, LJ_ERR_OPINDEX);
@@ -200,6 +215,11 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
   }
   lj_err_msg(L, LJ_ERR_SETLOOP);
   return NULL;  /* unreachable */
+}
+
+TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
+{
+  return lj_meta_tsetv(L, o, k, NULL);
 }
 
 static cTValue *str2num(cTValue *o, TValue *n)

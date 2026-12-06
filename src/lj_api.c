@@ -92,6 +92,7 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
 static void sj_api_vm_call(lua_State *L, TValue *base, int nresults)
 {
   global_State *g = G(L);
+  lj_gc_mark_fin_dirty(g);
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
     SJCCallReenterState st;
     sj_ccall_reenter_begin(L, &st);
@@ -106,7 +107,11 @@ static void sj_api_vm_call(lua_State *L, TValue *base, int nresults)
   lj_vm_call(L, base, nresults);
 }
 #else
-#define sj_api_vm_call(L, base, nresults) lj_vm_call((L), (base), (nresults))
+static void sj_api_vm_call(lua_State *L, TValue *base, int nresults)
+{
+  lj_gc_mark_fin_dirty(G(L));
+  lj_vm_call(L, base, nresults);
+}
 #endif
 
 static TValue *index2adr(lua_State *L, int idx)
@@ -202,6 +207,7 @@ LUA_API void lua_xmove(lua_State *L, lua_State *to, int n)
 {
   TValue *f, *t;
   if (L == to) return;
+  lj_gc_mark_fin_dirty(G(L));
   lj_checkapi_slot(n);
   lj_checkapi(G(L) == G(to), "move across global states");
   lj_state_checkstack(to, (MSize)n);
@@ -258,6 +264,8 @@ LUA_API void lua_insert(lua_State *L, int idx)
 
 static void copy_slot(lua_State *L, TValue *f, int idx)
 {
+  if (idx <= LUA_REGISTRYINDEX)
+    lj_gc_mark_fin_dirty(G(L));
   if (idx == LUA_GLOBALSINDEX) {
     lj_checkapi(tvistab(f), "stack slot %d is not a table", idx);
     /* NOBARRIER: A thread (i.e. L) is never black. */
@@ -760,6 +768,7 @@ LUA_API const char *lua_pushfstring(lua_State *L, const char *fmt, ...)
 LUA_API void lua_pushcclosure(lua_State *L, lua_CFunction f, int n)
 {
   GCfunc *fn;
+  lj_gc_mark_fin_dirty(G(L));
   lj_gc_check(L);
   lj_checkapi_slot(n);
   fn = lj_func_newC(L, (MSize)n, getcurrenv(L));
@@ -797,7 +806,9 @@ LUA_API void lua_createtable(lua_State *L, int narray, int nrec)
 LUALIB_API int luaL_newmetatable(lua_State *L, const char *tname)
 {
   GCtab *regt = tabV(registry(L));
-  TValue *tv = lj_tab_setstr(L, regt, lj_str_newz(L, tname));
+  TValue *tv;
+  lj_gc_mark_fin_dirty(G(L));
+  tv = lj_tab_setstr(L, regt, lj_str_newz(L, tname));
   if (tvisnil(tv)) {
     GCtab *mt = lj_tab_new(L, 0, 1);
     settabV(L, tv, mt);
@@ -820,6 +831,7 @@ LUA_API int lua_pushthread(lua_State *L)
 LUA_API lua_State *lua_newthread(lua_State *L)
 {
   lua_State *L1;
+  lj_gc_mark_fin_dirty(G(L));
   lj_gc_check(L);
   L1 = lj_state_new(L);
   setthreadV(L, L->top, L1);
@@ -1000,6 +1012,7 @@ LUA_API void lua_upvaluejoin(lua_State *L, int idx1, int n1, int idx2, int n2)
 {
   GCfunc *fn1 = funcV(index2adr(L, idx1));
   GCfunc *fn2 = funcV(index2adr(L, idx2));
+  lj_gc_mark_fin_dirty(G(L));
   n1--; n2--;
   lj_checkapi(isluafunc(fn1), "stack slot %d is not a Lua function", idx1);
   lj_checkapi(isluafunc(fn2), "stack slot %d is not a Lua function", idx2);
@@ -1035,9 +1048,10 @@ LUA_API void lua_settable(lua_State *L, int idx)
   TValue *o;
   cTValue *t = index2adr_check(L, idx);
   lj_checkapi_slot(2);
-  o = lj_meta_tset(L, t, L->top-2);
+  lj_gc_mark_fin_dirty(G(L));
+  o = lj_meta_tsetv(L, t, L->top-2, L->top-1);
   if (o) {
-    /* NOBARRIER: lj_meta_tset ensures the table is not black. */
+    /* NOBARRIER: lj_meta_tsetv handled the checked table write barrier. */
     L->top -= 2;
     copyTV(L, o, L->top+1);
   } else {
@@ -1055,10 +1069,11 @@ LUA_API void lua_setfield(lua_State *L, int idx, const char *k)
   TValue key;
   cTValue *t = index2adr_check(L, idx);
   lj_checkapi_slot(1);
+  lj_gc_mark_fin_dirty(G(L));
   setstrV(L, &key, lj_str_newz(L, k));
-  o = lj_meta_tset(L, t, &key);
+  o = lj_meta_tsetv(L, t, &key, L->top-1);
   if (o) {
-    /* NOBARRIER: lj_meta_tset ensures the table is not black. */
+    /* NOBARRIER: lj_meta_tsetv handled the checked table write barrier. */
     copyTV(L, o, --L->top);
   } else {
     TValue *base = L->top;
@@ -1074,10 +1089,14 @@ LUA_API void lua_rawset(lua_State *L, int idx)
   GCtab *t = tabV(index2adr(L, idx));
   TValue *dst, *key;
   lj_checkapi_slot(2);
+  lj_gc_mark_fin_dirty(G(L));
   key = L->top-2;
   dst = lj_tab_set(L, t, key);
   copyTV(L, dst, key+1);
-  lj_gc_anybarriert(L, t);
+  if (!tvisnil(dst)) {
+    lj_gc_barriert(L, t, key);
+    lj_gc_barriert(L, t, dst);
+  }
   L->top = key;
 }
 
@@ -1086,6 +1105,7 @@ LUA_API void lua_rawseti(lua_State *L, int idx, int n)
   GCtab *t = tabV(index2adr(L, idx));
   TValue *dst, *src;
   lj_checkapi_slot(1);
+  lj_gc_mark_fin_dirty(G(L));
   dst = lj_tab_setint(L, t, n);
   src = L->top-1;
   copyTV(L, dst, src);
@@ -1099,6 +1119,7 @@ LUA_API int lua_setmetatable(lua_State *L, int idx)
   GCtab *mt;
   cTValue *o = index2adr_check(L, idx);
   lj_checkapi_slot(1);
+  lj_gc_mark_fin_dirty(G(L));
   if (tvisnil(L->top-1)) {
     mt = NULL;
   } else {
@@ -1152,6 +1173,7 @@ LUA_API int lua_setfenv(lua_State *L, int idx)
   cTValue *o = index2adr_check(L, idx);
   GCtab *t;
   lj_checkapi_slot(1);
+  lj_gc_mark_fin_dirty(G(L));
   lj_checkapi(tvistab(L->top-1), "top stack slot is not a table");
   t = tabV(L->top-1);
   if (tvisfunc(o)) {
@@ -1176,6 +1198,7 @@ LUA_API const char *lua_setupvalue(lua_State *L, int idx, int n)
   GCobj *o;
   const char *name;
   lj_checkapi_slot(1);
+  lj_gc_mark_fin_dirty(G(L));
   name = lj_debug_uvnamev(f, (uint32_t)(n-1), &val, &o);
   if (name) {
     L->top--;
@@ -1237,6 +1260,7 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
   uint8_t oldh = hook_save(g);
   ptrdiff_t ef;
   int status;
+  lj_gc_mark_fin_dirty(g);
 #if defined(STARVEJIT) && LJ_HASJIT
   SJCCallReenterState sj_st;
   sj_st.active = 0;
@@ -1283,6 +1307,7 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   global_State *g = G(L);
   uint8_t oldh = hook_save(g);
   int status;
+  lj_gc_mark_fin_dirty(g);
 #if defined(STARVEJIT) && LJ_HASJIT
   SJCCallReenterState sj_st;
   sj_st.active = 0;
@@ -1374,6 +1399,7 @@ LUA_API int lua_yield(lua_State *L, int nresults)
 
 LUA_API int lua_resume(lua_State *L, int nargs)
 {
+  lj_gc_mark_fin_dirty(G(L));
   if (L->cframe == NULL && L->status <= LUA_YIELD) {
 #if defined(STARVEJIT) && LJ_HASJIT
     global_State *g = G(L);
@@ -1427,13 +1453,19 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
 #endif
   switch (what) {
   case LUA_GCSTOP:
+    lj_gc_mark_fin_dirty(g);
     g->gc.threshold = LJ_MAX_MEM;
     g->gc.genflags &= (uint8_t)~LJ_GC_GEN_MINORPEND;
     break;
   case LUA_GCRESTART:
-    g->gc.threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;
+    lj_gc_mark_fin_dirty(g);
+    if (g->gcgen.auto_gc_disabled)
+      g->gc.threshold = LJ_MAX_MEM;
+    else
+      g->gc.threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;
     break;
   case LUA_GCCOLLECT:
+    lj_gc_mark_fin_dirty(g);
     lj_gc_fullgc(L);
     break;
   case LUA_GCCOUNT:
@@ -1444,12 +1476,49 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     break;
   case LUA_GCSTEP: {
     GCSize a = (GCSize)data << 10;
-    g->gc.threshold = (a <= g->gc.total) ? (g->gc.total - a) : 0;
+    lj_gc_mark_fin_dirty(g);
+    if ((g->gc.genflags & LJ_GC_GEN_ACTIVE) && g->gc.state == GCSpause) {
+      GCSize step = g->gc.stepmul
+		      ? ((GCSize)(1024u / 100u) * g->gc.stepmul)
+		      : LJ_MAX_MEM;
+      if (step < 1024u) step = 1024u;
+      if (a > step) step = a;
+      if (g->gcgen.auto_gc_disabled) {
+	GCSize budget = lj_gc_minor_budget(g);
+	if (step >= budget || g->gcgen.step_accum + step >= budget) {
+	  g->gcgen.step_accum = 0;
+	  g->gc.threshold = 0;
+	  while (g->gc.total >= g->gc.threshold) {
+	    if (lj_gc_step(L) > 0) {
+	      res = 1;
+	      break;
+	    }
+	  }
+	  g->gc.threshold = LJ_MAX_MEM;
+	} else {
+	  g->gcgen.step_accum += step;
+	}
+	break;
+      }
+      if (g->gc.threshold == LJ_MAX_MEM) {
+	GCSize budget = lj_gc_minor_budget(g);
+	g->gc.threshold = g->gc.total + budget;
+	if (g->gc.threshold < g->gc.total) g->gc.threshold = LJ_MAX_MEM - 1;
+      }
+      if (step >= g->gc.threshold)
+	g->gc.threshold = 0;
+      else
+	g->gc.threshold -= step;
+    } else {
+      g->gc.threshold = (a <= g->gc.total) ? (g->gc.total - a) : 0;
+    }
     while (g->gc.total >= g->gc.threshold)
       if (lj_gc_step(L) > 0) {
 	res = 1;
 	break;
       }
+    if (g->gcgen.auto_gc_disabled)
+      g->gc.threshold = LJ_MAX_MEM;
     break;
   }
   case LUA_GCSETPAUSE:

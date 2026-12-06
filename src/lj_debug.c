@@ -541,6 +541,7 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
 {
   const char *name = NULL;
   TValue *o = debug_localname(L, ar, &name, (BCReg)n);
+  lj_gc_mark_fin_dirty(G(L));
 #if defined(STARVEJIT) && LJ_HASJIT
   if (LJ_UNLIKELY(G(L)->sj_recording_ccall || G(L)->sj_in_jit_ccall)) {
     global_State *g = G(L);

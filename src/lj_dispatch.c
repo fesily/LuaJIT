@@ -350,6 +350,7 @@ LUA_API void LUAJIT_VERSION_SYM(void)
 LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
 {
   global_State *g = G(L);
+  lj_gc_mark_fin_dirty(g);
 #if defined(STARVEJIT) && LJ_HASJIT
   uint8_t oldmask = g->hookmask;
 #endif

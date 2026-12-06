@@ -1980,9 +1980,21 @@ static void asm_cnew(ASMState *as, IRIns *ir)
 
 static void asm_tbar(ASMState *as, IRIns *ir)
 {
-  Reg tab = ra_alloc1(as, ir->op1, RSET_GPR);
-  Reg tmp = ra_scratch(as, rset_exclude(RSET_GPR, tab));
-  MCLabel l_end = emit_label(as);
+  Reg tab, tmp, val = RID_NONE;
+  RegSet allow;
+  MCLabel l_end;
+  if (ir->op1 == ir->op2) return;
+  if (ir->op2 != REF_NIL && irref_isk(ir->op2) && IR(ir->op2)->o == IR_KNULL)
+    return;
+  tab = ra_alloc1(as, ir->op1, RSET_GPR);
+  allow = rset_exclude(RSET_GPR, tab);
+  if (ir->op2 != REF_NIL && !irref_isk(ir->op2)) {
+    val = ra_alloc1(as, ir->op2, allow);
+    rset_clear(allow, val);
+  }
+  tmp = ra_scratch(as, allow);
+  checkmclim(as);  /* Ensure contiguous mcode for short jumps to l_end. */
+  l_end = emit_label(as);
   emit_movtomro(as, tmp|REX_GC64, tab, offsetof(GCtab, gclist));
   emit_setgl(as, tab, gc.grayagain);
   emit_getgl(as, tmp, gc.grayagain);
@@ -1991,6 +2003,19 @@ static void asm_tbar(ASMState *as, IRIns *ir)
   emit_sjcc(as, CC_Z, l_end);
   emit_i8(as, LJ_GC_BLACK);
   emit_rmro(as, XO_GROUP3b, XOg_TEST, tab, offsetof(GCtab, marked));
+  if (ir->op2 != REF_NIL) {
+    emit_sjcc(as, CC_Z, l_end);
+    emit_i8(as, LJ_GC_WHITES);
+    if (irref_isk(ir->op2)) {
+      GCobj *vp;
+      lj_assertA(IR(ir->op2)->o == IR_KGC, "bad TBAR constant operand");
+      vp = ir_kgc(IR(ir->op2));
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, tmp, (int32_t)offsetof(GChead, marked));
+      emit_loada(as, tmp, vp);
+    } else {
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, val, (int32_t)offsetof(GChead, marked));
+    }
+  }
 }
 
 static void asm_obar(ASMState *as, IRIns *ir)

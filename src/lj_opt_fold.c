@@ -2448,18 +2448,37 @@ LJFOLDF(fold_base)
 /* Write barriers are amenable to CSE, but not across any incremental
 ** GC steps.
 */
-LJFOLD(TBAR any)
+LJFOLD(TBAR any any)
 LJFOLD(OBAR any any)
 LJFOLDF(barrier_tab)
 {
-  TRef tr = lj_opt_cse(J);
-  if (gcstep_barrier(J, tref_ref(tr)))  /* CSE across GC step? */
-    return EMITFOLD;  /* Raw emit. Assumes fins is left intact by CSE. */
-  return tr;
+  if (fins->o == IR_TBAR) {
+    if (fins->op1 == fins->op2)  /* Self-reference can never be black->white. */
+      return DROPFOLD;
+    if (fins->op2 != REF_NIL && (J->flags & JIT_F_OPT_CSE)) {
+      /* A dominating unconditional TBAR(tab, REF_NIL) already covers tab. */
+      IRRef ref = J->chain[IR_TBAR];
+      IRRef lim = fins->op1;
+      while (ref > lim) {
+        if (IR(ref)->op1 == fins->op1 && IR(ref)->op2 == REF_NIL) {
+          if (!gcstep_barrier(J, ref))
+            return TREF(ref, irt_t(IR(ref)->t));
+          break;
+        }
+        ref = IR(ref)->prev;
+      }
+    }
+  }
+  {
+    TRef tr = lj_opt_cse(J);
+    if (gcstep_barrier(J, tref_ref(tr)))  /* CSE across GC step? */
+      return EMITFOLD;  /* Raw emit. Assumes fins is left intact by CSE. */
+    return tr;
+  }
 }
 
-LJFOLD(TBAR TNEW)
-LJFOLD(TBAR TDUP)
+LJFOLD(TBAR TNEW any)
+LJFOLD(TBAR TDUP any)
 LJFOLDF(barrier_tnew_tdup)
 {
   /* New tables are always white and never need a barrier. */

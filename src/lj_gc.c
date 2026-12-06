@@ -36,8 +36,9 @@
 #define GCSWEEPMAX	40
 #define GCSWEEPCOST	10
 #define GCFINALIZECOST	100
-#define GC_MINOR_MIN	(128u * 1024u)
-#define GC_MINOR_MAX	(2u * 1024u * 1024u)
+#define GC_MINOR_MIN		(128u * 1024u)
+#define GC_MINOR_MAX		(8u * 1024u * 1024u)
+#define GC_MINOR_BACKOFF_MAX	(16u * 1024u * 1024u)
 
 /* Macros to set GCobj colors and flags. */
 #define white2gray(x)		((x)->gch.marked &= (uint8_t)~LJ_GC_WHITES)
@@ -59,6 +60,26 @@
 /* Mark a string object. */
 #define gc_mark_str(s)		((s)->marked &= (uint8_t)~LJ_GC_WHITES)
 
+/* Forward declaration for gc_mark_udata_children. */
+static void gc_mark(global_State *g, GCobj *o);
+
+/* Mark children of a userdata object. */
+static void gc_mark_udata_children(global_State *g, GCudata *ud)
+{
+  GCtab *mt = tabref(ud->metatable);
+  if (mt) gc_markobj(g, mt);
+  gc_markobj(g, tabref(ud->env));
+  if (LJ_HASBUFFER && ud->udtype == UDTYPE_BUFFER) {
+    SBufExt *sbx = (SBufExt *)uddata(ud);
+    if (sbufiscow(sbx) && gcref(sbx->cowref))
+      gc_markobj(g, gcref(sbx->cowref));
+    if (gcref(sbx->dict_str))
+      gc_markobj(g, gcref(sbx->dict_str));
+    if (gcref(sbx->dict_mt))
+      gc_markobj(g, gcref(sbx->dict_mt));
+  }
+}
+
 /* Mark a white GCobj. */
 static void gc_mark(global_State *g, GCobj *o)
 {
@@ -67,19 +88,8 @@ static void gc_mark(global_State *g, GCobj *o)
   lj_assertG(!isdead(g, o), "mark of dead object");
   white2gray(o);
   if (LJ_UNLIKELY(gct == ~LJ_TUDATA)) {
-    GCtab *mt = tabref(gco2ud(o)->metatable);
     gray2black(o);  /* Userdata are never gray. */
-    if (mt) gc_markobj(g, mt);
-    gc_markobj(g, tabref(gco2ud(o)->env));
-    if (LJ_HASBUFFER && gco2ud(o)->udtype == UDTYPE_BUFFER) {
-      SBufExt *sbx = (SBufExt *)uddata(gco2ud(o));
-      if (sbufiscow(sbx) && gcref(sbx->cowref))
-	gc_markobj(g, gcref(sbx->cowref));
-      if (gcref(sbx->dict_str))
-	gc_markobj(g, gcref(sbx->dict_str));
-      if (gcref(sbx->dict_mt))
-	gc_markobj(g, gcref(sbx->dict_mt));
-    }
+    gc_mark_udata_children(g, gco2ud(o));
   } else if (LJ_UNLIKELY(gct == ~LJ_TUPVAL)) {
     GCupval *uv = gco2uv(o);
     gc_marktv(g, uvval(uv));
@@ -129,16 +139,46 @@ static void gc_mark_uv(global_State *g)
   }
 }
 
-/* Mark userdata in mmudata list. */
-static void gc_mark_mmudata(global_State *g)
+/* Pass 1 of mmudata marking: mark children of freshly-separated white udata
+** while keeping the udata itself white, so gc_propagate_gray detects any
+** cross-reference from another mmudata object's env/metatable/closures. */
+static void gc_mark_mmudata_pre(global_State *g)
 {
   GCobj *root = gcref(g->gc.mmudata);
   GCobj *u = root;
   if (u) {
     do {
       u = gcnext(u);
-      makewhite(g, u);  /* Could be from previous GC. */
-      gc_mark(g, u);
+      if (u->gch.gct == ~LJ_TUDATA && iswhite(u) && !isdead(g, u)) {
+	gc_mark_udata_children(g, gco2ud(u));
+      } else {
+	if (u->gch.gct == ~LJ_TUDATA)
+	  u->gch.marked |= LJ_GC_NOIMMFREE;
+	makewhite(g, u);  /* Could be from previous GC. */
+	gc_mark(g, u);
+      }
+    } while (u != root);
+  }
+}
+
+/* Pass 2 of mmudata marking (after gc_propagate_gray): any udata that turned
+** non-white during propagation is reachable from another mmudata object and
+** must NOT be immediately freed; remaining white udata are isolated. */
+static void gc_mark_mmudata_post(global_State *g)
+{
+  GCobj *root = gcref(g->gc.mmudata);
+  GCobj *u = root;
+  if (u) {
+    do {
+      u = gcnext(u);
+      if (u->gch.gct == ~LJ_TUDATA) {
+	if (!iswhite(u)) {
+	  u->gch.marked |= LJ_GC_NOIMMFREE;
+	} else {
+	  white2gray(u);
+	  gray2black(u);
+	}
+      }
     } while (u != root);
   }
 }
@@ -158,6 +198,8 @@ static size_t gc_separateudata_range(global_State *g, int all, GCobj *stop)
     } else {  /* Otherwise move userdata to be finalized to mmudata list. */
       m += sizeudata(gco2ud(o));
       markfinalized(o);
+      if (all)  /* Shutdown: live peers may reference each other; never immfree. */
+	o->gch.marked |= LJ_GC_NOIMMFREE;
       *p = o->gch.nextgc;
       if (gcref(g->gc.mmudata)) {  /* Link to end of mmudata list. */
 	GCobj *root = gcref(g->gc.mmudata);
@@ -171,6 +213,37 @@ static size_t gc_separateudata_range(global_State *g, int all, GCobj *stop)
     }
   }
   return m;
+}
+
+/* Incremental userdata separation step (during GCSseparate). */
+static void gc_separateudata_step(global_State *g, uint32_t lim)
+{
+  GCRef *p = mref(g->gcgen.sep_p, GCRef);
+  GCobj *o;
+  while ((o = gcref(*p)) != NULL && lim-- > 0) {
+    if (!iswhite(o) || isfinalized(gco2ud(o))) {
+      p = &o->gch.nextgc;  /* Live or already finalized. */
+    } else if (!lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc)) {
+      markfinalized(o);  /* Dead without __gc metamethod. */
+      p = &o->gch.nextgc;
+    } else {  /* Move dead __gc userdata to mmudata circular list. */
+      g->gcgen.sep_udsize += sizeudata(gco2ud(o));
+      markfinalized(o);
+      *p = o->gch.nextgc;
+      if (o == gcref(g->gcgen.sep_head))
+	setgcrefr(g->gcgen.sep_head, o->gch.nextgc);
+      if (gcref(g->gc.mmudata)) {
+	GCobj *root = gcref(g->gc.mmudata);
+	setgcrefr(o->gch.nextgc, root->gch.nextgc);
+	setgcref(root->gch.nextgc, o);
+	setgcref(g->gc.mmudata, o);
+      } else {
+	setgcref(o->gch.nextgc, o);
+	setgcref(g->gc.mmudata, o);
+      }
+    }
+  }
+  setmref(g->gcgen.sep_p, p);
 }
 
 /* Separate userdata objects to be finalized to mmudata list. */
@@ -329,7 +402,7 @@ static void gc_traverse_thread(global_State *g, lua_State *th)
   TValue *o, *top = th->top;
   for (o = tvref(th->stack)+1+LJ_FR2; o < top; o++)
     gc_marktv(g, o);
-  if (g->gc.state == GCSatomic) {
+  if (g->gc.state == GCSatomic || g->gc.state == GCSatomic2) {
     top = tvref(th->stack) + th->stacksize;
     for (; o < top; o++)  /* Clear unmarked slots. */
       setnilV(o);
@@ -438,6 +511,8 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
       } else {
 	makewhite(g, o);  /* Value is alive, change to the current white. */
       }
+      if (o->gch.gct == ~LJ_TUDATA && !isfinalized(gco2ud(o)))
+	o->gch.marked &= (uint8_t)~LJ_GC_NOIMMFREE;
       p = &o->gch.nextgc;
     } else {  /* Otherwise value is dead, free it. */
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
@@ -723,6 +798,52 @@ static int gc_mayclear(cTValue *o, int val)
   return 0;  /* Cannot clear. */
 }
 
+/* Pre-separation weak table cleanup (runs in atomic1 before mutator resumes
+** for GCSseparate). Clears dead weak values and dead non-__gc weak keys so
+** mutator cannot resurrect dead white objects out of weak tables mid-GCSseparate.
+** Dead unfinalized __gc userdata keys in weak-key tables are kept (per Lua 5.1)
+** and tagged LJ_GC_NOIMMFREE. */
+static void gc_clearweak_presep(global_State *g, GCobj *o)
+{
+  while (o) {
+    GCtab *t = gco2tab(o);
+    lj_assertG((t->marked & LJ_GC_WEAK), "clear of non-weak table");
+    if ((t->marked & LJ_GC_WEAKVAL)) {
+      MSize i, asize = t->asize;
+      for (i = 0; i < asize; i++) {
+	TValue *tv = arrayslot(t, i);
+	if (gc_mayclear(tv, 1))
+	  setnilV(tv);
+      }
+    }
+    if (t->hmask > 0) {
+      Node *node = noderef(t->node);
+      MSize i, hmask = t->hmask;
+      for (i = 0; i <= hmask; i++) {
+	Node *n = &node[i];
+	if (tvisnil(&n->val)) continue;
+	if ((t->marked & LJ_GC_WEAKVAL) && gc_mayclear(&n->val, 1)) {
+	  setnilV(&n->val);
+	  continue;
+	}
+	if ((t->marked & LJ_GC_WEAKKEY) && tvisgcv(&n->key)) {
+	  if (tvisstr(&n->key)) {
+	    gc_mark_str(strV(&n->key));
+	  } else if (iswhite(gcV(&n->key))) {
+	    if (tvisudata(&n->key) && !isfinalized(udataV(&n->key)) &&
+		lj_meta_fastg(g, tabref(udataV(&n->key)->metatable), MM_gc)) {
+	      udataV(&n->key)->marked |= LJ_GC_NOIMMFREE;
+	    } else {
+	      setnilV(&n->val);
+	    }
+	  }
+	}
+      }
+    }
+    o = gcref(t->gclist);
+  }
+}
+
 /* Clear collected entries from weak tables. */
 static void gc_clearweak(global_State *g, GCobj *o)
 {
@@ -745,18 +866,23 @@ static void gc_clearweak(global_State *g, GCobj *o)
       for (i = 0; i <= hmask; i++) {
 	Node *n = &node[i];
 	/* Clear hash slot when key or value is about to be collected. */
-	if (!tvisnil(&n->val) && (gc_mayclear(&n->key, 0) ||
-				  gc_mayclear(&n->val, 1)))
-	  setnilV(&n->val);
+	if (!tvisnil(&n->val)) {
+	  if (gc_mayclear(&n->key, 0) || gc_mayclear(&n->val, 1)) {
+	    setnilV(&n->val);
+	  } else if ((t->marked & LJ_GC_WEAKKEY) && tvisudata(&n->key) &&
+		     isfinalized(udataV(&n->key))) {
+	    udataV(&n->key)->marked |= LJ_GC_NOIMMFREE;
+	  }
+	}
       }
     }
     o = gcref(t->gclist);
   }
 }
 
-/* Call a userdata or cdata finalizer. */
-static void gc_call_finalizer(global_State *g, lua_State *L,
-			      cTValue *mo, GCobj *o)
+/* Call a userdata or cdata finalizer. Returns lj_vm_pcall error code. */
+static int gc_call_finalizer(global_State *g, lua_State *L,
+			     cTValue *mo, GCobj *o)
 {
   /* Save and restore lots of state around the __gc callback. */
   uint8_t oldh = hook_save(g);
@@ -786,6 +912,7 @@ static void gc_call_finalizer(global_State *g, lua_State *L,
       copyTV(V, V->top++, &tmp);
     );
   }
+  return errcode;
 }
 
 /* Finalize one userdata or cdata object from the mmudata list. */
@@ -825,8 +952,37 @@ static void gc_finalize(lua_State *L)
   makewhite(g, o);
   /* Resolve the __gc metamethod. */
   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
-  if (mo)
-    gc_call_finalizer(g, L, mo, o);
+  if (mo) {
+    int try_immfree = (tvisfunc(mo) && iscfunc(funcV(mo)) &&
+		       !(o->gch.marked & LJ_GC_NOIMMFREE) &&
+		       !g->gcgen.in_finalizer &&
+		       g->gc.state == GCSfinalize);
+    int errcode;
+    if (try_immfree) {
+      g->gcgen.in_finalizer = 1;
+      g->gcgen.fin_dirty = 0;
+    }
+    errcode = gc_call_finalizer(g, L, mo, o);
+    if (try_immfree) {
+      int dirty = g->gcgen.fin_dirty;
+      g->gcgen.in_finalizer = 0;
+      if (errcode == 0 && !dirty &&
+	  gcref(mainthread(g)->nextgc) == o) {
+	/* Pure non-mutating C finalizer on isolated userdata: free now! */
+	setgcrefr(mainthread(g)->nextgc, o->gch.nextgc);
+	if (gcref(g->gcgen.oldudata) == o)
+	  setgcrefr(g->gcgen.oldudata, o->gch.nextgc);
+	lj_udata_free(g, gco2ud(o));
+      }
+    }
+  } else if (!(o->gch.marked & LJ_GC_NOIMMFREE) &&
+	     g->gc.state == GCSfinalize &&
+	     gcref(mainthread(g)->nextgc) == o) {
+    setgcrefr(mainthread(g)->nextgc, o->gch.nextgc);
+    if (gcref(g->gcgen.oldudata) == o)
+      setgcrefr(g->gcgen.oldudata, o->gch.nextgc);
+    lj_udata_free(g, gco2ud(o));
+  }
 }
 
 /* Finalize all userdata objects from mmudata list. */
@@ -872,23 +1028,39 @@ void lj_gc_freeall(global_State *g)
 
 /* -- Generational pacing and minor collector ----------------------------- */
 
+/* Compute adaptive minor nursery budget (without modifying threshold). */
+GCSize lj_gc_minor_budget(global_State *g)
+{
+  GCSize nursery;
+  if (g->gc.pause <= 100) {
+    nursery = GCSTEPSIZE * 4;
+  } else {
+    GCSize base = g->gc.total >> 4;
+    GCSize max_for_heap = (g->gc.total / 100) * (g->gc.pause - 100);
+    GCSize cap = GC_MINOR_MAX;
+    if (base < GC_MINOR_MIN) base = GC_MINOR_MIN;
+    if (base > GC_MINOR_MAX) base = GC_MINOR_MAX;
+    nursery = (base / 100) * (g->gc.pause - 100);
+    if (g->gcgen.minor_backoff > 0) {
+      nursery <<= g->gcgen.minor_backoff;
+      cap = GC_MINOR_BACKOFF_MAX;
+    }
+    if (nursery > max_for_heap) nursery = max_for_heap;
+    if (nursery < GCSTEPSIZE * 4) nursery = GCSTEPSIZE * 4;
+    if (nursery > cap) nursery = cap;
+  }
+  return nursery;
+}
+
 /* Compute next GC threshold (minor nursery budget or major pause). */
 static void gc_set_threshold(global_State *g)
 {
+  if (g->gcgen.auto_gc_disabled) {
+    g->gc.threshold = LJ_MAX_MEM;
+    return;
+  }
   if (g->gc.genflags & LJ_GC_GEN_ACTIVE) {
-    GCSize nursery;
-    if (g->gc.pause <= 100) {
-      nursery = GCSTEPSIZE * 4;
-    } else {
-      GCSize base = g->gc.total >> 4;
-      GCSize max_for_heap = (g->gc.total / 100) * (g->gc.pause - 100);
-      if (base < GC_MINOR_MIN) base = GC_MINOR_MIN;
-      if (base > GC_MINOR_MAX) base = GC_MINOR_MAX;
-      nursery = (base / 100) * (g->gc.pause - 100);
-      if (nursery > max_for_heap) nursery = max_for_heap;
-      if (nursery < GCSTEPSIZE * 4) nursery = GCSTEPSIZE * 4;
-      if (nursery > GC_MINOR_MAX) nursery = GC_MINOR_MAX;
-    }
+    GCSize nursery = lj_gc_minor_budget(g);
     g->gc.threshold = g->gc.total + nursery;
     if (g->gc.threshold < g->gc.total)
       g->gc.threshold = LJ_MAX_MEM - 1;
@@ -922,6 +1094,9 @@ static void gc_enter_major(global_State *g)
   setgcrefnull(g->gc.weak);
   setgcrefnull(g->gcgen.oldweak);
   setgcrefnull(g->gcgen.oldthreads);
+  setgcrefnull(g->gcgen.sep_head);
+  setmref(g->gcgen.sep_p, NULL);
+  g->gcgen.sep_udsize = 0;
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.sweepstr = 0;
   g->strempty.marked = g->gc.currentwhite;
@@ -934,6 +1109,9 @@ static void gc_minor(lua_State *L)
   global_State *g = G(L);
   GCobj *o;
   size_t udsize;
+  GCSize total_before = g->gc.total;
+  GCSize young_alloc = total_before > g->gcgen.last_minor_after
+			 ? (total_before - g->gcgen.last_minor_after) : 0;
 #ifdef STARVEJIT
   uint64_t sj_t0 = 0, sj_c0 = 0;
   size_t sj_b0 = 0;
@@ -1042,7 +1220,7 @@ static void gc_minor(lua_State *L)
 
   /* 8. Separate dead young userdata with __gc finalizers, mark mmudata. */
   udsize = gc_separateudata_range(g, 0, gcref(g->gcgen.oldudata));
-  gc_mark_mmudata(g);
+  gc_mark_mmudata_pre(g);
   udsize += gc_propagate_gray(g);
   while (gcref(g->gc.grayagain) != NULL) {
     GCobj *ga = gcref(g->gc.grayagain);
@@ -1058,6 +1236,7 @@ static void gc_minor(lua_State *L)
     }
     udsize += gc_propagate_gray(g);
   }
+  gc_mark_mmudata_post(g);
 
   /* 9. All marking done: clear weak tables and preserve them in oldweak. */
   gc_clearweak(g, gcref(g->gc.weak));
@@ -1088,7 +1267,20 @@ static void gc_minor(lua_State *L)
   if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
     lj_str_resize(L, g->str.mask >> 1);
 
-  /* 11. Update estimate and next state. */
+  /* 11. Adaptive nursery survival feedback, estimate, and next state. */
+  {
+    GCSize total_after = g->gc.total;
+    if (young_alloc >= GC_MINOR_MIN) {
+      GCSize freed = total_before > total_after ? (total_before - total_after) : 0;
+      GCSize survived = young_alloc > freed ? (young_alloc - freed) : 0;
+      if (survived * 4u > young_alloc * 3u) {
+	if (g->gcgen.minor_backoff < 2) g->gcgen.minor_backoff++;
+      } else if (survived * 2u < young_alloc) {
+	g->gcgen.minor_backoff = 0;
+      }
+    }
+    g->gcgen.last_minor_after = total_after;
+  }
   g->gc.estimate = g->gc.total > (GCSize)udsize ? g->gc.total - (GCSize)udsize : 0;
   if (gcref(g->gc.mmudata) != NULL) {
     g->gc.state = GCSfinalize;
@@ -1104,10 +1296,10 @@ static void gc_minor(lua_State *L)
 
 /* -- Collector ----------------------------------------------------------- */
 
-/* Atomic part of the GC cycle, transitioning from mark to sweep phase. */
-static void atomic(global_State *g, lua_State *L)
+/* Atomic part 1: finish mark propagation and pre-clear weak tables before
+** yielding to incremental GCSseparate. */
+static void atomic1(global_State *g, lua_State *L)
 {
-  size_t udsize;
 #ifdef STARVEJIT
   uint64_t sj_t0 = 0, sj_c0 = 0;
   size_t sj_b0 = 0;
@@ -1137,9 +1329,61 @@ static void atomic(global_State *g, lua_State *L)
   setgcrefnull(g->gc.grayagain);
   gc_propagate_gray(g);  /* Propagate it. */
 
-  udsize = lj_gc_separateudata(g, 0);  /* Separate userdata to be finalized. */
-  gc_mark_mmudata(g);  /* Mark them. */
-  udsize += gc_propagate_gray(g);  /* And propagate the marks. */
+  /* Clear dead weak values and dead non-__gc weak keys BEFORE resuming the
+  ** mutator during GCSseparate, preventing resurrection of dead white objects. */
+  gc_clearweak_presep(g, gcref(g->gc.weak));
+
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_t0))
+    sj_prof_gc_end(g, SJ_PROF_GC_ATOMIC, sj_t0, sj_c0, sj_b0);
+#endif
+}
+
+/* Atomic part 2: finish objects dirtied during GCSseparate, separate S_new
+** userdata, mark mmudata (2-pass), clear weak tables, flip white. */
+static void atomic2(global_State *g, lua_State *L)
+{
+  size_t udsize;
+#ifdef STARVEJIT
+  uint64_t sj_t0 = 0, sj_c0 = 0;
+  size_t sj_b0 = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    sj_b0 = (size_t)g->gc.total;
+    sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_ATOMIC);
+    if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+  }
+#endif
+
+  gc_mark_uv(g);
+  gc_propagate_gray(g);
+
+  setgcrefr(g->gc.gray, g->gc.weak);
+  setgcrefnull(g->gc.weak);
+  lj_assertG(!iswhite(obj2gco(mainthread(g))), "main thread turned white");
+  gc_markobj(g, L);
+#if LJ_HASFFI
+  if (ctype_ctsG(g) && ctype_ctsG(g)->L)
+    gc_markobj(g, ctype_ctsG(g)->L);
+#endif
+  gc_traverse_curtrace(g);
+  gc_mark_gcroot(g);
+  gc_propagate_gray(g);
+
+  setgcrefr(g->gc.gray, g->gc.grayagain);
+  setgcrefnull(g->gc.grayagain);
+  gc_propagate_gray(g);
+
+  /* Separate only userdata newly allocated during GCSseparate (S_new). */
+  udsize = g->gcgen.sep_udsize +
+	   gc_separateudata_range(g, 0, gcref(g->gcgen.sep_head));
+  setgcrefnull(g->gcgen.sep_head);
+  setmref(g->gcgen.sep_p, NULL);
+  g->gcgen.sep_udsize = 0;
+
+  /* Mark mmudata (2-pass to detect cross-references between mmudata peers). */
+  gc_mark_mmudata_pre(g);
+  udsize += gc_propagate_gray(g);
+  gc_mark_mmudata_post(g);
 
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
@@ -1150,7 +1394,7 @@ static void atomic(global_State *g, lua_State *L)
   g->gc.currentwhite = (uint8_t)otherwhite(g);  /* Flip current white. */
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
-  g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
+  g->gc.estimate = g->gc.total > (GCSize)udsize ? g->gc.total - (GCSize)udsize : 0;
 
   if (g->gc.genflags & LJ_GC_GEN_MAJOR2GEN) {
     g->gc.genflags = (uint8_t)((g->gc.genflags & ~LJ_GC_GEN_MAJOR2GEN) |
@@ -1186,13 +1430,45 @@ static size_t gc_onestep(lua_State *L)
   case GCSatomic:
     if (tvref(g->jit_base))  /* Don't run atomic phase on trace. */
       return LJ_MAX_MEM;
-    atomic(g, L);
+    atomic1(g, L);
+    if (gcref(mainthread(g)->nextgc) == NULL) {
+      /* No userdata to separate: finish atomic2 immediately. */
+      setgcrefnull(g->gcgen.sep_head);
+      setmref(g->gcgen.sep_p, NULL);
+      g->gcgen.sep_udsize = 0;
+      g->gc.state = GCSatomic2;
+      atomic2(g, L);
+      g->gc.state = GCSsweepstring;
+      g->gc.sweepstr = 0;
+      return 0;
+    }
+    setgcrefr(g->gcgen.sep_head, mainthread(g)->nextgc);
+    setmref(g->gcgen.sep_p, &mainthread(g)->nextgc);
+    g->gcgen.sep_udsize = 0;
+    g->gc.state = GCSseparate;
+    return 0;
+  case GCSseparate:
+    gc_separateudata_step(g, GCSWEEPMAX * 4);
+    if (gcref(*mref(g->gcgen.sep_p, GCRef)) == NULL)
+      g->gc.state = GCSatomic2;
+    return GCSWEEPMAX * GCSWEEPCOST;
+  case GCSatomic2:
+    if (tvref(g->jit_base))  /* Don't run atomic2 on trace. */
+      return LJ_MAX_MEM;
+    atomic2(g, L);
     g->gc.state = GCSsweepstring;  /* Start of sweep phase. */
     g->gc.sweepstr = 0;
     return 0;
   case GCSsweepstring: {
     GCSize old = g->gc.total;
-    gc_sweepstr(g, &g->str.tab[g->gc.sweepstr++]);  /* Sweep one chain. */
+    if (g->gc.genflags & LJ_GC_GEN_WHITENING) {
+      /* Whitening never frees strings: batch buckets for smoother major pacing. */
+      MSize batch = 16;
+      while (batch-- > 0 && g->gc.sweepstr <= g->str.mask)
+	gc_sweepstr(g, &g->str.tab[g->gc.sweepstr++]);
+    } else {
+      gc_sweepstr(g, &g->str.tab[g->gc.sweepstr++]);  /* Sweep one chain. */
+    }
     if (g->gc.sweepstr > g->str.mask)
       g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
     lj_assertG(old >= g->gc.total, "sweep increased memory");
@@ -1201,7 +1477,9 @@ static size_t gc_onestep(lua_State *L)
     }
   case GCSsweep: {
     GCSize old = g->gc.total;
-    setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
+    uint32_t maxsweep = (g->gc.genflags & LJ_GC_GEN_WHITENING)
+			  ? (GCSWEEPMAX * 4) : GCSWEEPMAX;
+    setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), maxsweep));
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
@@ -1216,7 +1494,12 @@ static size_t gc_onestep(lua_State *L)
 	g->gc.genflags = (uint8_t)((g->gc.genflags & ~LJ_GC_GEN_SWEEP2GEN) |
 				   LJ_GC_GEN_ACTIVE);
 	g->gcgen.old_bytes = g->gc.total;
+	g->gcgen.last_minor_after = g->gc.total;
+	g->gcgen.minor_backoff = 0;
+	g->gcgen.budget_skip_frames = 0;
 	g->strempty.marked = LJ_GC_BLACK;
+	if (gcref(g->gc.mmudata))
+	  g->gc.genflags |= LJ_GC_GEN_SNAPOLD;
       }
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
 	g->gc.state = GCSfinalize;
@@ -1238,6 +1521,11 @@ static size_t gc_onestep(lua_State *L)
       if (g->gc.estimate > GCFINALIZECOST)
 	g->gc.estimate -= GCFINALIZECOST;
       return GCFINALIZECOST;
+    }
+    if (g->gc.genflags & LJ_GC_GEN_SNAPOLD) {
+      g->gc.genflags &= (uint8_t)~LJ_GC_GEN_SNAPOLD;
+      g->gcgen.old_bytes = g->gc.total;
+      g->gcgen.last_minor_after = g->gc.total;
     }
     g->gc.state = GCSpause;  /* End of GC cycle. */
     g->gc.debt = 0;
@@ -1346,7 +1634,8 @@ int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps)
   while (steps-- > 0 && lj_gc_step(L) == 0)
     ;
   /* Return 1 to force a trace exit. */
-  return (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize ||
+  return (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
+	  G(L)->gc.state == GCSfinalize ||
 	  (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND));
 }
 #endif
@@ -1367,7 +1656,10 @@ void lj_gc_fullgc(lua_State *L)
 #endif
   setvmstate(g, GC);
   g->gc.genflags &= (uint8_t)~(LJ_GC_GEN_MINORPEND | LJ_GC_GEN_WHITENING |
-			       LJ_GC_GEN_NEEDMAJOR);
+			       LJ_GC_GEN_NEEDMAJOR | LJ_GC_GEN_SNAPOLD);
+  setgcrefnull(g->gcgen.sep_head);
+  setmref(g->gcgen.sep_p, NULL);
+  g->gcgen.sep_udsize = 0;
   if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
     g->gc.genflags &= (uint8_t)~(LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN);
     setmref(g->gc.sweep, &g->gc.root);  /* Whiten everything (and finish any dead sweep). */
@@ -1379,7 +1671,7 @@ void lj_gc_fullgc(lua_State *L)
     g->strempty.marked = g->gc.currentwhite;
     g->gc.state = GCSsweepstring;
     g->gc.sweepstr = 0;
-  } else if (g->gc.state <= GCSatomic) {  /* Caught somewhere in the middle. */
+  } else if (g->gc.state <= GCSatomic2) {  /* Caught somewhere in the middle. */
     setmref(g->gc.sweep, &g->gc.root);  /* Sweep everything (preserving it). */
     setgcrefnull(g->gc.gray);  /* Reset lists from partial propagation. */
     setgcrefnull(g->gc.grayagain);
@@ -1403,6 +1695,162 @@ void lj_gc_fullgc(lua_State *L)
   g->vmstate = ostate;
 }
 
+#ifdef STARVEJIT
+/* -- DST Time-Budgeted GC Pacing & Persistent Auto-GC Gate (L+0xc0) ------ */
+
+LUA_API void starvejit_gc_set_auto(lua_State *L, int enabled)
+{
+  global_State *g = G(L);
+  if (enabled) {
+    g->gcgen.auto_gc_disabled = 0;
+    g->gcgen.step_accum = 0;
+    gc_set_threshold(g);
+  } else {
+    g->gcgen.auto_gc_disabled = 1;
+    g->gc.threshold = LJ_MAX_MEM;
+    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_MINORPEND;
+  }
+}
+
+LUA_API int starvejit_gc_get_auto(lua_State *L)
+{
+  return G(L)->gcgen.auto_gc_disabled ? 0 : 1;
+}
+
+LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
+{
+  global_State *g = G(L);
+  int32_t ostate;
+  int res = 0;
+  uint64_t base_ns, budget_ns;
+  GCSize old;
+
+  if (tvref(g->jit_base))
+    return 0;
+
+  if (!(budget_sec > 0.0f)) budget_sec = 0.001f;
+  if (budget_sec < 0.00025f) budget_sec = 0.00025f;
+  if (budget_sec > 0.010f) budget_sec = 0.010f;
+  base_ns = (uint64_t)((double)budget_sec * 1e9);
+
+  ostate = g->vmstate;
+  setvmstate(g, GC);
+  old = g->gcgen.old_bytes;
+
+  /* 1. Generational pause mode: trigger incremental major GC early (1.18x old)
+  **    or run minor GC only when enough young allocations accumulated. */
+  if ((g->gc.genflags & LJ_GC_GEN_ACTIVE) && g->gc.state == GCSpause) {
+    GCSize major_trig = old >= (1024u * 1024u)
+			  ? (old + (old / 100u) * 18u)
+			  : gc_major_threshold(g);
+    if (g->gc.genflags & LJ_GC_GEN_NEEDMAJOR) {
+      g->gc.genflags &= (uint8_t)~LJ_GC_GEN_NEEDMAJOR;
+      gc_enter_major(g);
+    } else if (g->gc.total >= major_trig) {
+      /* Enter incremental major GC directly (avoids atomic minor GC right before major). */
+      gc_enter_major(g);
+    } else {
+      GCSize young = g->gc.total > g->gcgen.last_minor_after
+		       ? (g->gc.total - g->gcgen.last_minor_after) : 0;
+      GCSize floor_bytes = old >> 6;  /* ~1.5% of old_bytes: ~2MB Client, ~4MB Server */
+      GCSize nursery = lj_gc_minor_budget(g);
+      if (floor_bytes < (1024u * 1024u)) floor_bytes = 1024u * 1024u;
+      if (floor_bytes > (4u * 1024u * 1024u)) floor_bytes = 4u * 1024u * 1024u;
+      if (floor_bytes > nursery) floor_bytes = nursery;
+      g->gcgen.budget_skip_frames++;
+      if (young >= floor_bytes ||
+	  (g->gcgen.budget_skip_frames >= 20u && young >= (256u * 1024u))) {
+	g->gcgen.budget_skip_frames = 0;
+	gc_minor(L);
+	if (g->gc.total >= major_trig) {
+	  if (g->gc.state == GCSpause) {
+	    gc_enter_major(g);
+	  } else {
+	    g->gc.genflags |= LJ_GC_GEN_NEEDMAJOR;
+	  }
+	} else if (g->gc.state == GCSpause) {
+	  res = 1;
+	  goto done;
+	}
+      } else {
+	goto done;  /* Keep short-lived objects in nursery to die young! */
+      }
+    }
+  }
+
+  /* 2. Incremental major GC (or GCSfinalize): step up to dynamic wall budget. */
+  {
+    uint64_t ratio_pct = (old > 0) ? ((uint64_t)g->gc.total * 100u) / (uint64_t)old : 100u;
+    uint64_t t0, deadline;
+    int steps = 0;
+    uint64_t sj_t0 = 0, sj_c0 = 0;
+    size_t sj_b0 = 0;
+
+    if (ratio_pct <= 125u) {
+      budget_ns = base_ns;
+    } else if (ratio_pct < 132u) {
+      budget_ns = base_ns + (base_ns * (ratio_pct - 125u)) / 7u;
+    } else if (ratio_pct < 142u) {
+      budget_ns = (base_ns * 2u) + ((base_ns * 3u) * (ratio_pct - 132u)) / 20u;
+    } else {
+      budget_ns = (base_ns * 7u) / 2u;
+    }
+    if (budget_ns > 4000000ULL && base_ns <= 1500000ULL)
+      budget_ns = 4000000ULL;
+
+    if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+      sj_b0 = (size_t)g->gc.total;
+      sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_MAJOR_STEP);
+      if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+    }
+
+    t0 = sj_prof_wall_ns();
+    deadline = t0 + budget_ns;
+    for (;;) {
+      gc_onestep(L);
+      if (g->gc.state == GCSpause) {
+	res = 1;
+	break;
+      }
+      if ((++steps & 3) == 0 ||
+	  g->gc.state == GCSatomic || g->gc.state == GCSatomic2) {
+	if (sj_prof_wall_ns() >= deadline)
+	  break;
+      }
+    }
+
+    if (LJ_UNLIKELY(sj_t0))
+      sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
+  }
+
+done:
+  if (g->gcgen.auto_gc_disabled) {
+    g->gc.threshold = LJ_MAX_MEM;
+  } else if (g->gc.state == GCSpause) {
+    gc_set_threshold(g);
+  } else {
+    g->gc.threshold = g->gc.total + GCSTEPSIZE;
+  }
+  g->vmstate = ostate;
+  return res;
+}
+
+LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec)
+{
+  global_State *g = G(L);
+  GCSize old = g->gcgen.old_bytes;
+  /* Allow initial full GC at startup (old == 0) and hard OOM fallback (>= 2.2x old). */
+  if (old == 0)
+    return 0;
+  if (g->gc.total >= old + old + (old / 5u))
+    return 0;
+  if ((g->gc.genflags & LJ_GC_GEN_ACTIVE) && g->gc.state == GCSpause)
+    gc_enter_major(g);
+  (void)starvejit_gc_step_budget(L, budget_sec > 0.0f ? budget_sec : 0.001f);
+  return 1;
+}
+#endif
+
 /* -- Write barriers ------------------------------------------------------ */
 
 /* Move the GC propagation frontier forward. */
@@ -1414,8 +1862,8 @@ void lj_gc_barrierf(global_State *g, GCobj *o, GCobj *v)
 	     (g->gc.genflags & LJ_GC_GEN_ACTIVE),
 	     "bad GC state");
   lj_assertG(o->gch.gct != ~LJ_TTAB, "barrier object is not a table");
-  /* Preserve invariant during propagation or in generational mode. */
-  if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic ||
+  /* Preserve invariant during propagation/separation or in generational mode. */
+  if ((g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) ||
       (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)))
     gc_mark(g, v);  /* Move frontier forward. */
   else
@@ -1427,7 +1875,7 @@ void LJ_FASTCALL lj_gc_barrieruv(global_State *g, TValue *tv)
 {
 #define TV2MARKED(x) \
   (*((uint8_t *)(x) - offsetof(GCupval, tv) + offsetof(GCupval, marked)))
-  if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic ||
+  if ((g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) ||
       (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)))
     gc_mark(g, gcV(tv));
   else
@@ -1446,7 +1894,7 @@ void lj_gc_closeuv(global_State *g, GCupval *uv)
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
   if (isgray(o)) {  /* A closed upvalue is never gray, so fix this. */
-    if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic ||
+    if ((g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) ||
 	(g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN))) {
       gray2black(o);  /* Make it black and preserve invariant. */
       if (tviswhite(&uv->tv))
@@ -1463,7 +1911,7 @@ void lj_gc_closeuv(global_State *g, GCupval *uv)
 /* Mark a trace if it's saved during the propagation phase or gen mode. */
 void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 {
-  if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic) {
+  if (g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) {
     gc_marktrace(g, traceno);
   } else if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
     GCtrace *T = traceref(G2J(g), traceno);

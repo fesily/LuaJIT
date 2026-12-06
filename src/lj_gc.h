@@ -10,7 +10,8 @@
 
 /* Garbage collector states. Order matters. */
 enum {
-  GCSpause, GCSpropagate, GCSatomic, GCSsweepstring, GCSsweep, GCSfinalize
+  GCSpause, GCSpropagate, GCSatomic, GCSseparate, GCSatomic2,
+  GCSsweepstring, GCSsweep, GCSfinalize
 };
 
 /* Bitmasks for marked field of GCobj. */
@@ -23,6 +24,8 @@ enum {
 #define LJ_GC_CDATA_FIN	0x10
 #define LJ_GC_FIXED	0x20
 #define LJ_GC_SFIXED	0x40
+#define LJ_GC_NOIMMFREE	0x80	/* Udata referenced outside mmudata (weak key / peer). */
+#define LJ_GC_WEAKREF	LJ_GC_NOIMMFREE
 
 #define LJ_GC_WHITES	(LJ_GC_WHITE0 | LJ_GC_WHITE1)
 #define LJ_GC_COLORS	(LJ_GC_WHITES | LJ_GC_BLACK)
@@ -35,10 +38,15 @@ enum {
 #define LJ_GC_GEN_WHITENING	0x08	/* Incremental whitening before major mark. */
 #define LJ_GC_GEN_MINORPEND	0x10	/* Minor GC deferred from JIT trace exit. */
 #define LJ_GC_GEN_NEEDMAJOR	0x20	/* Major GC pending after finalizers. */
+#define LJ_GC_GEN_SNAPOLD	0x40	/* Snapshot old_bytes after GCSfinalize finishes. */
 
 /* Mark a string hash bucket as containing a young (non-black) string. */
 #define lj_gc_strdirty(g, h) \
   ((g)->gcgen.strdirty[(h) >> 5] |= (1u << ((h) & 31)))
+
+/* Flag any mutating/reentrant Lua API call during a candidate C finalizer. */
+#define lj_gc_mark_fin_dirty(g) \
+  do { if (LJ_UNLIKELY((g)->gcgen.in_finalizer)) (g)->gcgen.fin_dirty = 1; } while (0)
 
 /* Macros to test and set GCobj colors. */
 #define iswhite(x)	((x)->gch.marked & LJ_GC_WHITES)
@@ -72,6 +80,7 @@ LJ_FUNCA void LJ_FASTCALL lj_gc_step_fixtop(lua_State *L);
 LJ_FUNC int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps);
 #endif
 LJ_FUNC void lj_gc_fullgc(lua_State *L);
+LJ_FUNC GCSize lj_gc_minor_budget(global_State *g);
 
 /* GC check: drive collector forward if the GC threshold has been reached. */
 #define lj_gc_check(L) \

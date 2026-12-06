@@ -869,18 +869,20 @@ static void build_subroutines(BuildCtx *ctx)
   |  movzx RBd, PC_RB			// Reload TValue *t from RB.
   |  lea RB, [BASE+RB*8]
   |2:
+  |  movzx TMPRd, PC_RA			// Value slot index (avoid clobbering BASE/CARG1).
+  |  lea CARG4, [BASE+TMPR*8]		// cTValue *v (r9 on Win64, rcx on POSIX).
   |  mov L:CARG1, SAVE_L
   |  mov L:CARG1->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
   |  mov CARG2, RB
   |  mov CARG3, RC
   |  mov L:RB, L:CARG1
   |  mov SAVE_PC, PC
-  |  call extern lj_meta_tset		// (lua_State *L, TValue *o, TValue *k)
+  |  call extern lj_meta_tsetv		// (lua_State *L, cTValue *o, cTValue *k, cTValue *v)
   |  // TValue * (finished) or NULL (metamethod) returned in eax (RC).
   |  mov BASE, L:RB->base
   |  test RC, RC
   |  jz >3
-  |  // NOBARRIER: lj_meta_tset ensures the table is not black.
+  |  // NOBARRIER: lj_meta_tsetv handled the checked table write barrier.
   |  movzx RAd, PC_RA
   |  mov RB, [BASE+RA*8]
   |  mov [RC], RB
@@ -1346,7 +1348,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov [BASE-16], TAB:TMPR			// Return original table.
   |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
   |  jz >1
-  |  // Possible write barrier. Table is black, but skip iswhite(mt) check.
+  |  test byte TAB:RA->marked, LJ_GC_WHITES	// iswhite(mt)
+  |  jz >1
   |  barrierback TAB:RB, RC
   |1:
   |  jmp ->fff_res1
@@ -4091,7 +4094,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cleartp STR:RC
     |  jmp ->BC_TSETS_Z
     |
-    |7:  // Possible table write barrier for the value. Skip valiswhite check.
+    |7:  // Table is black. Only barrierback if stored value is collectable and white.
+    |  mov TMPR, [BASE+RA*8]
+    |  mov ITYPE, TMPR
+    |  sar ITYPE, 47
+    |  sub ITYPEd, LJ_TISGCV
+    |  cmp ITYPEd, LJ_TNUMX - LJ_TISGCV		// tvisgcv(val)
+    |  jbe <2
+    |  cleartp GCOBJ:TMPR
+    |  test byte GCOBJ:TMPR->gch.marked, LJ_GC_WHITES	// iswhite(val)
+    |  jz <2
     |  barrierback TAB:RB, TMPR
     |  jmp <2
     break;
@@ -4122,13 +4134,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov [TMPR], ITYPE
     |  ins_next
     |
-    |4:  // Check for __newindex if previous value is nil.
+    |4:  // Check for __newindex if previous value is nil (recycled tombstone key in STR:RC).
     |  mov TAB:ITYPE, TAB:RB->metatable
     |  test TAB:ITYPE, TAB:ITYPE
-    |  jz <2
+    |  jz >8
     |  test byte TAB:ITYPE->nomm, 1<<MM_newindex
     |  jz ->vmeta_tsets			// 'no __newindex' flag NOT set: check.
-    |  jmp <2
+    |  jmp >8
     |
     |5:  // Follow hash chain.
     |  mov NODE:TMPR, NODE:TMPR->next
@@ -4157,9 +4169,38 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  movzx RAd, PC_RA
     |  jmp <2				// Must check write barrier for value.
     |
-    |7:  // Possible table write barrier for the value. Skip valiswhite check.
+    |7:  // Table is black; prev val non-nil (or newkey already checked key). Check val only.
+    |  mov ITYPE, [BASE+RA*8]
+    |  mov RC, ITYPE
+    |  sar RC, 47
+    |  sub RCd, LJ_TISGCV
+    |  cmp RCd, LJ_TNUMX - LJ_TISGCV		// tvisgcv(val)
+    |  jbe <3
+    |  cleartp GCOBJ:ITYPE
+    |  test byte GCOBJ:ITYPE->gch.marked, LJ_GC_WHITES	// iswhite(val)
+    |  jz <3
+    |9:
     |  barrierback TAB:RB, ITYPE
     |  jmp <3
+    |
+    |8:  // Previous value was nil (recycled tombstone key in STR:RC).
+    |    // Check iswhite(key) || tviswhite(val) when storing non-nil into black table.
+    |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
+    |  jz <3
+    |  mov ITYPE, [BASE+RA*8]
+    |  cmp ITYPE, LJ_TNIL
+    |  je <3				// Storing nil leaves tombstone dead: no barrier.
+    |  test byte STR:RC->marked, LJ_GC_WHITES	// iswhite(key)
+    |  jnz <9
+    |  mov RC, ITYPE
+    |  sar RC, 47
+    |  sub RCd, LJ_TISGCV
+    |  cmp RCd, LJ_TNUMX - LJ_TISGCV		// tvisgcv(val)
+    |  jbe <3
+    |  cleartp GCOBJ:ITYPE
+    |  test byte GCOBJ:ITYPE->gch.marked, LJ_GC_WHITES	// iswhite(val)
+    |  jz <3
+    |  jmp <9
     break;
   case BC_TSETB:
     |  ins_ABC	// RA = src, RB = table, RC = byte literal
@@ -4191,7 +4232,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jz ->vmeta_tsetb			// 'no __newindex' flag NOT set: check.
     |  jmp <1
     |
-    |7:  // Possible table write barrier for the value. Skip valiswhite check.
+    |7:  // Table is black. Only barrierback if stored value is collectable and white.
+    |  mov TMPR, [BASE+RA*8]
+    |  mov ITYPE, TMPR
+    |  sar ITYPE, 47
+    |  sub ITYPEd, LJ_TISGCV
+    |  cmp ITYPEd, LJ_TNUMX - LJ_TISGCV		// tvisgcv(val)
+    |  jbe <2
+    |  cleartp GCOBJ:TMPR
+    |  test byte GCOBJ:TMPR->gch.marked, LJ_GC_WHITES	// iswhite(val)
+    |  jz <2
     |  barrierback TAB:RB, TMPR
     |  jmp <2
     break;
@@ -4217,7 +4267,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov [RC], ITYPE
     |  ins_next
     |
-    |7:  // Possible table write barrier for the value. Skip valiswhite check.
+    |7:  // Table is black. Only barrierback if stored value is collectable and white.
+    |  mov TMPR, [BASE+RA*8]
+    |  mov ITYPE, TMPR
+    |  sar ITYPE, 47
+    |  sub ITYPEd, LJ_TISGCV
+    |  cmp ITYPEd, LJ_TNUMX - LJ_TISGCV		// tvisgcv(val)
+    |  jbe <2
+    |  cleartp GCOBJ:TMPR
+    |  test byte GCOBJ:TMPR->gch.marked, LJ_GC_WHITES	// iswhite(val)
+    |  jz <2
     |  barrierback TAB:RB, TMPR
     |  jmp <2
     break;

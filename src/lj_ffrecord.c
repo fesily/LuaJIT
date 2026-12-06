@@ -614,9 +614,10 @@ void lj_ffrecord_post_ccall(jit_State *J)
       if (tref_isgcv(arg)) any_gcv_arg = 1;
       aref = emitir(IRT(IR_AREF, IRT_PGC), arr, lj_ir_kint(J, (int32_t)i));
       emitir(IRT(IR_ASTORE, tref_type(arg)), aref, arg);
+      if (tref_isgcv(arg))
+        emitir(IRT(IR_TBAR, IRT_NIL), trtab, arg);
     }
-    if (any_gcv_arg)
-      emitir(IRT(IR_TBAR, IRT_NIL), trtab, 0);
+    (void)any_gcv_arg;
   }
 
   fn_tr = lj_ir_kfunc(J, fn);
@@ -745,7 +746,7 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
     mtref = tref_isnil(mt) ? lj_ir_knull(J, IRT_TAB) : mt;
     emitir(IRT(IR_FSTORE, IRT_TAB), fref, mtref);
     if (!tref_isnil(mt))
-      emitir(IRT(IR_TBAR, IRT_NIL), tr, 0);
+      emitir(IRT(IR_TBAR, IRT_NIL), tr, mt);
     J->base[0] = tr;
     J->needsnap = 1;
   }  /* else: Interpreter will throw. */

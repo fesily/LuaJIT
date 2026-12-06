@@ -83,6 +83,10 @@ LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx);
 LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
                                       unsigned int (*rand_fn)(void),
                                       double rand_max);
+LUA_API void starvejit_gc_set_auto(lua_State *L, int enabled);
+LUA_API int starvejit_gc_get_auto(lua_State *L);
+LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec);
+LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec);
 
 /* StarveJIT Advanced Profiler (SJProf) C API for engine integration. */
 LUA_API void starvejit_profiler_set_static_range(uintptr_t base, size_t size);
