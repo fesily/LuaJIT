@@ -758,9 +758,11 @@ static void gc_set_threshold(global_State *g)
       nursery = GCSTEPSIZE * 4;
     } else {
       GCSize base = g->gc.total >> 4;
+      GCSize max_for_heap = (g->gc.total / 100) * (g->gc.pause - 100);
       if (base < GC_MINOR_MIN) base = GC_MINOR_MIN;
       if (base > GC_MINOR_MAX) base = GC_MINOR_MAX;
       nursery = (base / 100) * (g->gc.pause - 100);
+      if (nursery > max_for_heap) nursery = max_for_heap;
       if (nursery < GCSTEPSIZE * 4) nursery = GCSTEPSIZE * 4;
       if (nursery > GC_MINOR_MAX) nursery = GC_MINOR_MAX;
     }
@@ -1249,9 +1251,17 @@ void lj_gc_closeuv(global_State *g, GCupval *uv)
 /* Mark a trace if it's saved during the propagation phase or gen mode. */
 void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 {
-  if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic ||
-      (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)))
+  if (g->gc.state == GCSpropagate || g->gc.state == GCSatomic) {
     gc_marktrace(g, traceno);
+  } else if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
+    GCtrace *T = traceref(G2J(g), traceno);
+    if (T) {
+      GCobj *pt = gcref(T->startpt);
+      GCtrace *rt = T->root ? traceref(G2J(g), T->root) : NULL;
+      if ((pt && isblack(pt)) || (rt && isblack(obj2gco(rt))))
+	gc_marktrace(g, traceno);
+    }
+  }
 }
 #endif
 

@@ -3242,7 +3242,14 @@ static const BCIns *rec_setup_root(jit_State *J)
     J->maxslot = ra + bc_b(pc[-1]) - 1;
     J->bc_extent = (MSize)(-bc_j(ins))*sizeof(BCIns);
     pc += 1+bc_j(ins);
+#ifdef STARVEJIT
+    if (bc_op(pc[-1]) != BC_JMP) {
+      setintV(&J->errinfo, (int32_t)BC_ITERL);
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    }
+#else
     lj_assertJ(bc_op(pc[-1]) == BC_JMP, "ITERL does not point to JMP+1");
+#endif
     J->bc_min = pc;
     break;
   case BC_ITERN:
