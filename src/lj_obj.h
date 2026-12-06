@@ -522,6 +522,11 @@ typedef struct GCtab {
   GCHeader;
   uint8_t nomm;		/* Negative cache for fast metamethods. */
   int8_t colo;		/* Array colocation. */
+#if defined(STARVEJIT) && LJ_GC64
+  uint16_t sj_fb_slot;	/* TNEW(0,0) feedback slot + 1 (0 = untracked). */
+  uint8_t sj_fb_gen;	/* Feedback slot generation tag. */
+  uint8_t sj_fb_voted;	/* Stepwise anti-outlier vote levels (hi=arr, lo=hash). */
+#endif
   MRef array;		/* Array part. */
   GCRef gclist;
   GCRef metatable;	/* Must be at same offset in GCudata. */
@@ -532,6 +537,10 @@ typedef struct GCtab {
   MRef freetop;		/* Top of free elements. */
 #endif
 } GCtab;
+
+#if defined(STARVEJIT) && LJ_GC64
+LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
+#endif
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
 #define tabref(r)	((GCtab *)gcref((r)))
@@ -662,6 +671,11 @@ typedef struct GCGenState {
   uint8_t in_finalizer;		/* Non-zero while running a candidate C __gc finalizer. */
   uint8_t fin_dirty;		/* Set on any mutating/reentrant API call in C finalizer. */
   uint8_t auto_gc_disabled;	/* Persistent Klei L+0xc0 == 0 auto-GC disable gate. */
+#ifdef STARVEJIT
+  uint8_t burst_defer_cnt;	/* Consecutive burst frames throttled (0..3). */
+  uint64_t last_budget_cpu_ns;	/* Thread CPU ns at end of previous step_budget. */
+  GCSize last_budget_total;	/* g->gc.total at end of previous step_budget. */
+#endif
 } GCGenState;
 
 /* String interning state. */
@@ -680,6 +694,65 @@ typedef struct StrInternState {
 #ifdef STARVEJIT
 #define SJ_CCALL_MAXARGS	8
 #define SJ_CCALL_MAXRES		7
+
+/* Direct-slot registry metatable cache for luaL_testudata/checkudata/setmetatable. */
+#define SJ_UDMT_CACHE_SIZE	64u
+#define SJ_UDMT_CACHE_MASK	(SJ_UDMT_CACHE_SIZE - 1u)
+
+typedef struct SJUdMtCache {
+  const char *tname;
+  Node *slot;
+} SJUdMtCache;
+
+#if LJ_GC64
+/* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (16B/slot, 64KB lazy). */
+#define SJ_TNEW_FB_SLOTS	4096u
+#define SJ_TNEW_FB_MASK		(SJ_TNEW_FB_SLOTS - 1u)
+#define SJ_TNEW_FB_MAX_HBITS	6u	/* 64 nodes = 1536B = SJ_SLAB_MAX_SIZE */
+#define SJ_TNEW_FB_MAX_AIDX	4u	/* array levels {0, 2, 4, 8, 16} */
+
+typedef struct SJTNewFB {
+  uint64_t tag;		/* Non-zero site identity hash key. */
+  uint8_t hbits;	/* Learned hash bits (0..SJ_TNEW_FB_MAX_HBITS). */
+  uint8_t asize_idx;	/* Learned array level index (0..SJ_TNEW_FB_MAX_AIDX). */
+  uint8_t h_votes;	/* Distinct-table votes for hbits + 1. */
+  uint8_t a_votes;	/* Distinct-table votes for asize_idx + 1. */
+  uint8_t gen;		/* Generation counter (bumped on slot eviction). */
+  uint8_t decay_cnt;	/* Allocation counter (decays votes every 64 allocs). */
+  uint16_t pad;		/* Pad to exact 16 bytes. */
+} SJTNewFB;
+LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 16);
+#endif
+
+#if !defined(LUAJIT_USE_VALGRIND)
+#define SJ_USE_SLAB		1
+#define SJ_SLAB_NCLASSES	22u
+#define SJ_SLAB_MAX_SIZE	1536u
+
+typedef struct SJSlabChunk {
+  struct SJSlabChunk *next;
+  uint32_t chunk_size;
+  uint32_t total_slots;
+} SJSlabChunk;
+
+typedef struct SJSlabBin {
+  void *freelist;
+  char *bump;
+  char *bump_end;
+  uint32_t free_cnt;
+  uint32_t nchunks;
+} SJSlabBin;
+
+typedef struct SJSlabState {
+  SJSlabBin bins[SJ_SLAB_NCLASSES];
+  SJSlabChunk *chunks[SJ_SLAB_NCLASSES];
+} SJSlabState;
+
+#if LJ_64
+LJ_STATIC_ASSERT(sizeof(SJSlabChunk) == 16);
+LJ_STATIC_ASSERT(sizeof(SJSlabBin) == 32);
+#endif
+#endif
 #endif
 
 /* Global state, shared by all threads of a Lua universe. */
@@ -730,13 +803,23 @@ typedef struct global_State {
   GCRef sj_active_ccall_L;        /* Active lua_State executing sj_jit_ccall. */
   GCSize sj_saved_gc_threshold;   /* Saved g->gc.threshold during sj_jit_ccall. */
   TValue *sj_saved_stack;         /* Saved tvref(L->stack) before fn->c.f(L). */
-  ptrdiff_t sj_saved_base_ofs;    /* Saved (L->base - stack) offset. */
-  ptrdiff_t sj_saved_top_ofs;     /* Saved (L->top - stack) offset. */
-  ptrdiff_t sj_saved_jit_base_ofs;/* Saved (jit_base - stack) offset. */
+  TValue *sj_saved_base;          /* Saved L->base before fn->c.f(L). */
+  TValue *sj_saved_jit_base;      /* Saved tvref(g->jit_base) before fn->c.f(L). */
   uint64_t sj_ccall_raw[SJ_CCALL_MAXARGS]; /* Unboxed 64-bit arg/res bridge for sj_jit_ccall. */
   TValue sj_ccall_poly[SJ_CCALL_MAXRES];   /* GC-rooted poly-exit results (active iff poly_flag). */
   TValue *sj_ccall_poly_ext;      /* Overflow poly-exit buffer for MULTRES > SJ_CCALL_MAXRES. */
   uint32_t sj_ccall_poly_ext_cap; /* Capacity of sj_ccall_poly_ext. */
+#if LJ_GC64
+  uint8_t sj_tnew_presize;        /* Adaptive TNEW(0,0) pre-sizing enabled flag. */
+  uint8_t sj_tnew_presize_locked; /* Set if STARVEJIT_TNEW_PRESIZE=0 overrides API. */
+  SJTNewFB *sj_tnew_fb;           /* Lazily allocated 4096-slot TNEW feedback table. */
+#endif
+  uintptr_t sj_ro_start;          /* Host .rodata/.rdata base for ptr-identity MT cache. */
+  size_t sj_ro_size;              /* Host .rodata/.rdata size (0 = disabled). */
+  SJUdMtCache sj_udmt_cache[SJ_UDMT_CACHE_SIZE]; /* Direct-slot registry MT cache. */
+#ifdef SJ_USE_SLAB
+  SJSlabState sj_slab;            /* 22-class segregated slab allocator (MUST be last). */
+#endif
 #endif
 } global_State;
 

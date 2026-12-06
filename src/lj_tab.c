@@ -94,6 +94,11 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
     t->colo = (int8_t)asize;
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+#endif
     setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
     setgcrefnull(t->metatable);
     t->asize = asize;
@@ -109,6 +114,11 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
     t->colo = 0;
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+#endif
     setmref(t->array, NULL);
     setgcrefnull(t->metatable);
     t->asize = 0;  /* In case the array allocation fails. */
@@ -148,6 +158,78 @@ GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
   if (t->hmask > 0) clearhpart(t);
   return t;
 }
+
+#if defined(STARVEJIT) && LJ_GC64
+/* Adaptive TNEW(0,0) array pre-sizing levels (all colocated <= LJ_MAX_COLOSIZE). */
+static const uint8_t sj_tnew_asizes[SJ_TNEW_FB_MAX_AIDX + 1] = {
+  0, 2, 4, 8, 16
+};
+
+static LJ_AINLINE uint64_t sj_tnew_fb_key(const GCfunc *fn, const BCIns *pc)
+{
+  return (uint64_t)(uintptr_t)fn * U64x(9e3779b9,7f4a7c15) ^
+         (uint64_t)(uintptr_t)pc * U64x(bf58476d,1ce4e5b9);
+}
+
+GCtab *lj_tab_new_fb(lua_State *L, const BCIns *pc)
+{
+  global_State *g = G(L);
+  SJTNewFB *fb;
+  uint64_t key, tag;
+  uint32_t slot, asize, hbits;
+  GCtab *t;
+  if (!g->sj_tnew_presize)
+    return lj_tab_new(L, 0, 0);
+  if (LJ_UNLIKELY(g->sj_tnew_fb == NULL)) {
+    g->sj_tnew_fb = (SJTNewFB *)g->allocf(g->allocd, NULL, 0,
+                                          SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB));
+    if (LJ_UNLIKELY(g->sj_tnew_fb == NULL))
+      return lj_tab_new(L, 0, 0);
+    memset(g->sj_tnew_fb, 0, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB));
+  }
+  key = sj_tnew_fb_key(curr_func(L), pc);
+  tag = key ? key : 1ULL;
+  slot = (uint32_t)((key ^ (key >> 32)) & SJ_TNEW_FB_MASK);
+  fb = &g->sj_tnew_fb[slot];
+  if (LJ_UNLIKELY(fb->tag != tag)) {
+    fb->tag = tag;
+    fb->hbits = 0;
+    fb->asize_idx = 0;
+    fb->h_votes = 0;
+    fb->a_votes = 0;
+    fb->gen++;
+    fb->decay_cnt = 0;
+  } else if (LJ_UNLIKELY(++fb->decay_cnt >= 64u)) {
+    fb->decay_cnt = 0;
+    if (fb->h_votes > 0) fb->h_votes--;
+    if (fb->a_votes > 0) fb->a_votes--;
+  }
+  asize = sj_tnew_asizes[fb->asize_idx];
+  hbits = fb->hbits;
+  t = lj_tab_new(L, asize, hbits);
+  if (hbits < SJ_TNEW_FB_MAX_HBITS || fb->asize_idx < SJ_TNEW_FB_MAX_AIDX) {
+    t->sj_fb_slot = (uint16_t)(slot + 1u);
+    t->sj_fb_gen = fb->gen;
+    t->sj_fb_voted = 0;
+  }
+  return t;
+}
+
+#if LJ_HASJIT
+void lj_tab_tnew_fb_hint(global_State *g, GCfunc *fn, const BCIns *pc,
+                         uint32_t *asize, uint32_t *hbits)
+{
+  uint64_t key = sj_tnew_fb_key(fn, pc);
+  uint64_t tag = key ? key : 1ULL;
+  uint32_t slot = (uint32_t)((key ^ (key >> 32)) & SJ_TNEW_FB_MASK);
+  const SJTNewFB *fb = &g->sj_tnew_fb[slot];
+  if (fb->tag == tag) {
+    *asize = sj_tnew_asizes[fb->asize_idx];
+    *hbits = fb->hbits;
+  }
+}
+#endif
+#endif
 
 /* The API of this function conforms to lua_createtable(). */
 GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
@@ -287,6 +369,13 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   Node *oldnode = noderef(t->node);
   uint32_t oldasize = t->asize;
   uint32_t oldhmask = t->hmask;
+#ifdef STARVEJIT
+  {
+    global_State *g = G(L);
+    if (LJ_UNLIKELY(tvistab(&g->registrytv) && t == tabV(&g->registrytv)))
+      memset(g->sj_udmt_cache, 0, sizeof(g->sj_udmt_cache));
+  }
+#endif
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
     uint32_t i;
@@ -458,7 +547,7 @@ static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
 static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 {
   uint32_t bins[LJ_MAX_ABITS];
-  uint32_t total, asize, na, i;
+  uint32_t total, asize, na, i, hbits;
   for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
   asize = countarray(t, bins);
   total = 1 + asize;
@@ -466,7 +555,40 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
   asize += countint(ek, bins);
   na = bestasize(bins, &asize);
   total -= na;
-  lj_tab_resize(L, t, asize, hsize2hbits(total));
+  hbits = hsize2hbits(total);
+#if defined(STARVEJIT) && LJ_GC64
+  if (t->sj_fb_slot) {
+    global_State *g = G(L);
+    if (g->sj_tnew_presize && g->sj_tnew_fb) {
+      SJTNewFB *fb = &g->sj_tnew_fb[t->sj_fb_slot - 1u];
+      if (t->sj_fb_gen == fb->gen) {
+	uint8_t voted_h = t->sj_fb_voted & 0x0fu;
+	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x0fu;
+	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
+	    voted_h <= fb->hbits) {
+	  voted_h = (uint8_t)(fb->hbits + 1u);
+	  if (++fb->h_votes >= 3u) {
+	    fb->hbits++;
+	    fb->h_votes = 0;
+	  }
+	}
+	if (fb->asize_idx < SJ_TNEW_FB_MAX_AIDX &&
+	    asize > sj_tnew_asizes[fb->asize_idx] &&
+	    voted_a <= fb->asize_idx) {
+	  voted_a = (uint8_t)(fb->asize_idx + 1u);
+	  if (++fb->a_votes >= 3u) {
+	    fb->asize_idx++;
+	    fb->a_votes = 0;
+	  }
+	}
+	t->sj_fb_voted = (uint8_t)((voted_a << 4) | voted_h);
+      } else {
+	t->sj_fb_slot = 0;
+      }
+    }
+  }
+#endif
+  lj_tab_resize(L, t, asize, hbits);
 }
 
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
@@ -497,10 +619,18 @@ cTValue * LJ_FASTCALL lj_tab_getinth(GCtab *t, int32_t key)
 cTValue *lj_tab_getstr(GCtab *t, const GCstr *key)
 {
   Node *n = hashstr(t, key);
+#if LJ_GC64
+  uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
+  do {
+    if (n->key.u64 == ktv)
+      return &n->val;
+  } while ((n = nextnode(n)));
+#else
   do {
     if (tvisstr(&n->key) && strV(&n->key) == key)
       return &n->val;
   } while ((n = nextnode(n)));
+#endif
   return NULL;
 }
 
@@ -541,7 +671,15 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 /* Insert new key. Use Brent's variation to optimize the chain length. */
 TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 {
-  Node *n = hashkey(t, key);
+  Node *n;
+#ifdef STARVEJIT
+  {
+    global_State *g = G(L);
+    if (LJ_UNLIKELY(tvistab(&g->registrytv) && t == tabV(&g->registrytv)))
+      memset(g->sj_udmt_cache, 0, sizeof(g->sj_udmt_cache));
+  }
+#endif
+  n = hashkey(t, key);
   if (!tvisnil(&n->val) || t->hmask == 0) {
     Node *nodebase = noderef(t->node);
     Node *collide, *freenode = getfreetop(t, nodebase);
@@ -631,10 +769,18 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 {
   TValue k;
   Node *n = hashstr(t, key);
+#if LJ_GC64
+  uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
+  do {
+    if (n->key.u64 == ktv)
+      return &n->val;
+  } while ((n = nextnode(n)));
+#else
   do {
     if (tvisstr(&n->key) && strV(&n->key) == key)
       return &n->val;
   } while ((n = nextnode(n)));
+#endif
   setstrV(L, &k, key);
   return lj_tab_newkey(L, t, &k);
 }

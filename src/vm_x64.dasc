@@ -2753,6 +2753,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.define NEXT_PTR,		RC
   |.define NEXT_PTRd,		RCd
   |.define NEXT_TMP,		CARG3
+  |.define NEXT_TMPd,		CARG3d
   |.define NEXT_ASIZE,		CARG4d
   |.macro NEXT_RES_IDXL, op2;	lea edx, [NEXT_IDX+op2]; .endmacro
   |.if X64WIN
@@ -2769,10 +2770,10 @@ static void build_subroutines(BuildCtx *ctx)
   |.if JIT
   |  endbr
   |  mov NEXT_ASIZE, NEXT_TAB->asize
-  |1:  // Traverse array part.
   |  cmp NEXT_IDX, NEXT_ASIZE;  jae >5
-  |  mov NEXT_TMP, NEXT_TAB->array
-  |  mov NEXT_TMP, qword [NEXT_TMP+NEXT_IDX*8]
+  |  mov NEXT_PTR, NEXT_TAB->array
+  |1:  // Traverse array part.
+  |  mov NEXT_TMP, qword [NEXT_PTR+NEXT_IDX*8]
   |  cmp NEXT_TMP, LJ_TNIL;  je >2
   |  lea NEXT_PTR, NEXT_RES_PTR
   |  mov qword [NEXT_PTR], NEXT_TMP
@@ -2787,20 +2788,22 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |2:  // Skip holes in array part.
   |  add NEXT_IDX, 1
-  |  jmp <1
+  |  cmp NEXT_IDX, NEXT_ASIZE;  jb <1
   |
   |5:  // Traverse hash part.
   |  sub NEXT_IDX, NEXT_ASIZE
-  |6:
-  |  cmp NEXT_IDX, NEXT_TAB->hmask; ja >9
+  |  mov NEXT_TMPd, NEXT_TAB->hmask
+  |  cmp NEXT_IDX, NEXT_TMPd;  ja >9
   |  imul NEXT_PTRd, NEXT_IDX, #NODE
   |  add NODE:NEXT_PTR, NEXT_TAB->node
-  |  cmp qword NODE:NEXT_PTR->val, LJ_TNIL; je >7
+  |6:
+  |  cmp qword NODE:NEXT_PTR->val, LJ_TNIL;  je >7
   |  NEXT_RES_IDXL NEXT_ASIZE+1
   |  ret
   |7:  // Skip holes in hash part.
+  |  add NODE:NEXT_PTR, #NODE
   |  add NEXT_IDX, 1
-  |  jmp <6
+  |  cmp NEXT_IDX, NEXT_TMPd;  jbe <6
   |
   |9:  // End of iteration. Set the key to nil (not the value).
   |  NEXT_RES_IDX NEXT_ASIZE
@@ -3840,6 +3843,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov SAVE_PC, PC
     |  jae >5
     |1:
+#ifdef STARVEJIT
+    |  test RDd, RDd
+    |  jz >4
+#endif
     |  mov CARG3d, RDd
     |  and RDd, 0x7ff
     |  shr CARG3d, 11
@@ -3849,6 +3856,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:CARG1, L:RB
     |  mov CARG2d, RDd
     |  call extern lj_tab_new  // (lua_State *L, int32_t asize, uint32_t hbits)
+    |6:
     |  // Table * returned in eax (RC).
     |  mov BASE, L:RB->base
     |  movzx RAd, PC_RA
@@ -3858,6 +3866,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |3:  // Turn 0x7ff into 0x801.
     |  mov RDd, 0x801
     |  jmp <2
+#ifdef STARVEJIT
+    |4:  // TNEW(0,0): adaptive allocation-site pre-sizing feedback.
+    |  mov L:CARG1, L:RB
+    |  mov CARG2, PC
+    |  call extern lj_tab_new_fb  // (lua_State *L, const BCIns *pc)
+    |  jmp <6
+#endif
     |5:
     |  mov L:CARG1, L:RB
     |  call extern lj_gc_step_fixtop	// (lua_State *L)

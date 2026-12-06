@@ -174,11 +174,29 @@ LJ_FUNC void *lj_mem_realloc_nosample(lua_State *L, void *p,
 #define lj_mem_newt_t(L, s, t, at)		lj_mem_newt(L, s, t)
 #endif
 
+#ifdef SJ_USE_SLAB
+LJ_DATA const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1];
+LJ_DATA const uint16_t sj_slab_cls2sz[SJ_SLAB_NCLASSES];
+LJ_FUNC void sj_slab_trim(global_State *g);
+LJ_FUNC void sj_slab_destroy(global_State *g);
+#endif
+
 #define lj_mem_new(L, s)	lj_mem_realloc(L, NULL, 0, (s))
 
 static LJ_AINLINE void lj_mem_free(global_State *g, void *p, size_t osize)
 {
   g->gc.total -= (GCSize)osize;
+#ifdef SJ_USE_SLAB
+  if (LJ_LIKELY((GCSize)(osize - 1u) < (GCSize)SJ_SLAB_MAX_SIZE)) {
+    uint32_t cls = sj_slab_sz2cls[(osize + 7u) >> 3];
+    SJSlabBin *bin = &g->sj_slab.bins[cls];
+    lj_assertG(p != NULL, "slab free of NULL pointer");
+    *(void **)p = bin->freelist;
+    bin->freelist = p;
+    bin->free_cnt++;
+    return;
+  }
+#endif
   g->allocf(g->allocd, p, osize, 0);
 }
 

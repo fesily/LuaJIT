@@ -78,6 +78,8 @@ LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
 LUA_API void LUAJIT_VERSION_SYM(void);
 
 /* StarveJIT DST compatibility helpers (Klei Lua 5.1 C API extensions). */
+#define STARVEJIT_HAS_TNEW_PRESIZE 1
+#define STARVEJIT_HAS_RODATA_RANGE 1
 LUA_API void starvejit_setfuncsource(lua_State *L, int idx, const char *name);
 LUA_API const char *starvejit_getfuncsource(lua_State *L, int idx);
 LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
@@ -87,6 +89,8 @@ LUA_API void starvejit_gc_set_auto(lua_State *L, int enabled);
 LUA_API int starvejit_gc_get_auto(lua_State *L);
 LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec);
 LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec);
+LUA_API void starvejit_set_tnew_presize(lua_State *L, int enabled);
+LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t size);
 
 /* StarveJIT Advanced Profiler (SJProf) C API for engine integration. */
 LUA_API void starvejit_profiler_set_static_range(uintptr_t base, size_t size);

@@ -2603,6 +2603,10 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
   uint32_t hbits = ah >> 11;
   TRef tr;
   if (asize == 0x7ff) asize = 0x801;
+#if defined(STARVEJIT) && LJ_GC64
+  if (ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb)
+    lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
+#endif
   tr = emitir(IRTG(IR_TNEW, IRT_TAB), asize, hbits);
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
   J->rbchash[(tr & (RBCHASH_SLOTS-1))].ref = tref_ref(tr);

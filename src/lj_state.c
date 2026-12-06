@@ -30,6 +30,7 @@
 #include "lj_alloc.h"
 #include "luajit.h"
 #ifdef STARVEJIT
+#include <stdlib.h>
 #include "sj_profiler.h"
 #endif
 
@@ -269,6 +270,15 @@ static void close_state(lua_State *L)
   lj_assertG(g->gc.total == sizeof(GG_State),
 	     "memory leak of %lld bytes",
 	     (long long)(g->gc.total - sizeof(GG_State)));
+#if defined(STARVEJIT) && LJ_GC64
+  if (g->sj_tnew_fb) {
+    g->allocf(g->allocd, g->sj_tnew_fb, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB), 0);
+    g->sj_tnew_fb = NULL;
+  }
+#endif
+#ifdef SJ_USE_SLAB
+  sj_slab_destroy(g);
+#endif
 #ifndef LUAJIT_USE_SYSMALLOC
   if (g->allocf == lj_alloc_f)
     lj_alloc_destroy(g->allocd);
@@ -342,6 +352,16 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
   g->gc.total = sizeof(GG_State);
   g->gc.pause = LUAI_GCPAUSE;
   g->gc.stepmul = LUAI_GCMUL;
+#if defined(STARVEJIT) && LJ_GC64
+  {
+    const char *env = getenv("STARVEJIT_TNEW_PRESIZE");
+    if (env && env[0] == '1' && env[1] == '\0')
+      g->sj_tnew_presize = 1;
+    else
+      g->sj_tnew_presize = 0;
+    g->sj_tnew_presize_locked = (env && env[0] == '0' && env[1] == '\0') ? 1 : 0;
+  }
+#endif
   lj_dispatch_init((GG_State *)L);
   L->status = LUA_ERRERR+1;  /* Avoid touching the stack upon memory error. */
   if (lj_vm_cpcall(L, NULL, NULL, cpluaopen) != 0) {

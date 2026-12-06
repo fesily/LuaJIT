@@ -217,7 +217,9 @@ GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
 
 void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)
 {
-  MSize size = isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :
+  /* Use funcproto(fn)->sizeuv for Lua closures so OOM during upvalue init
+  ** (while fn->l.nupvalues is still 0) frees the exact allocated sizeLfunc! */
+  MSize size = isluafunc(fn) ? sizeLfunc((MSize)funcproto(fn)->sizeuv) :
 			       sizeCfunc((MSize)fn->c.nupvalues);
   lj_mem_free(g, fn, size);
 }
