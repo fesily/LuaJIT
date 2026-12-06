@@ -138,6 +138,7 @@ GCtrace * LJ_FASTCALL lj_trace_alloc(lua_State *L, GCtrace *T)
   T2->nk = T->nk;
   T2->nsnap = T->nsnap;
   T2->nsnapmap = T->nsnapmap;
+  T2->sj_pic = NULL;
   memcpy(p, T->ir + T->nk, szins);
   return T2;
 }
@@ -161,6 +162,7 @@ static void trace_save(jit_State *J, GCtrace *T)
   TRACE_APPENDVEC(snap, nsnap, SnapShot)
   TRACE_APPENDVEC(snapmap, nsnapmap, SnapEntry)
   J->cur.traceno = 0;
+  J->cur.sj_pic = NULL;
   J->curfinal = NULL;
   setgcrefp(J->trace[T->traceno], T);
   lj_gc_barriertrace(J2G(J), T->traceno);
@@ -173,6 +175,15 @@ static void trace_save(jit_State *J, GCtrace *T)
 void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
 {
   jit_State *J = G2J(g);
+  {
+    SJPIC *pic = T->sj_pic;
+    T->sj_pic = NULL;
+    while (pic) {
+      SJPIC *next = pic->next;
+      free(pic);
+      pic = next;
+    }
+  }
   if (T->traceno) {
     lj_gdbjit_deltrace(J, T);
     if (T->traceno < J->freetrace)
@@ -677,6 +688,8 @@ int lj_trace_flushall(lua_State *L)
   J->freetrace = 0;
   /* Clear penalty cache. */
   memset(J->penalty, 0, sizeof(J->penalty));
+  memset(J->sj_hetero_pc, 0, sizeof(J->sj_hetero_pc));
+  J->sj_hetero_slot = 0;
   /* Free the whole machine code and invalidate all exit stub groups. */
   lj_mcode_free(J);
   memset(J->exitstubgroup, 0, sizeof(J->exitstubgroup));
@@ -894,6 +907,39 @@ static void trace_start(jit_State *J)
   lj_record_setup(J);
 }
 
+#if LJ_TARGET_X64 && LJ_GC64
+/* Lookup PIC hub attached to trace P at exitno. */
+static SJPIC *sj_pic_find(GCtrace *P, ExitNo exitno)
+{
+  SJPIC *pic;
+  for (pic = P->sj_pic; pic; pic = pic->next)
+    if (pic->exitno == exitno)
+      return pic;
+  return NULL;
+}
+
+/* Insert (key -> target) into PIC hash table (same hash as lj_asm_pic_emit). */
+static void sj_pic_insert(SJPIC *pic, uintptr_t key, MCode *target)
+{
+  uint32_t slot = (((uint32_t)key * 0x9e3779b1u) >> 26) & SJPIC_MASK;
+  uint32_t i;
+  for (i = 0; i < SJPIC_SIZE; i++) {
+    SJPICEntry *e = &pic->entries[(slot + i) & SJPIC_MASK];
+    if (e->key == key) {
+      e->target = target;
+      return;
+    }
+    if (e->key == 0) {
+      if (pic->count >= SJPIC_MAX) return;
+      e->target = target;
+      e->key = key;
+      pic->count++;
+      return;
+    }
+  }
+}
+#endif
+
 /* Stop tracing. */
 static void trace_stop(jit_State *J)
 {
@@ -902,6 +948,7 @@ static void trace_stop(jit_State *J)
   GCproto *pt = &gcref(J->cur.startpt)->pt;
   TraceNo traceno = J->cur.traceno;
   GCtrace *T = J->curfinal;
+  MCode *commit_top = J->cur.mcode;
 
   switch (op) {
   case BC_FORL:
@@ -924,16 +971,74 @@ static void trace_stop(jit_State *J)
   case BC_RET1:
     *pc = BCINS_AD(BC_JLOOP, J->cur.snap[0].nslots, traceno);
     goto addroot;
-  case BC_JMP:
-    /* Patch exit branch in parent to side trace entry. */
+  case BC_JMP: {
+    GCtrace *P = traceref(J, J->parent);
+    SnapShot *snap = &P->snap[J->exitno];
+    /* Patch exit branch in parent to side trace entry (or O(1) PIC hub). */
     lj_assertJ(J->parent != 0 && J->cur.root != 0, "not a side trace");
-    lj_asm_patchexit(J, traceref(J, J->parent), J->exitno, J->cur.mcode);
-    /* Avoid compiling a side trace twice (stack resizing uses parent exit). */
+#if LJ_TARGET_X64 && LJ_GC64
     {
-      SnapShot *snap = &traceref(J, J->parent)->snap[J->exitno];
-      snap->count = SNAPCOUNT_DONE;
-      if (J->cur.topslot > snap->topslot) snap->topslot = J->cur.topslot;
+      SJPIC *pic = sj_pic_find(P, J->exitno);
+      if (pic) {
+        uintptr_t key = (pic->kind == 1) ? J->cur.sj_pic_key_func : J->cur.sj_pic_key_proto;
+        if (pic->stub == NULL) {
+          /* Promote bimorphic call site -> O(1) x64 PIC dispatch hub! */
+          if (key != 0 && key != pic->first_key) {
+            MCode *stub = lj_asm_pic_emit(J, pic, exitstub_addr(J, J->exitno),
+                                          J->cur.mcode, J->mcbot);
+            if (stub) {
+              pic->stub = stub;
+              sj_pic_insert(pic, pic->first_key, pic->first_mcode);
+              sj_pic_insert(pic, key, J->cur.mcode);
+              lj_asm_repatchexit(J, P, pic->first_mcode, stub);
+              commit_top = stub;
+              J->cur.sj_pic_hub = (TraceNo1)J->parent;
+              J->cur.sj_pic_exit = (uint16_t)J->exitno;
+              snap->count = 0;  /* Ready for additional polymorphic classes. */
+              goto pic_done;
+            }
+          }
+          snap->count = SNAPCOUNT_DONE;
+          goto pic_done;
+        } else {
+          /* Active PIC hub: install new polymorphic class directly in table. */
+          if (key != 0 && pic->count < SJPIC_MAX) {
+            sj_pic_insert(pic, key, J->cur.mcode);
+            J->cur.sj_pic_hub = (TraceNo1)J->parent;
+            J->cur.sj_pic_exit = (uint16_t)J->exitno;
+            snap->count = (pic->count < SJPIC_MAX) ? 0 : SNAPCOUNT_DONE;
+          } else {
+            snap->count = SNAPCOUNT_DONE;
+          }
+          goto pic_done;
+        }
+      }
     }
+#endif
+    lj_asm_patchexit(J, P, J->exitno, J->cur.mcode);
+    /* Avoid compiling a side trace twice (stack resizing uses parent exit). */
+    snap->count = SNAPCOUNT_DONE;
+#if LJ_TARGET_X64 && LJ_GC64
+    if (snap->sj_pic_kind != 0 && snap->sj_pic_reg < 16) {
+      uintptr_t key = (snap->sj_pic_kind == 1) ? J->cur.sj_pic_key_func : J->cur.sj_pic_key_proto;
+      if (key != 0) {
+        SJPIC *pic = (SJPIC *)calloc(1, sizeof(SJPIC));
+        if (pic) {
+          pic->exitno = J->exitno;
+          pic->kind = snap->sj_pic_kind;
+          pic->reg = snap->sj_pic_reg;
+          pic->first_mcode = J->cur.mcode;
+          pic->first_key = key;
+          pic->next = P->sj_pic;
+          P->sj_pic = pic;
+          J->cur.sj_pic_hub = (TraceNo1)J->parent;
+          J->cur.sj_pic_exit = (uint16_t)J->exitno;
+        }
+      }
+    }
+  pic_done:
+#endif
+    if (J->cur.topslot > snap->topslot) snap->topslot = J->cur.topslot;
     /* Add to side trace chain in root trace. */
     {
       GCtrace *root = traceref(J, J->cur.root);
@@ -942,6 +1047,7 @@ static void trace_stop(jit_State *J)
       root->nextside = (TraceNo1)traceno;
     }
     break;
+  }
   case BC_CALLM:
   case BC_CALL:
   case BC_ITERC:
@@ -954,7 +1060,7 @@ static void trace_stop(jit_State *J)
   }
 
   /* Commit new mcode only after all patching is done. */
-  lj_mcode_commit(J, J->cur.mcode);
+  lj_mcode_commit(J, commit_top);
   J->postproc = LJ_POST_NONE;
   if (++J->sj_epoch == 0) J->sj_epoch = 1;
   J->cur.sj_epoch = J->sj_epoch;
@@ -1022,6 +1128,17 @@ static int trace_abort(jit_State *J)
       traceref(J, J->exitno)->link = J->exitno;  /* Self-link is blacklisted. */
     }
   }
+#if LJ_TARGET_X64 && LJ_GC64
+  else if (J->parent != 0 && J->parent < J->sizetrace) {
+    /* If a bimorphic->PIC promotion aborted, restore parent's SNAPCOUNT_DONE. */
+    GCtrace *P = traceref(J, J->parent);
+    if (P && J->exitno < P->nsnap) {
+      SJPIC *pic = sj_pic_find(P, J->exitno);
+      if (pic && pic->stub == NULL)
+        P->snap[J->exitno].count = SNAPCOUNT_DONE;
+    }
+  }
+#endif
 
   /* Is there anything to abort? */
   traceno = J->cur.traceno;
@@ -1207,12 +1324,38 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
 /* Check for a hot side exit. If yes, start recording a side trace. */
 static void trace_hotside(jit_State *J, const BCIns *pc)
 {
-  SnapShot *snap = &traceref(J, J->parent)->snap[J->exitno];
+  GCtrace *P = traceref(J, J->parent);
+  SnapShot *snap = &P->snap[J->exitno];
   if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
       isluafunc(curr_func(J->L)) &&
       snap->count != SNAPCOUNT_DONE &&
       ++snap->count >= J->param[JIT_P_hotexit]) {
     lj_assertJ(J->state == LJ_TRACE_IDLE, "hot side exit while recording");
+#if LJ_TARGET_X64 && LJ_GC64
+    /* Bimorphic -> PIC Hub promotion: if first child of a PIC-armed hub
+    ** misses at its entry call guard (exitno == 0), redirect compilation
+    ** directly to the hub (H, E) so all polymorphic classes share the exact
+    ** same register layout and dispatch in O(1)!
+    */
+    if (J->exitno == 0 && P->sj_pic_hub != 0 &&
+        P->sj_pic_hub < J->sizetrace &&
+        snap->count < J->param[JIT_P_hotexit] + J->param[JIT_P_tryside]) {
+      GCtrace *H = traceref(J, P->sj_pic_hub);
+      if (H && P->sj_pic_exit < H->nsnap) {
+        SJPIC *pic = sj_pic_find(H, P->sj_pic_exit);
+        if (pic && pic->stub == NULL) {
+          SnapShot *hsnap = &H->snap[P->sj_pic_exit];
+          const BCIns *spc = snap_pc(&P->snapmap[snap->mapofs + snap->nent]);
+          const BCIns *hpc = snap_pc(&H->snapmap[hsnap->mapofs + hsnap->nent]);
+          if (spc == hpc && spc == pc) {
+            J->parent = P->sj_pic_hub;
+            J->exitno = P->sj_pic_exit;
+            hsnap->count = (uint8_t)J->param[JIT_P_hotexit];
+          }
+        }
+      }
+    }
+#endif
     /* J->parent is non-zero for a side trace. */
     J->state = LJ_TRACE_START;
     lj_trace_ins(J, pc);

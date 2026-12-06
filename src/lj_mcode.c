@@ -416,11 +416,24 @@ int lj_mcode_reclaim(jit_State *J)
     TraceNo i;
     for (i = 1; i < J->sizetrace; i++) {
       GCtrace *T = traceref(J, i);
-      if (T && T != &J->cur && T->mcode) {
-        uintptr_t addr = (uintptr_t)T->mcode;
-        if (addr >= cbase && addr < cend) {
-          has_trace = 1;
-          break;
+      if (T && T != &J->cur) {
+        if (T->mcode) {
+          uintptr_t addr = (uintptr_t)T->mcode;
+          if (addr >= cbase && addr < cend) {
+            has_trace = 1;
+            break;
+          }
+        }
+        {
+          SJPIC *pic;
+          for (pic = T->sj_pic; pic; pic = pic->next) {
+            uintptr_t saddr = (uintptr_t)pic->stub;
+            if (saddr >= cbase && saddr < cend) {
+              has_trace = 1;
+              break;
+            }
+          }
+          if (has_trace) break;
         }
       }
     }
@@ -452,11 +465,24 @@ int lj_mcode_reclaim(jit_State *J)
     if (!in_use) {
       for (i = 1; i < J->sizetrace; i++) {
         GCtrace *T = traceref(J, i);
-        if (T && T != &J->cur && T->mcode) {
-          uintptr_t addr = (uintptr_t)T->mcode;
-          if (addr >= base && addr < end) {
-            in_use = 1;
-            break;
+        if (T && T != &J->cur) {
+          if (T->mcode) {
+            uintptr_t addr = (uintptr_t)T->mcode;
+            if (addr >= base && addr < end) {
+              in_use = 1;
+              break;
+            }
+          }
+          {
+            SJPIC *pic;
+            for (pic = T->sj_pic; pic; pic = pic->next) {
+              uintptr_t saddr = (uintptr_t)pic->stub;
+              if (saddr >= base && saddr < end) {
+                in_use = 1;
+                break;
+              }
+            }
+            if (in_use) break;
           }
         }
       }

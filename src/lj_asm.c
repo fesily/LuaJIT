@@ -61,6 +61,7 @@ typedef struct ASMState {
 
   uint32_t flags;	/* Copy of JIT compiler flags. */
   int loopinv;		/* Loop branch inversion (0:no, 1:yes, 2:yes+CC_P). */
+  uint8_t sj_in_pic_eq;	/* Currently assembling a PIC-tagged EQ guard. */
 
   int32_t evenspill;	/* Next even spill slot. */
   int32_t oddspill;	/* Next odd spill slot (or 0). */
@@ -2502,6 +2503,7 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   as->loopref = J->loopref;
   as->realign = NULL;
   as->loopinv = 0;
+  as->sj_in_pic_eq = 0;
   as->parent = J->parent ? traceref(J, J->parent) : NULL;
 #ifdef LUAJIT_RANDOM_RA
   (void)lj_prng_u64(&J2G(J)->prng);  /* Ensure PRNG step between traces. */
@@ -2542,6 +2544,13 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   */
   for (;;) {
     as->mcp = as->mctop;
+#if LJ_TARGET_X64 && LJ_GC64
+    {
+      SnapNo s;
+      for (s = 0; s < T->nsnap; s++)
+        T->snap[s].sj_pic_reg = 0xff;
+    }
+#endif
 #ifdef LUA_USE_ASSERT
     as->mcp_prev = as->mcp;
 #endif
