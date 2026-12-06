@@ -66,7 +66,7 @@
 #define SJ_PROF_DYN_CACHE       256u     /* Power of 2 per thread */
 #define SJ_PROF_AZONE_SLOTS     1024u    /* Power of 2 async timer zones */
 #define SJ_PROF_ABORT_SLOTS     2048u    /* Power of 2 abort hotspots */
-#define SJ_PROF_TEXIT_SLOTS     4096u    /* Power of 2 trace exit hotspots */
+#define SJ_PROF_TEXIT_SLOTS     8192u    /* Power of 2 trace exit hotspots */
 #define SJ_PROF_MAX_SAMPLE_DEPTH 64
 #define SJ_PROF_MAX_TRACES      65536u
 #define SJ_PROF_MAX_ABORT_INSTANTS 50000u
@@ -77,11 +77,21 @@
 #define SJ_PROF_MAX_SAMPLE_US      10000000u
 #define SJ_PROF_MAX_SAMPLES     524288u
 #define SJ_PROF_MAX_FRAMES      65536u
+#define SJ_PROF_DEFAULT_ALLOC_BYTES 65536u
+#define SJ_PROF_MIN_ALLOC_BYTES     1024u
+#define SJ_PROF_MAX_ALLOC_BYTES     (16u * 1024u * 1024u)
+#define SJ_PROF_MAX_ALLOC_SAMPLES   262144u
+#define SJ_PROF_MAX_REC_SPANS       65536u
+#define SJ_PROF_MAX_EVICT_DIAGS     4096u
+#define SJ_PROF_MAX_FLUSH_DIAGS     1024u
 
 /* ---- Global hot-path flags ---------------------------------------------- */
 
 LJ_DATADEF volatile uint32_t sj_prof_active_flag = 0;
 LJ_DATADEF volatile uint32_t sj_prof_vm_flag = 0;
+LJ_DATADEF volatile uint32_t sj_prof_alloc_flag = 0;
+LJ_DATADEF global_State *sj_prof_alloc_g = NULL;
+LJ_DATADEF int64_t sj_prof_alloc_countdown = 0;
 
 /* ---- Platform primitives (clocks, locks, TLS, atomics) ------------------ */
 
@@ -349,6 +359,73 @@ static const char *const sj_ff_names[] = {
 };
 #endif
 
+static const char *const sj_alloc_type_names[SJ_PROF_ALLOC__MAX] = {
+  "other",
+  "table",
+  "table_data",
+  "string",
+  "closure",
+  "upval",
+  "udata",
+  "thread",
+  "proto",
+  "buffer",
+  "trace",
+  "cdata"
+};
+
+static const char *const sj_exit_state_names[SJ_PROF_EXIT__MAX] = {
+  "warming",
+  "compiling",
+  "snap-done-aborted",
+  "snap-done-tail",
+  "stitch",
+  "pic-warming",
+  "pic-miss",
+  "pic-full",
+  "pic-closed",
+  "pic-disqualified",
+  "gc",
+  "ccall-poly",
+  "profile",
+  "error",
+  "maxside"
+};
+
+static const char *const sj_flush_reason_names[SJ_PROF_FLUSH__MAX] = {
+  "unknown",
+  "maxtrace",
+  "mcode_full",
+  "mcode_os",
+  "user",
+  "hook",
+  "profile",
+  "basemt",
+  "setupval",
+  "ccall_defer"
+};
+
+static const char *const sj_evict_stage_names[] = {
+  "ok",
+  "hook_gc_or_small",
+  "ccall_depth",
+  "live_lt_2",
+  "all_pinned",
+  "no_reclaimable_slabs",
+  "keep_closure_all",
+  "reclaim_failed",
+  "reclaim_only"
+};
+
+static const char *const sj_rec_outcome_names[] = {
+  "JIT:record_ok",
+  "JIT:record_side",
+  "JIT:record_stitch",
+  "JIT:record_abort",
+  "JIT:record_abort_side",
+  "JIT:record_abort_stitch"
+};
+
 /* ---- Core Data Structures ----------------------------------------------- */
 
 typedef struct SJProfStrChunk {
@@ -464,10 +541,20 @@ typedef struct SJProfFrameRecord {
   uint32_t texits;
 } SJProfFrameRecord;
 
+typedef struct SJProfFrameExt {
+  uint64_t alloc_bytes;
+  uint64_t rec_abort_ns;
+  uint64_t rec_work_ns;
+} SJProfFrameExt;
+
 typedef struct SJProfTraceMeta {
   uint32_t loc_str_id;
   uint32_t parent;
+  uint32_t imm_parent;
+  uint32_t last_abort_reason_id;
   uint16_t exitno;
+  uint16_t last_abort_err;
+  uint16_t gen;
   uint8_t  linktype;
   uint8_t  pic_hub;
   uint32_t nins;
@@ -481,6 +568,11 @@ typedef struct SJProfAbortEntry {
   uint32_t reason_str_id;
   uint32_t err_code;
   uint32_t count;
+  uint64_t wasted_wall_ns;
+  uint64_t wasted_work_ns;
+  uint64_t wasted_ir;
+  uint64_t wasted_snap;
+  uint32_t retries;
 } SJProfAbortEntry;
 
 typedef struct SJProfTExitEntry {
@@ -488,7 +580,78 @@ typedef struct SJProfTExitEntry {
   uint32_t exitno;
   uint32_t snap_loc_str_id;
   uint64_t count;
+  uint16_t gen;
+  uint8_t  exit_state;
+  uint8_t  pic_kind;
+  uint8_t  pic_has_stub;
+  uint8_t  key_overflow;
+  uint16_t pic_count;
+  uint16_t distinct_keys;
+  uint16_t last_abort_err;
+  uint32_t abort_count;
+  uint32_t last_abort_reason_id;
+  uint32_t key_slots[16];
+  uint64_t key_bloom[4];
 } SJProfTExitEntry;
+
+typedef struct SJProfJitRecSpan {
+  uint64_t ts_ns;
+  uint64_t dur_ns;
+  uint64_t work_ns;
+  uint32_t traceno;
+  uint32_t parent;
+  uint32_t exitno;
+  uint32_t loc_str_id;
+  uint32_t reason_str_id;
+  uint16_t nins;
+  uint16_t nsnap;
+  uint16_t bc_count;
+  uint8_t  retries;
+  uint8_t  outcome;
+} SJProfJitRecSpan;
+
+typedef struct SJProfAllocSample {
+  uint64_t ts_ns;
+  uint64_t bytes;
+  uint32_t obj_bytes;
+  uint32_t traceno;
+  uint32_t cpp_zone_id;
+  uint32_t frame_off;
+  uint8_t  obj_type;
+  uint8_t  depth;
+} SJProfAllocSample;
+
+typedef struct SJProfEvictRecord {
+  uint64_t ts_ns;
+  uint64_t dur_ns;
+  uint64_t mcode_before;
+  uint64_t mcode_after;
+  uint32_t live_traces;
+  uint32_t evicted_traces;
+  uint32_t total_slabs;
+  uint32_t reclaimable_slabs;
+  uint32_t picked_slabs;
+  uint32_t reclaimed_slabs;
+  uint32_t blk_exitstub;
+  uint32_t blk_pinned;
+  uint32_t blk_pic_stub;
+  uint32_t blk_cross_link;
+  uint8_t  need_mcode;
+  uint8_t  succeeded;
+  uint8_t  fail_stage;
+  uint8_t  pad;
+} SJProfEvictRecord;
+
+typedef struct SJProfFlushRecord {
+  uint64_t ts_ns;
+  uint64_t mcode_bytes;
+  uint32_t prev_traces;
+  uint32_t total_slabs;
+  uint32_t slabs_exitstub;
+  uint32_t slabs_pic_stub;
+  uint8_t  reason;
+  uint8_t  pad[3];
+} SJProfFlushRecord;
 
 typedef struct SJProfSample {
   uint64_t ts_ns;
@@ -512,6 +675,7 @@ typedef struct SJProfState {
   uint32_t session_gen;
   uint32_t opt_max_events;
   uint32_t opt_sample_us;
+  uint32_t opt_alloc_bytes;
   uint64_t opt_min_zone_ns;
   uint8_t  opt_sample_mode;   /* 'z', 'f', 'l' */
   uint8_t  opt_ring;
@@ -560,11 +724,15 @@ typedef struct SJProfState {
 
   /* Frame snapshots */
   SJProfFrameRecord *frames;
+  SJProfFrameExt    *frame_ext;
   uint32_t num_frames;
   uint32_t frames_cap;
   uint64_t prev_frame_lua_ns;
   uint64_t prev_frame_gc_ns;
   uint64_t prev_frame_jit_ns;
+  uint64_t prev_frame_alloc_bytes;
+  uint64_t prev_frame_rec_abort_ns;
+  uint64_t prev_frame_rec_work_ns;
   uint32_t prev_frame_compiles;
   uint32_t prev_frame_aborts;
   uint32_t prev_frame_flushes;
@@ -587,6 +755,16 @@ typedef struct SJProfState {
   uint64_t gc_minor_wall_ns;
   uint64_t gc_minor_max_ns;
   uint64_t gc_minor_freed;
+  uint64_t gc_minor_nursery_scanned;
+  uint64_t gc_minor_remset_scanned;
+  uint64_t gc_minor_remset_bytes;
+  uint64_t gc_minor_oldweak_scanned;
+  uint64_t gc_minor_oldthreads_scanned;
+  uint64_t gc_minor_str_dirty_buckets;
+  uint64_t gc_minor_promoted_bytes;
+  uint64_t gc_minor_promoted_objs;
+  uint64_t gc_minor_freed_bytes;
+  uint64_t gc_minor_freed_objs;
   uint64_t gc_major_step_count;
   uint64_t gc_major_step_wall_ns;
   uint64_t gc_major_step_max_ns;
@@ -600,12 +778,41 @@ typedef struct SJProfState {
   uint64_t gc_peak_bytes;
   uint64_t gc_end_bytes;
 
-  /* JIT stats */
+  /* JIT OPT+ASM stats */
   uint8_t  jit_rec_active;
   uint64_t jit_rec_start_wall;
   uint64_t jit_rec_start_cpu;
   uint64_t jit_rec_gc_wall_ns;
   uint64_t jit_rec_gc_cpu_ns;
+
+  /* JIT Recording phase (LJ_TRACE_RECORD) session & aggregate stats */
+  uint8_t  jit_rec_sess_active;
+  uint8_t  jit_rec_is_side;
+  uint16_t jit_rec_cur_retries;
+  uint32_t jit_rec_cur_traceno;
+  uint32_t jit_rec_cur_parent;
+  uint32_t jit_rec_cur_exitno;
+  uint32_t jit_rec_cur_loc_id;
+  uint32_t jit_rec_cur_bc_count;
+  uint64_t jit_rec_sess_start_wall;
+  uint64_t jit_rec_sess_end_wall;
+  uint64_t jit_rec_sess_gc_wall_ns;
+  uint64_t jit_rec_sess_work_ns;
+  uint64_t jit_rec_step_t0;
+  uint64_t jit_rec_ok_count;
+  uint64_t jit_rec_ok_wall_ns;
+  uint64_t jit_rec_ok_work_ns;
+  uint64_t jit_rec_ok_ir;
+  uint64_t jit_rec_ok_snap;
+  uint64_t jit_rec_abort_count;
+  uint64_t jit_rec_abort_wall_ns;
+  uint64_t jit_rec_abort_work_ns;
+  uint64_t jit_rec_abort_ir;
+  uint64_t jit_rec_abort_snap;
+  uint64_t jit_rec_retries;
+  uint64_t jit_rec_max_abort_ns;
+
+  /* JIT compile / abort / PIC / flush / eviction stats */
   uint32_t jit_compiles;
   uint32_t jit_side_traces;
   uint64_t jit_compile_wall_ns;
@@ -613,17 +820,60 @@ typedef struct SJProfState {
   uint32_t jit_aborts;
   uint32_t jit_abort_instants;
   uint32_t jit_flushes;
+  uint8_t  jit_pending_flush_reason;
+  uint32_t jit_flush_reasons[SJ_PROF_FLUSH__MAX];
   uint32_t jit_evicts;
   uint64_t jit_evicted_traces;
   uint64_t jit_evicted_mcode_bytes;
+  uint64_t jit_evict_attempts;
+  uint64_t jit_evict_failures;
+  uint64_t jit_evict_reclaim_only;
+  uint64_t jit_evict_mcode_attempts;
+  uint64_t jit_evict_mcode_failures;
+  uint64_t jit_evict_slabs_picked;
+  uint64_t jit_evict_slabs_reclaimed;
+  uint64_t jit_evict_blk_exitstub;
+  uint64_t jit_evict_blk_pinned;
+  uint64_t jit_evict_blk_pic_stub;
+  uint64_t jit_evict_blk_cross_link;
+  uint64_t jit_pic_armed;
+  uint64_t jit_pic_promoted;
+  uint64_t jit_pic_inserts;
+  uint64_t jit_pic_full_exits;
+  uint64_t jit_pic_miss_exits;
+  uint64_t jit_pic_closed_exits;
+  uint64_t jit_pic_disqual_exits;
   uint64_t jit_total_exits;
   uint32_t jit_active_traces;
 
-  /* Trace metadata, aborts, exits */
-  SJProfTraceMeta  *trace_meta;      /* SJ_PROF_MAX_TRACES */
-  uint32_t         *trace_timer_hits;/* SJ_PROF_MAX_TRACES (written by timer thread) */
-  SJProfAbortEntry *aborts;          /* SJ_PROF_ABORT_SLOTS */
-  SJProfTExitEntry *texits;          /* SJ_PROF_TEXIT_SLOTS */
+  /* Trace metadata, aborts, exits, recording spans, eviction/flush diagnostics */
+  SJProfTraceMeta   *trace_meta;       /* SJ_PROF_MAX_TRACES */
+  uint32_t          *trace_timer_hits; /* SJ_PROF_MAX_TRACES (written by timer thread) */
+  SJProfAbortEntry  *aborts;           /* SJ_PROF_ABORT_SLOTS */
+  SJProfTExitEntry  *texits;           /* SJ_PROF_TEXIT_SLOTS */
+  SJProfJitRecSpan  *rec_spans;        /* SJ_PROF_MAX_REC_SPANS */
+  uint32_t           num_rec_spans;
+  uint32_t           rec_spans_cap;
+  SJProfEvictRecord *evict_diags;      /* SJ_PROF_MAX_EVICT_DIAGS */
+  uint32_t           num_evict_diags;
+  uint32_t           evict_diags_cap;
+  SJProfFlushRecord *flush_diags;      /* SJ_PROF_MAX_FLUSH_DIAGS */
+  uint32_t           num_flush_diags;
+  uint32_t           flush_diags_cap;
+
+  /* Byte-interval sampled Lua allocation profiler */
+  int                in_alloc_hook;
+  SJProfAllocSample *alloc_samples;    /* SJ_PROF_MAX_ALLOC_SAMPLES */
+  uint32_t           num_alloc_samples;
+  uint32_t           alloc_samples_cap;
+  uint32_t          *alloc_frames;
+  uint32_t           num_alloc_frames;
+  uint32_t           alloc_frames_cap;
+  uint64_t           alloc_total_bytes;
+  uint64_t           alloc_total_samples;
+  uint32_t           alloc_dropped_samples;
+  uint64_t           alloc_bytes_by_type[SJ_PROF_ALLOC__MAX];
+  uint64_t           alloc_count_by_type[SJ_PROF_ALLOC__MAX];
 
   /* Async timer-thread stats (written ONLY by timer thread!) */
   volatile int32_t timer_in_tick;
@@ -959,7 +1209,8 @@ static void sj_record_frame_snapshot(uint64_t end_wall_ns, uint64_t frame_wall_n
   if (g_sjprof.num_frames >= g_sjprof.frames_cap) return;
 
   global_State *g = g_sjprof.g;
-  SJProfFrameRecord *fr = &g_sjprof.frames[g_sjprof.num_frames++];
+  uint32_t fidx = g_sjprof.num_frames++;
+  SJProfFrameRecord *fr = &g_sjprof.frames[fidx];
   fr->ts_ns = (end_wall_ns >= g_sjprof.start_wall_ns) ? (end_wall_ns - g_sjprof.start_wall_ns) : 0;
   fr->wall_ns = frame_wall_ns;
   fr->cpu_ns = frame_cpu_ns;
@@ -972,6 +1223,17 @@ static void sj_record_frame_snapshot(uint64_t end_wall_ns, uint64_t frame_wall_n
 
   fr->jit_wall_ns = g_sjprof.jit_compile_wall_ns - g_sjprof.prev_frame_jit_ns;
   g_sjprof.prev_frame_jit_ns = g_sjprof.jit_compile_wall_ns;
+
+  if (g_sjprof.frame_ext) {
+    SJProfFrameExt *fe = &g_sjprof.frame_ext[fidx];
+    uint64_t tot_rec_work = g_sjprof.jit_rec_ok_work_ns + g_sjprof.jit_rec_abort_work_ns;
+    fe->alloc_bytes = g_sjprof.alloc_total_bytes - g_sjprof.prev_frame_alloc_bytes;
+    g_sjprof.prev_frame_alloc_bytes = g_sjprof.alloc_total_bytes;
+    fe->rec_abort_ns = g_sjprof.jit_rec_abort_wall_ns - g_sjprof.prev_frame_rec_abort_ns;
+    g_sjprof.prev_frame_rec_abort_ns = g_sjprof.jit_rec_abort_wall_ns;
+    fe->rec_work_ns = tot_rec_work - g_sjprof.prev_frame_rec_work_ns;
+    g_sjprof.prev_frame_rec_work_ns = tot_rec_work;
+  }
 
   fr->heap_bytes = g ? (uint64_t)g->gc.total : 0;
   fr->old_bytes  = g ? (uint64_t)g->gcgen.old_bytes : 0;
@@ -1082,6 +1344,9 @@ LUA_API void starvejit_profiler_zone_push(const char *name, const char *file,
     g_sjprof.prev_frame_lua_ns = g_sjprof.cum_lua_wall_ns;
     g_sjprof.prev_frame_gc_ns = g_sjprof.gc_total_wall_ns;
     g_sjprof.prev_frame_jit_ns = g_sjprof.jit_compile_wall_ns;
+    g_sjprof.prev_frame_alloc_bytes = g_sjprof.alloc_total_bytes;
+    g_sjprof.prev_frame_rec_abort_ns = g_sjprof.jit_rec_abort_wall_ns;
+    g_sjprof.prev_frame_rec_work_ns = g_sjprof.jit_rec_ok_work_ns + g_sjprof.jit_rec_abort_work_ns;
     g_sjprof.prev_frame_compiles = g_sjprof.jit_compiles;
     g_sjprof.prev_frame_aborts = g_sjprof.jit_aborts;
     g_sjprof.prev_frame_flushes = g_sjprof.jit_flushes;
@@ -1269,8 +1534,10 @@ uint64_t sj_prof_gc_begin(global_State *g, int kind)
   return sj_wall_ns();
 }
 
-void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu,
-                    size_t bytes_before)
+static void sj_prof_gc_end_impl(global_State *g, int kind,
+                                uint64_t t0_wall, uint64_t t0_cpu,
+                                size_t bytes_before,
+                                const SJProfMinorGCStats *mstats)
 {
   if (t0_wall == 0) return;
   if (g != g_sjprof.g) return;
@@ -1303,6 +1570,9 @@ void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu
       g_sjprof.jit_rec_gc_wall_ns += dur_wall;
       g_sjprof.jit_rec_gc_cpu_ns  += dur_cpu;
     }
+    if (g_sjprof.jit_rec_sess_active) {
+      g_sjprof.jit_rec_sess_gc_wall_ns += dur_wall;
+    }
   } else if (lvl - 1 < SJ_PROF_MAX_GC_NEST) {
     g_sjprof.gc_child_wall_ns[lvl - 1] += dur_wall;
     g_sjprof.gc_child_cpu_ns[lvl - 1]  += dur_cpu;
@@ -1321,6 +1591,20 @@ void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu
     g_sjprof.gc_minor_wall_ns += dur_wall;
     if (dur_wall > g_sjprof.gc_minor_max_ns) g_sjprof.gc_minor_max_ns = dur_wall;
     g_sjprof.gc_minor_freed += freed;
+    if (mstats) {
+      g_sjprof.gc_minor_nursery_scanned += mstats->nursery_scanned;
+      g_sjprof.gc_minor_remset_scanned += mstats->remset_scanned;
+      g_sjprof.gc_minor_remset_bytes += mstats->remset_bytes;
+      g_sjprof.gc_minor_oldweak_scanned += mstats->oldweak_scanned;
+      g_sjprof.gc_minor_oldthreads_scanned += mstats->oldthreads_scanned;
+      g_sjprof.gc_minor_str_dirty_buckets += mstats->str_dirty_buckets;
+      g_sjprof.gc_minor_promoted_bytes += mstats->promoted_bytes;
+      g_sjprof.gc_minor_promoted_objs += mstats->promoted_objs;
+      g_sjprof.gc_minor_freed_bytes += (mstats->freed_bytes > freed) ? mstats->freed_bytes : freed;
+      g_sjprof.gc_minor_freed_objs += mstats->freed_objs;
+    } else {
+      g_sjprof.gc_minor_freed_bytes += freed;
+    }
     break;
   case SJ_PROF_GC_ATOMIC:
     zname = "GC:atomic";
@@ -1361,6 +1645,17 @@ void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu
       ev.cpu_ns = dur_cpu;
       ev.name_id = name_id;
       ev.arg_id = 0;
+      if (kind == SJ_PROF_GC_MINOR && mstats && dur_wall >= 200000ULL) {
+        char det[160];
+        snprintf(det, sizeof(det),
+                 "nursery=%llu remset=%llu(%lluKB) prom=%lluKB freed=%lluKB",
+                 (unsigned long long)mstats->nursery_scanned,
+                 (unsigned long long)mstats->remset_scanned,
+                 (unsigned long long)(mstats->remset_bytes >> 10),
+                 (unsigned long long)(mstats->promoted_bytes >> 10),
+                 (unsigned long long)(freed >> 10));
+        ev.arg_id = sj_str_intern_th(th, det, strlen(det));
+      }
       ev.aux = (uint32_t)(freed >> 10);  /* Freed KB */
       ev.depth = (uint16_t)(th->depth + g_sjprof.gc_nest + (g_sjprof.jit_rec_active ? 1 : 0));
       ev.kind = SJ_PROF_EV_ZONE;
@@ -1371,17 +1666,205 @@ void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu
   sj_dec_seq(&th->in_hook);
 }
 
+void sj_prof_gc_end(global_State *g, int kind, uint64_t t0_wall, uint64_t t0_cpu,
+                    size_t bytes_before)
+{
+  sj_prof_gc_end_impl(g, kind, t0_wall, t0_cpu, bytes_before, NULL);
+}
+
+void sj_prof_gc_minor_end(global_State *g, uint64_t t0_wall, uint64_t t0_cpu,
+                          size_t bytes_before, const SJProfMinorGCStats *mstats)
+{
+  sj_prof_gc_end_impl(g, SJ_PROF_GC_MINOR, t0_wall, t0_cpu, bytes_before, mstats);
+}
+
+/* Safe frame function check: verifies LJ_FR2 tag before dereferencing frame_gc. */
+static inline int sj_frame_is_func(lua_State *L, cTValue *frame)
+{
+#if LJ_FR2
+  if (!tvisfunc(frame - 1)) return 0;
+#endif
+  GCobj *fo = frame_gc(frame);
+  return (fo != NULL && fo != obj2gco(L) && fo->gch.gct == ~LJ_TFUNC);
+}
+
 /* ---- VM Internal Hooks: JIT --------------------------------------------- */
 
 #if LJ_HASJIT
 
-static void sj_populate_trace_meta(jit_State *J, GCtrace *T, SJProfThread *th)
+static inline uint16_t sj_trace_gen(uint32_t traceno)
+{
+  return (g_sjprof.trace_meta && traceno < SJ_PROF_MAX_TRACES)
+           ? g_sjprof.trace_meta[traceno].gen : 0u;
+}
+
+static uint32_t sj_hash_ptr32(uintptr_t v)
+{
+  uint64_t x = (uint64_t)v;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  uint32_t h = (uint32_t)(x ^ (x >> 32));
+  return h ? h : 1u;
+}
+
+static SJProfTExitEntry *sj_texit_find(uint32_t traceno, uint32_t exitno,
+                                       uint16_t gen, int create, int *is_new)
+{
+  if (is_new) *is_new = 0;
+  if (!g_sjprof.texits) return NULL;
+  uint32_t mask = SJ_PROF_TEXIT_SLOTS - 1u;
+  uint32_t slot = ((traceno * 2654435761u) ^ (exitno * 2246822519u) ^
+                   ((uint32_t)gen * 3266489917u)) & mask;
+  uint32_t i;
+  for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++) {
+    SJProfTExitEntry *te = &g_sjprof.texits[(slot + i) & mask];
+    if (te->count == 0 && te->abort_count == 0) {
+      if (!create) return NULL;
+      memset(te, 0, sizeof(*te));
+      te->traceno = traceno;
+      te->exitno = exitno;
+      te->gen = gen;
+      if (is_new) *is_new = 1;
+      return te;
+    }
+    if (te->traceno == traceno && te->exitno == exitno && te->gen == gen)
+      return te;
+  }
+  return NULL;
+}
+
+static void sj_texit_record_key(SJProfTExitEntry *te, uintptr_t key)
+{
+  if (!te || key == 0) return;
+  uint32_t kh = sj_hash_ptr32(key);
+  if (!te->key_overflow) {
+    uint32_t n = te->distinct_keys < 16u ? (uint32_t)te->distinct_keys : 16u;
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+      if (te->key_slots[i] == kh) return;
+    }
+    if (n < 16u) {
+      te->key_slots[n] = kh;
+      te->distinct_keys++;
+      uint32_t bit = kh & 255u;
+      te->key_bloom[bit >> 6] |= (1ULL << (bit & 63u));
+      return;
+    }
+    te->key_overflow = 1;
+  }
+  {
+    uint32_t bit = kh & 255u;
+    uint64_t mask = 1ULL << (bit & 63u);
+    if ((te->key_bloom[bit >> 6] & mask) == 0) {
+      te->key_bloom[bit >> 6] |= mask;
+      if (te->distinct_keys < 65535u) te->distinct_keys++;
+    }
+  }
+}
+
+static uintptr_t sj_extract_exit_poly_key(lua_State *L, const BCIns *pc, uint8_t pic_kind)
+{
+  if (!L || !pc || !tvref(L->stack) || !L->base) return 0;
+  cTValue *lim = tvref(L->maxstack);
+  if (L->base >= lim) return 0;
+  BCOp op = bc_op(*pc);
+  switch (op) {
+  case BC_CALL: case BC_CALLT: case BC_CALLM: case BC_CALLMT: {
+    BCReg a = bc_a(*pc);
+    if (L->base + a < lim) {
+      cTValue *tv = L->base + a;
+      if (tvisfunc(tv)) {
+        GCfunc *fn = funcV(tv);
+        if (isluafunc(fn))
+          return (pic_kind == 1) ? (uintptr_t)fn : (uintptr_t)proto_bc(funcproto(fn));
+        return fn->c.f ? (uintptr_t)fn->c.f : (uintptr_t)fn;
+      }
+      if (tvistab(tv) && tabref(tabV(tv)->metatable))
+        return (uintptr_t)tabref(tabV(tv)->metatable);
+    }
+    break;
+  }
+  case BC_ITERC: case BC_ITERN: {
+    BCReg a = bc_a(*pc);
+    if (a >= 3 && L->base + (a - 3) < lim) {
+      cTValue *tv = L->base + (a - 3);
+      if (tvisfunc(tv)) {
+        GCfunc *fn = funcV(tv);
+        if (isluafunc(fn))
+          return (pic_kind == 1) ? (uintptr_t)fn : (uintptr_t)proto_bc(funcproto(fn));
+        return fn->c.f ? (uintptr_t)fn->c.f : (uintptr_t)fn;
+      }
+    }
+    break;
+  }
+  case BC_TGETV: case BC_TGETS: case BC_TGETB: case BC_TGETR:
+  case BC_TSETV: case BC_TSETS: case BC_TSETB: case BC_TSETR: {
+    BCReg b = bc_b(*pc);
+    if (L->base + b < lim) {
+      cTValue *tv = L->base + b;
+      if (tvistab(tv)) {
+        GCtab *t = tabV(tv);
+        GCtab *mt = tabref(t->metatable);
+        if (mt) return (uintptr_t)mt;
+        return ((uintptr_t)(t->hmask + 1u) << 16) ^ (uintptr_t)(t->asize + 1u);
+      } else if (tvisudata(tv)) {
+        GCtab *mt = tabref(udataV(tv)->metatable);
+        if (mt) return (uintptr_t)mt;
+      }
+    }
+    break;
+  }
+  default:
+    if (op >= BC_FUNCF && L->base > tvref(L->stack) + LJ_FR2) {
+      if (sj_frame_is_func(L, L->base - 1)) {
+        GCfunc *fn = frame_func(L->base - 1);
+        if (isluafunc(fn))
+          return (pic_kind == 1) ? (uintptr_t)fn : (uintptr_t)proto_bc(funcproto(fn));
+        return fn->c.f ? (uintptr_t)fn->c.f : (uintptr_t)fn;
+      }
+    }
+    break;
+  }
+  return 0;
+}
+
+static void sj_emit_rec_span(uint64_t t0_wall, uint64_t dur_ns, uint64_t work_ns,
+                             uint32_t traceno, uint32_t parent, uint32_t exitno,
+                             uint32_t loc_id, uint32_t reason_id,
+                             uint32_t nins, uint32_t nsnap, uint32_t bc_count,
+                             uint32_t retries, uint8_t outcome)
+{
+  if (!g_sjprof.rec_spans || g_sjprof.num_rec_spans >= g_sjprof.rec_spans_cap)
+    return;
+  SJProfJitRecSpan *sp = &g_sjprof.rec_spans[g_sjprof.num_rec_spans++];
+  sp->ts_ns = (t0_wall >= g_sjprof.start_wall_ns) ? (t0_wall - g_sjprof.start_wall_ns) : 0;
+  sp->dur_ns = dur_ns;
+  sp->work_ns = work_ns;
+  sp->traceno = traceno;
+  sp->parent = parent;
+  sp->exitno = exitno;
+  sp->loc_str_id = loc_id;
+  sp->reason_str_id = reason_id;
+  sp->nins = (nins > 65535u) ? 65535u : (uint16_t)nins;
+  sp->nsnap = (nsnap > 65535u) ? 65535u : (uint16_t)nsnap;
+  sp->bc_count = (bc_count > 65535u) ? 65535u : (uint16_t)bc_count;
+  sp->retries = (retries > 255u) ? 255u : (uint8_t)retries;
+  sp->outcome = outcome;
+}
+
+static void sj_populate_trace_meta(jit_State *J, GCtrace *T, SJProfThread *th,
+                                   int is_new_compile)
 {
   if (!T || !g_sjprof.trace_meta) return;
   TraceNo tr = T->traceno;
   if (tr == 0 || tr >= SJ_PROF_MAX_TRACES) return;
 
   SJProfTraceMeta *tm = &g_sjprof.trace_meta[tr];
+  if (is_new_compile && tm->seen)
+    tm->gen++;
   char loc[160];
   GCproto *pt = gcref(T->startpt) ? &gcref(T->startpt)->pt : NULL;
   const BCIns *spc = mref(T->startpc, const BCIns);
@@ -1392,20 +1875,120 @@ static void sj_populate_trace_meta(jit_State *J, GCtrace *T, SJProfThread *th)
 
   tm->loc_str_id = sj_str_intern_th(th, loc, strlen(loc));
   tm->parent = T->root ? (uint32_t)T->root : 0;
+  tm->imm_parent = J->parent;
   tm->exitno = (uint16_t)J->exitno;
   tm->linktype = T->linktype;
   tm->pic_hub = T->sj_pic ? 1 : 0;
   tm->nins = (uint32_t)(T->nins > REF_BIAS ? (T->nins - REF_BIAS) : 0);
   tm->szmcode = (uint32_t)T->szmcode;
+  tm->last_abort_reason_id = 0;
+  tm->last_abort_err = 0;
+  /* If this is a side-trace LJ_TRLINK_INTERP fallback stub, link its parent exit's last abort reason
+     and mark the parent exit's final frozen state (since the stub jumps straight to vm_exit_interp!). */
+  if (is_new_compile && J->parent != 0 && T->linktype == LJ_TRLINK_INTERP) {
+    SJProfTExitEntry *pte = sj_texit_find(J->parent, J->exitno, sj_trace_gen(J->parent), 0, NULL);
+    if (pte) {
+      if (pte->last_abort_reason_id != 0) {
+        tm->last_abort_reason_id = pte->last_abort_reason_id;
+        tm->last_abort_err = pte->last_abort_err;
+      }
+      GCtrace *R = (T->root && T->root < J->sizetrace) ? traceref(J, T->root) : NULL;
+      if (R && R->nchild >= (uint16_t)J->param[JIT_P_maxside])
+        pte->exit_state = SJ_PROF_EXIT_MAXSIDE;
+      else if (pte->abort_count > 0)
+        pte->exit_state = SJ_PROF_EXIT_SNAP_DONE_ABORT;
+      else
+        pte->exit_state = SJ_PROF_EXIT_SNAP_DONE_TAIL;
+    }
+  }
   tm->seen = 1;
+}
+
+void sj_prof_trace_record_begin(jit_State *J)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  uint64_t now = sj_wall_ns();
+  g_sjprof.jit_rec_sess_active = 1;
+  g_sjprof.jit_rec_is_side = J->parent ? 1 : (J->exitno ? 2 : 0);
+  g_sjprof.jit_rec_cur_retries = 0;
+  g_sjprof.jit_rec_cur_traceno = J->cur.traceno;
+  g_sjprof.jit_rec_cur_parent = J->parent;
+  g_sjprof.jit_rec_cur_exitno = J->exitno;
+  g_sjprof.jit_rec_cur_bc_count = 0;
+  g_sjprof.jit_rec_sess_start_wall = now;
+  g_sjprof.jit_rec_sess_end_wall = 0;
+  g_sjprof.jit_rec_sess_gc_wall_ns = 0;
+  g_sjprof.jit_rec_sess_work_ns = 0;
+  g_sjprof.jit_rec_step_t0 = now;
+  g_sjprof.jit_rec_cur_loc_id = 0;
+
+  SJProfThread *th = g_sjprof.main_thread;
+  if (th && sj_load_acq(&g_sjprof.active)) {
+    GCproto *pt = J->pt;
+    const BCIns *pc = J->pc;
+    if (!pt && gcref(J->cur.startpt)) {
+      pt = &gcref(J->cur.startpt)->pt;
+      pc = mref(J->cur.startpc, const BCIns);
+    }
+    if (pt) {
+      char loc[160];
+      BCLine line = (pc && pc >= proto_bc(pt) && pc < proto_bc(pt) + pt->sizebc)
+                      ? lj_debug_line(pt, proto_bcpos(pt, pc))
+                      : pt->firstline;
+      sj_format_proto_loc(pt, line, loc, sizeof(loc));
+      g_sjprof.jit_rec_cur_loc_id = sj_str_intern_th(th, loc, strlen(loc));
+    }
+  }
+}
+
+void sj_prof_trace_record_setup_end(jit_State *J)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  if (g_sjprof.jit_rec_step_t0 != 0) {
+    uint64_t now = sj_wall_ns();
+    if (now > g_sjprof.jit_rec_step_t0)
+      g_sjprof.jit_rec_sess_work_ns += (now - g_sjprof.jit_rec_step_t0);
+    g_sjprof.jit_rec_step_t0 = 0;
+  }
+}
+
+void sj_prof_trace_record_step_begin(jit_State *J)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  g_sjprof.jit_rec_step_t0 = sj_wall_ns();
+}
+
+void sj_prof_trace_record_step_end(jit_State *J)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  if (g_sjprof.jit_rec_step_t0 != 0) {
+    uint64_t now = sj_wall_ns();
+    if (now > g_sjprof.jit_rec_step_t0)
+      g_sjprof.jit_rec_sess_work_ns += (now - g_sjprof.jit_rec_step_t0);
+    g_sjprof.jit_rec_step_t0 = 0;
+  }
+  if (g_sjprof.jit_rec_sess_active)
+    g_sjprof.jit_rec_cur_bc_count++;
 }
 
 void sj_prof_trace_compile_begin(jit_State *J)
 {
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
   if (J2G(J) != g_sjprof.g) return;
+  uint64_t now = sj_wall_ns();
+  if (g_sjprof.jit_rec_step_t0 != 0) {
+    if (now > g_sjprof.jit_rec_step_t0)
+      g_sjprof.jit_rec_sess_work_ns += (now - g_sjprof.jit_rec_step_t0);
+    g_sjprof.jit_rec_step_t0 = 0;
+  }
+  if (g_sjprof.jit_rec_sess_active)
+    g_sjprof.jit_rec_sess_end_wall = now;
   g_sjprof.jit_rec_active = 1;
-  g_sjprof.jit_rec_start_wall = sj_wall_ns();
+  g_sjprof.jit_rec_start_wall = now;
   g_sjprof.jit_rec_start_cpu  = sj_prof_fast_cpu_ns();
   g_sjprof.jit_rec_gc_wall_ns = 0;
   g_sjprof.jit_rec_gc_cpu_ns  = 0;
@@ -1415,6 +1998,11 @@ void sj_prof_trace_compile_cancel(jit_State *J)
 {
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
   if (J2G(J) != g_sjprof.g) return;
+  g_sjprof.jit_rec_retries++;
+  if (g_sjprof.jit_rec_sess_active) {
+    g_sjprof.jit_rec_cur_retries++;
+    g_sjprof.jit_rec_sess_end_wall = 0;
+  }
   if (g_sjprof.jit_rec_active) {
     uint64_t now_wall = sj_wall_ns();
     uint64_t d = (now_wall >= g_sjprof.jit_rec_start_wall)
@@ -1422,9 +2010,65 @@ void sj_prof_trace_compile_cancel(jit_State *J)
     uint64_t self_d = (d >= g_sjprof.jit_rec_gc_wall_ns)
                         ? (d - g_sjprof.jit_rec_gc_wall_ns) : 0;
     g_sjprof.jit_compile_wall_ns += self_d;
+    if (g_sjprof.jit_rec_sess_active)
+      g_sjprof.jit_rec_sess_work_ns += self_d;
     g_sjprof.jit_rec_active = 0;
     g_sjprof.jit_rec_gc_wall_ns = 0;
     g_sjprof.jit_rec_gc_cpu_ns  = 0;
+  }
+}
+
+void sj_prof_trace_retry(jit_State *J, TraceError e)
+{
+  UNUSED(e);
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  g_sjprof.jit_rec_retries++;
+  if (g_sjprof.jit_rec_sess_active)
+    g_sjprof.jit_rec_cur_retries++;
+}
+
+void sj_prof_pic_event(jit_State *J, TraceNo hub, ExitNo exitno,
+                       uint8_t ev_kind, uint16_t pic_count)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  switch (ev_kind) {
+  case SJ_PROF_PIC_EV_ARM:
+    g_sjprof.jit_pic_armed++;
+    if (g_sjprof.trace_meta && hub > 0 && hub < SJ_PROF_MAX_TRACES)
+      g_sjprof.trace_meta[hub].pic_hub = 1;
+    break;
+  case SJ_PROF_PIC_EV_PROMOTE:
+    g_sjprof.jit_pic_promoted++;
+    g_sjprof.jit_pic_inserts += 2;
+    if (g_sjprof.trace_meta && hub > 0 && hub < SJ_PROF_MAX_TRACES)
+      g_sjprof.trace_meta[hub].pic_hub = 1;
+    break;
+  case SJ_PROF_PIC_EV_INSERT:
+    g_sjprof.jit_pic_inserts++;
+    break;
+  case SJ_PROF_PIC_EV_FULL:
+    break;
+  case SJ_PROF_PIC_EV_CLOSE:
+    break;
+  default:
+    break;
+  }
+  SJProfTExitEntry *te = sj_texit_find(hub, exitno, sj_trace_gen(hub), 0, NULL);
+  if (te) {
+    te->pic_count = pic_count;
+    if (ev_kind == SJ_PROF_PIC_EV_PROMOTE || ev_kind == SJ_PROF_PIC_EV_INSERT ||
+        ev_kind == SJ_PROF_PIC_EV_FULL)
+      te->pic_has_stub = 1;
+    if (ev_kind == SJ_PROF_PIC_EV_ARM)
+      te->exit_state = SJ_PROF_EXIT_PIC_WARMING;
+    else if (ev_kind == SJ_PROF_PIC_EV_PROMOTE)
+      te->exit_state = SJ_PROF_EXIT_PIC_MISS;
+    else if (ev_kind == SJ_PROF_PIC_EV_FULL)
+      te->exit_state = SJ_PROF_EXIT_PIC_FULL;
+    else if (ev_kind == SJ_PROF_PIC_EV_CLOSE)
+      te->exit_state = SJ_PROF_EXIT_PIC_CLOSED;
   }
 }
 
@@ -1447,6 +2091,35 @@ void sj_prof_trace_stop(jit_State *J, GCtrace *T)
   g_sjprof.jit_rec_gc_wall_ns = 0;
   g_sjprof.jit_rec_gc_cpu_ns  = 0;
 
+  uint32_t tr_nins = (T && T->nins > REF_BIAS) ? (uint32_t)(T->nins - REF_BIAS) : 0u;
+  uint32_t tr_nsnap = T ? (uint32_t)T->nsnap : 0u;
+
+  /* Close successful recording phase session */
+  if (g_sjprof.jit_rec_sess_active) {
+    uint64_t rec_t0 = g_sjprof.jit_rec_sess_start_wall;
+    uint64_t rec_t1 = g_sjprof.jit_rec_sess_end_wall ? g_sjprof.jit_rec_sess_end_wall : t0_wall;
+    if (rec_t1 < rec_t0) rec_t1 = rec_t0;
+    uint64_t rec_dur = rec_t1 - rec_t0;
+    uint64_t rec_self = (rec_dur >= g_sjprof.jit_rec_sess_gc_wall_ns)
+                          ? (rec_dur - g_sjprof.jit_rec_sess_gc_wall_ns) : 0;
+    uint64_t rec_work = g_sjprof.jit_rec_sess_work_ns;
+    if (rec_work > rec_self) rec_work = rec_self;
+    g_sjprof.jit_rec_ok_count++;
+    g_sjprof.jit_rec_ok_wall_ns += rec_self;
+    g_sjprof.jit_rec_ok_work_ns += rec_work;
+    g_sjprof.jit_rec_ok_ir += tr_nins;
+    g_sjprof.jit_rec_ok_snap += tr_nsnap;
+    sj_emit_rec_span(rec_t0, rec_dur, rec_work,
+                     T ? (uint32_t)T->traceno : g_sjprof.jit_rec_cur_traceno,
+                     g_sjprof.jit_rec_cur_parent, g_sjprof.jit_rec_cur_exitno,
+                     g_sjprof.jit_rec_cur_loc_id, 0,
+                     tr_nins, tr_nsnap, g_sjprof.jit_rec_cur_bc_count,
+                     g_sjprof.jit_rec_cur_retries, g_sjprof.jit_rec_is_side);
+    g_sjprof.jit_rec_sess_active = 0;
+    g_sjprof.jit_rec_step_t0 = 0;
+    g_sjprof.jit_rec_sess_end_wall = 0;
+  }
+
   g_sjprof.jit_compiles++;
   if (J->parent != 0) g_sjprof.jit_side_traces++;
   g_sjprof.jit_active_traces++;
@@ -1459,7 +2132,7 @@ void sj_prof_trace_stop(jit_State *J, GCtrace *T)
   sj_inc_seq(&th->in_hook);
   if (sj_load_acq(&g_sjprof.active)) {
     sj_thread_prepare_session(th, g_sjprof.session_gen);
-    sj_populate_trace_meta(J, T, th);
+    sj_populate_trace_meta(J, T, th, 1);
     uint32_t name_id = sj_str_intern_cstr(th, J->parent ? "JIT:compile_side" : "JIT:compile");
     sj_thread_record_zstat(th, name_id, SJ_PROF_CAT_VM_JIT, dur_wall, self_wall, dur_cpu, self_cpu, 0);
     if (th->depth > 0) {
@@ -1492,15 +2165,61 @@ void sj_prof_trace_abort(jit_State *J, TraceError e)
   if (J2G(J) != g_sjprof.g) return;
 
   uint64_t now_wall = sj_wall_ns();
+  if (g_sjprof.jit_rec_step_t0 != 0) {
+    if (now_wall > g_sjprof.jit_rec_step_t0)
+      g_sjprof.jit_rec_sess_work_ns += (now_wall - g_sjprof.jit_rec_step_t0);
+    g_sjprof.jit_rec_step_t0 = 0;
+    if (g_sjprof.jit_rec_sess_active)
+      g_sjprof.jit_rec_cur_bc_count++;
+  }
+  if (e == LJ_TRERR_RETRY) {
+    g_sjprof.jit_rec_retries++;
+    if (g_sjprof.jit_rec_sess_active)
+      g_sjprof.jit_rec_cur_retries++;
+  }
   if (g_sjprof.jit_rec_active) {
     uint64_t d = (now_wall >= g_sjprof.jit_rec_start_wall)
                    ? (now_wall - g_sjprof.jit_rec_start_wall) : 0;
     uint64_t self_d = (d >= g_sjprof.jit_rec_gc_wall_ns) ? (d - g_sjprof.jit_rec_gc_wall_ns) : 0;
     g_sjprof.jit_compile_wall_ns += self_d;
+    if (g_sjprof.jit_rec_sess_active)
+      g_sjprof.jit_rec_sess_work_ns += self_d;
     g_sjprof.jit_rec_active = 0;
     g_sjprof.jit_rec_gc_wall_ns = 0;
     g_sjprof.jit_rec_gc_cpu_ns  = 0;
   }
+
+  uint32_t wasted_ir = (J->cur.nins > REF_BIAS) ? (uint32_t)(J->cur.nins - REF_BIAS) : 0u;
+  uint32_t wasted_snap = (uint32_t)J->cur.nsnap;
+  uint64_t rec_t0 = now_wall, rec_dur = 0, rec_self = 0, rec_work = 0;
+  uint32_t cur_retries = 0, cur_bc = 0, cur_tr = J->cur.traceno;
+  uint32_t cur_par = J->parent, cur_ex = J->exitno;
+  uint8_t cur_is_side = J->parent ? 1 : (J->exitno ? 2 : 0);
+  int had_sess = 0;
+
+  if (g_sjprof.jit_rec_sess_active) {
+    had_sess = 1;
+    rec_t0 = g_sjprof.jit_rec_sess_start_wall;
+    rec_dur = (now_wall >= rec_t0) ? (now_wall - rec_t0) : 0;
+    rec_self = (rec_dur >= g_sjprof.jit_rec_sess_gc_wall_ns)
+                 ? (rec_dur - g_sjprof.jit_rec_sess_gc_wall_ns) : 0;
+    rec_work = g_sjprof.jit_rec_sess_work_ns;
+    if (rec_work > rec_self) rec_work = rec_self;
+    cur_retries = g_sjprof.jit_rec_cur_retries;
+    cur_bc = g_sjprof.jit_rec_cur_bc_count;
+    cur_is_side = g_sjprof.jit_rec_is_side;
+
+    g_sjprof.jit_rec_abort_count++;
+    g_sjprof.jit_rec_abort_wall_ns += rec_self;
+    g_sjprof.jit_rec_abort_work_ns += rec_work;
+    g_sjprof.jit_rec_abort_ir += wasted_ir;
+    g_sjprof.jit_rec_abort_snap += wasted_snap;
+    if (rec_self > g_sjprof.jit_rec_max_abort_ns)
+      g_sjprof.jit_rec_max_abort_ns = rec_self;
+    g_sjprof.jit_rec_sess_active = 0;
+    g_sjprof.jit_rec_sess_end_wall = 0;
+  }
+
   g_sjprof.jit_aborts++;
 
   SJProfThread *th = g_sjprof.main_thread;
@@ -1547,7 +2266,32 @@ void sj_prof_trace_abort(jit_State *J, TraceError e)
     uint32_t loc_id = sj_str_intern_th(th, loc, strlen(loc));
     uint32_t rsn_id = sj_str_intern_th(th, reason, strlen(reason));
 
-    /* Aggregate into aborts hash table */
+    if (had_sess) {
+      sj_emit_rec_span(rec_t0, rec_dur, rec_work,
+                       cur_tr, cur_par, cur_ex,
+                       loc_id ? loc_id : g_sjprof.jit_rec_cur_loc_id, rsn_id,
+                       wasted_ir, wasted_snap, cur_bc, cur_retries,
+                       (uint8_t)(3u + cur_is_side));
+    }
+
+    /* Link last abort reason onto parent side-exit hotspot! */
+    if (J->parent != 0) {
+      SJProfTExitEntry *te = sj_texit_find(J->parent, J->exitno, sj_trace_gen(J->parent), 1, NULL);
+      if (te) {
+        te->abort_count++;
+        te->last_abort_err = (uint16_t)e;
+        te->last_abort_reason_id = rsn_id;
+        if (te->snap_loc_str_id == 0)
+          te->snap_loc_str_id = g_sjprof.jit_rec_cur_loc_id ? g_sjprof.jit_rec_cur_loc_id : loc_id;
+        if (J->parent < J->sizetrace) {
+          GCtrace *P = traceref(J, J->parent);
+          if (P && J->exitno < P->nsnap && P->snap[J->exitno].count == SNAPCOUNT_DONE)
+            te->exit_state = te->pic_has_stub ? SJ_PROF_EXIT_PIC_CLOSED : SJ_PROF_EXIT_SNAP_DONE_ABORT;
+        }
+      }
+    }
+
+    /* Aggregate into aborts hash table with wasted recording cost */
     if (g_sjprof.aborts) {
       uint32_t mask = SJ_PROF_ABORT_SLOTS - 1u;
       uint32_t slot = ((loc_id * 2654435761u) ^ (rsn_id * 2246822519u)) & mask;
@@ -1559,10 +2303,20 @@ void sj_prof_trace_abort(jit_State *J, TraceError e)
           ae->reason_str_id = rsn_id;
           ae->err_code = (uint32_t)e;
           ae->count = 1;
+          ae->wasted_wall_ns = rec_self;
+          ae->wasted_work_ns = rec_work;
+          ae->wasted_ir = wasted_ir;
+          ae->wasted_snap = wasted_snap;
+          ae->retries = cur_retries;
           break;
         }
         if (ae->loc_str_id == loc_id && ae->reason_str_id == rsn_id) {
           ae->count++;
+          ae->wasted_wall_ns += rec_self;
+          ae->wasted_work_ns += rec_work;
+          ae->wasted_ir += wasted_ir;
+          ae->wasted_snap += wasted_snap;
+          ae->retries += cur_retries;
           break;
         }
       }
@@ -1570,7 +2324,8 @@ void sj_prof_trace_abort(jit_State *J, TraceError e)
 
     if (g_sjprof.jit_abort_instants < SJ_PROF_MAX_ABORT_INSTANTS) {
       char detail[256];
-      snprintf(detail, sizeof(detail), "%s @ %s", reason, loc);
+      snprintf(detail, sizeof(detail), "%s @ %s (ir=%u snap=%u work=%.1fus)",
+               reason, loc, wasted_ir, wasted_snap, (double)rec_work / 1000.0);
       SJProfEvent ev;
       ev.ts_ns = (now_wall >= g_sjprof.start_wall_ns) ? (now_wall - g_sjprof.start_wall_ns) : 0;
       ev.dur_ns = 0;
@@ -1588,28 +2343,101 @@ void sj_prof_trace_abort(jit_State *J, TraceError e)
   sj_dec_seq(&th->in_hook);
 }
 
-void sj_prof_trace_flush(jit_State *J)
+void sj_prof_set_flush_reason(jit_State *J, uint8_t reason)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  if (reason < SJ_PROF_FLUSH__MAX)
+    g_sjprof.jit_pending_flush_reason = reason;
+}
+
+void sj_prof_set_flush_reason_default(jit_State *J, uint8_t reason)
+{
+  if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
+  if (J2G(J) != g_sjprof.g) return;
+  if (g_sjprof.jit_pending_flush_reason == SJ_PROF_FLUSH_UNKNOWN &&
+      reason < SJ_PROF_FLUSH__MAX)
+    g_sjprof.jit_pending_flush_reason = reason;
+}
+
+void sj_prof_trace_flush_begin(jit_State *J)
 {
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
   if (J2G(J) != g_sjprof.g) return;
 
+  uint8_t reason = g_sjprof.jit_pending_flush_reason;
+  g_sjprof.jit_pending_flush_reason = SJ_PROF_FLUSH_UNKNOWN;
+  if (reason >= SJ_PROF_FLUSH__MAX) reason = SJ_PROF_FLUSH_UNKNOWN;
+
+  /* Snapshot live MCode slabs & blockers BEFORE lj_mcode_free destroys them! */
+  uint32_t total_slabs = 0, slabs_exitstub = 0, slabs_pic_stub = 0;
+  uint64_t mcode_bytes = (uint64_t)J->szallmcarea;
+  MCode *mc;
+  for (mc = J->mcarea; mc; mc = ((MCLink *)mc)->next) {
+    uintptr_t base = (uintptr_t)mc;
+    uintptr_t end = base + ((MCLink *)mc)->size;
+    uint32_t g;
+    int has_estub = 0, has_pic = 0;
+    total_slabs++;
+    for (g = 0; g < LJ_MAX_EXITSTUBGR; g++) {
+      uintptr_t eg = (uintptr_t)J->exitstubgroup[g];
+      if (eg >= base && eg < end) { has_estub = 1; break; }
+    }
+    if (has_estub) slabs_exitstub++;
+    {
+      MSize ti;
+      for (ti = 1; ti < J->sizetrace; ti++) {
+        GCtrace *T = traceref(J, ti);
+        if (!T || T == &J->cur) continue;
+        SJPIC *pic;
+        for (pic = T->sj_pic; pic; pic = pic->next) {
+          uintptr_t sa = (uintptr_t)pic->stub;
+          if (sa >= base && sa < end) { has_pic = 1; break; }
+        }
+        if (has_pic) break;
+      }
+    }
+    if (has_pic) slabs_pic_stub++;
+  }
+
   uint32_t prev_traces = g_sjprof.jit_active_traces;
+  uint64_t now_wall = sj_wall_ns();
   g_sjprof.jit_flushes++;
+  g_sjprof.jit_flush_reasons[reason]++;
   g_sjprof.jit_active_traces = 0;
   g_sjprof.jit_rec_active = 0;
+  g_sjprof.jit_rec_sess_active = 0;
+  g_sjprof.jit_rec_step_t0 = 0;
+
+  if (g_sjprof.flush_diags && g_sjprof.num_flush_diags < g_sjprof.flush_diags_cap) {
+    SJProfFlushRecord *fr = &g_sjprof.flush_diags[g_sjprof.num_flush_diags++];
+    fr->ts_ns = (now_wall >= g_sjprof.start_wall_ns) ? (now_wall - g_sjprof.start_wall_ns) : 0;
+    fr->mcode_bytes = mcode_bytes;
+    fr->prev_traces = prev_traces;
+    fr->total_slabs = total_slabs;
+    fr->slabs_exitstub = slabs_exitstub;
+    fr->slabs_pic_stub = slabs_pic_stub;
+    fr->reason = reason;
+    fr->pad[0] = fr->pad[1] = fr->pad[2] = 0;
+  }
 
   SJProfThread *th = g_sjprof.main_thread;
   if (!th || !sj_load_acq(&g_sjprof.active)) return;
   sj_inc_seq(&th->in_hook);
   if (sj_load_acq(&g_sjprof.active)) {
     sj_thread_prepare_session(th, g_sjprof.session_gen);
-    uint64_t now_wall = sj_wall_ns();
+    char det[192];
+    snprintf(det, sizeof(det),
+             "reason=%s traces=%u mcode=%lluKB slabs=%u (exitstub=%u picstub=%u)",
+             sj_flush_reason_names[reason], prev_traces,
+             (unsigned long long)(mcode_bytes >> 10),
+             total_slabs, slabs_exitstub, slabs_pic_stub);
     SJProfEvent ev;
     ev.ts_ns = (now_wall >= g_sjprof.start_wall_ns) ? (now_wall - g_sjprof.start_wall_ns) : 0;
     ev.dur_ns = 0;
     ev.cpu_ns = 0;
     ev.name_id = sj_str_intern_cstr(th, "JIT:flush");
-    ev.arg_id = 0;
+    ev.arg_id = sj_str_intern_th(th, det, strlen(det));
     ev.aux = prev_traces;
     ev.depth = (uint16_t)th->depth;
     ev.kind = SJ_PROF_EV_INSTANT;
@@ -1619,10 +2447,10 @@ void sj_prof_trace_flush(jit_State *J)
   sj_dec_seq(&th->in_hook);
 }
 
-void sj_prof_trace_evict(jit_State *J, uint32_t evicted, size_t mcode_before,
-                         uint64_t t0_wall, uint64_t t0_cpu)
+void sj_prof_trace_evict_diag(jit_State *J, const SJProfEvictDiag *diag,
+                              uint64_t t0_wall, uint64_t t0_cpu)
 {
-  if (t0_wall == 0) return;
+  if (!diag || t0_wall == 0) return;
   if (J2G(J) != g_sjprof.g) return;
   if (LJ_UNLIKELY(!sj_load_acq(&sj_prof_vm_flag) || !sj_load_acq(&g_sjprof.active))) return;
 
@@ -1630,40 +2458,93 @@ void sj_prof_trace_evict(jit_State *J, uint32_t evicted, size_t mcode_before,
   uint64_t t1_cpu  = sj_prof_fast_cpu_ns();
   uint64_t dur_wall = (t1_wall >= t0_wall) ? (t1_wall - t0_wall) : 0;
   uint64_t dur_cpu  = (t1_cpu  >= t0_cpu)  ? (t1_cpu  - t0_cpu)  : 0;
-  size_t mcode_after = J->szallmcarea;
-  uint64_t reclaimed = (mcode_before > mcode_after) ? (uint64_t)(mcode_before - mcode_after) : 0;
+  uint64_t reclaimed = (diag->mcode_before > diag->mcode_after)
+                         ? (diag->mcode_before - diag->mcode_after) : 0;
 
   if (g_sjprof.jit_rec_active) {
     g_sjprof.jit_rec_gc_wall_ns += dur_wall;
     g_sjprof.jit_rec_gc_cpu_ns  += dur_cpu;
   }
 
-  g_sjprof.jit_evicts++;
-  g_sjprof.jit_evicted_traces += evicted;
-  g_sjprof.jit_evicted_mcode_bytes += reclaimed;
-  if (g_sjprof.jit_active_traces >= evicted)
-    g_sjprof.jit_active_traces -= evicted;
-  else
-    g_sjprof.jit_active_traces = 0;
+  g_sjprof.jit_evict_attempts++;
+  if (diag->need_mcode) g_sjprof.jit_evict_mcode_attempts++;
+  if (!diag->succeeded) {
+    g_sjprof.jit_evict_failures++;
+    if (diag->need_mcode) g_sjprof.jit_evict_mcode_failures++;
+  }
+  if (diag->fail_stage == SJ_PROF_EVICT_RECLAIM_ONLY)
+    g_sjprof.jit_evict_reclaim_only++;
+
+  g_sjprof.jit_evict_slabs_picked += diag->picked_slabs;
+  g_sjprof.jit_evict_slabs_reclaimed += diag->reclaimed_slabs;
+  g_sjprof.jit_evict_blk_exitstub += diag->blk_exitstub;
+  g_sjprof.jit_evict_blk_pinned += diag->blk_pinned;
+  g_sjprof.jit_evict_blk_pic_stub += diag->blk_pic_stub;
+  g_sjprof.jit_evict_blk_cross_link += diag->blk_cross_link;
+
+  if (diag->evicted_traces > 0) {
+    g_sjprof.jit_evicts++;
+    g_sjprof.jit_evicted_traces += diag->evicted_traces;
+    g_sjprof.jit_evicted_mcode_bytes += reclaimed;
+    if (g_sjprof.jit_active_traces >= diag->evicted_traces)
+      g_sjprof.jit_active_traces -= diag->evicted_traces;
+    else
+      g_sjprof.jit_active_traces = 0;
+  }
+
+  if (g_sjprof.evict_diags && g_sjprof.num_evict_diags < g_sjprof.evict_diags_cap) {
+    SJProfEvictRecord *er = &g_sjprof.evict_diags[g_sjprof.num_evict_diags++];
+    er->ts_ns = (t0_wall >= g_sjprof.start_wall_ns) ? (t0_wall - g_sjprof.start_wall_ns) : 0;
+    er->dur_ns = dur_wall;
+    er->mcode_before = diag->mcode_before;
+    er->mcode_after = diag->mcode_after;
+    er->live_traces = diag->live_traces;
+    er->evicted_traces = diag->evicted_traces;
+    er->total_slabs = diag->total_slabs;
+    er->reclaimable_slabs = diag->reclaimable_slabs;
+    er->picked_slabs = diag->picked_slabs;
+    er->reclaimed_slabs = diag->reclaimed_slabs;
+    er->blk_exitstub = diag->blk_exitstub;
+    er->blk_pinned = diag->blk_pinned;
+    er->blk_pic_stub = diag->blk_pic_stub;
+    er->blk_cross_link = diag->blk_cross_link;
+    er->need_mcode = diag->need_mcode;
+    er->succeeded = diag->succeeded;
+    er->fail_stage = diag->fail_stage;
+    er->pad = 0;
+  }
 
   SJProfThread *th = g_sjprof.main_thread;
   if (!th || !sj_load_acq(&g_sjprof.active)) return;
   sj_inc_seq(&th->in_hook);
   if (sj_load_acq(&g_sjprof.active)) {
     sj_thread_prepare_session(th, g_sjprof.session_gen);
-    uint32_t name_id = sj_str_intern_cstr(th, "JIT:evict");
+    const char *zname = diag->succeeded ? "JIT:evict" : "JIT:evict_fail";
+    uint32_t name_id = sj_str_intern_cstr(th, zname);
     sj_thread_record_zstat(th, name_id, SJ_PROF_CAT_VM_JIT, dur_wall, dur_wall, dur_cpu, dur_cpu, 0);
     if (th->depth > 0) {
       th->stack[th->depth - 1].child_wall_ns += dur_wall;
       th->stack[th->depth - 1].child_cpu_ns  += dur_cpu;
     }
+    const char *stg = (diag->fail_stage < sizeof(sj_evict_stage_names)/sizeof(sj_evict_stage_names[0]))
+                        ? sj_evict_stage_names[diag->fail_stage] : "?";
+    char det[224];
+    snprintf(det, sizeof(det),
+             "%s %s(%s) evict=%u/%u slabs=%u recl=%u/%u blk[estub=%u pin=%u pic=%u xlink=%u] mc=%llu->%lluKB",
+             diag->need_mcode ? "mcode" : "slots",
+             diag->succeeded ? "OK" : "FAIL", stg,
+             diag->evicted_traces, diag->live_traces,
+             diag->total_slabs, diag->reclaimed_slabs, diag->picked_slabs,
+             diag->blk_exitstub, diag->blk_pinned, diag->blk_pic_stub, diag->blk_cross_link,
+             (unsigned long long)(diag->mcode_before >> 10),
+             (unsigned long long)(diag->mcode_after >> 10));
     SJProfEvent ev;
     ev.ts_ns = (t0_wall >= g_sjprof.start_wall_ns) ? (t0_wall - g_sjprof.start_wall_ns) : 0;
     ev.dur_ns = dur_wall;
     ev.cpu_ns = dur_cpu;
     ev.name_id = name_id;
-    ev.arg_id = 0;
-    ev.aux = evicted;
+    ev.arg_id = sj_str_intern_th(th, det, strlen(det));
+    ev.aux = diag->evicted_traces;
     ev.depth = (uint16_t)(th->depth + (g_sjprof.jit_rec_active ? 1 : 0));
     ev.kind = SJ_PROF_EV_ZONE;
     ev.cat = SJ_PROF_CAT_VM_JIT;
@@ -1673,7 +2554,7 @@ void sj_prof_trace_evict(jit_State *J, uint32_t evicted, size_t mcode_before,
 }
 
 void sj_prof_trace_exit(jit_State *J, TraceNo traceno, ExitNo exitno,
-                        const BCIns *exit_pc)
+                        const BCIns *exit_pc, uint8_t exit_hint)
 {
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_vm_flag))) return;
   if (J2G(J) != g_sjprof.g) return;
@@ -1682,79 +2563,399 @@ void sj_prof_trace_exit(jit_State *J, TraceNo traceno, ExitNo exitno,
   if (g_sjprof.trace_meta && (uint32_t)traceno < SJ_PROF_MAX_TRACES)
     g_sjprof.trace_meta[traceno].total_exits++;
 
-  if (!g_sjprof.texits) return;
-  uint32_t mask = SJ_PROF_TEXIT_SLOTS - 1u;
-  uint32_t slot = (((uint32_t)traceno * 2654435761u) ^ ((uint32_t)exitno * 2246822519u)) & mask;
-  uint32_t i;
-  for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++) {
-    SJProfTExitEntry *te = &g_sjprof.texits[(slot + i) & mask];
-    if (te->count == 0) {
-      te->traceno = (uint32_t)traceno;
-      te->exitno = (uint32_t)exitno;
-      te->count = 1;
-      /* Capture exact exit location (resolving inlined callees via restored L frame + exit_pc) */
-      te->snap_loc_str_id = 0;
-      GCproto *pt = NULL;
-      const BCIns *pc = exit_pc;
-      BCLine resolved_line = -1;
-      if (pc && J->L) {
-        lua_State *L = J->L;
-        cTValue *bot = tvref(L->stack) + LJ_FR2;
-        cTValue *frame, *nextframe = NULL;
-        for (frame = L->base - 1; frame > bot; ) {
-          if (frame_gc(frame) != obj2gco(L) &&
-              isluafunc(frame_func(frame))) {
-            pt = funcproto(frame_func(frame));
-            if (nextframe != NULL) {
-              if (frame_iscont(nextframe) && frame_contpc(nextframe)) {
-                pc = frame_contpc(nextframe) - 1;
-              } else if (frame_islua(nextframe) && frame_pc(nextframe)) {
-                pc = frame_pc(nextframe) - 1;
-              } else {
-                pc = NULL;
-                resolved_line = lj_debug_frameline(L, frame_func(frame), nextframe);
-              }
+  int is_new = 0;
+  SJProfTExitEntry *te = sj_texit_find((uint32_t)traceno, (uint32_t)exitno,
+                                       sj_trace_gen((uint32_t)traceno), 1, &is_new);
+  if (!te) return;
+  te->count++;
+
+  /* Resolve exact exit location on first encounter */
+  if (te->snap_loc_str_id == 0) {
+    GCproto *pt = NULL;
+    const BCIns *pc = exit_pc;
+    BCLine resolved_line = -1;
+    if (pc && J->L) {
+      lua_State *L = J->L;
+      cTValue *bot = tvref(L->stack) + LJ_FR2;
+      cTValue *frame, *nextframe = NULL;
+      for (frame = L->base - 1; frame > bot; ) {
+        if (frame_gc(frame) != obj2gco(L) &&
+            isluafunc(frame_func(frame))) {
+          pt = funcproto(frame_func(frame));
+          if (nextframe != NULL) {
+            if (frame_iscont(nextframe) && frame_contpc(nextframe)) {
+              pc = frame_contpc(nextframe) - 1;
+            } else if (frame_islua(nextframe) && frame_pc(nextframe)) {
+              pc = frame_pc(nextframe) - 1;
+            } else {
+              pc = NULL;
+              resolved_line = lj_debug_frameline(L, frame_func(frame), nextframe);
             }
-            break;
           }
-          nextframe = frame;
-          if (frame_islua(frame)) {
-            frame = frame_prevl(frame);
-          } else {
-            frame = frame_prevd(frame);
-          }
+          break;
         }
-      }
-      if (!pt) {
-        GCtrace *T = (traceno > 0 && traceno < J->sizetrace) ? traceref(J, traceno) : NULL;
-        if (T && exitno < T->nsnap && gcref(T->startpt)) {
-          SnapShot *snap = &T->snap[exitno];
-          SnapEntry *map = &T->snapmap[snap->mapofs];
-          pc = snap_pc(&map[snap->nent]);
-          pt = &gcref(T->startpt)->pt;
-        }
-      }
-      if (pt) {
-        char loc[160];
-        if (resolved_line >= 0) {
-          sj_format_proto_loc(pt, resolved_line, loc, sizeof(loc));
-        } else if (pc && pc >= proto_bc(pt) && pc < proto_bc(pt) + pt->sizebc) {
-          sj_format_proto_loc(pt, lj_debug_line(pt, proto_bcpos(pt, pc)), loc, sizeof(loc));
+        nextframe = frame;
+        if (frame_islua(frame)) {
+          frame = frame_prevl(frame);
         } else {
-          sj_format_proto_loc(pt, pt->firstline, loc, sizeof(loc));
+          frame = frame_prevd(frame);
         }
-        te->snap_loc_str_id = sj_str_intern_th(g_sjprof.main_thread, loc, strlen(loc));
       }
-      return;
     }
-    if (te->traceno == (uint32_t)traceno && te->exitno == (uint32_t)exitno) {
-      te->count++;
-      return;
+    if (!pt) {
+      GCtrace *T = (traceno > 0 && traceno < J->sizetrace) ? traceref(J, traceno) : NULL;
+      if (T && exitno < T->nsnap && gcref(T->startpt)) {
+        SnapShot *snap = &T->snap[exitno];
+        SnapEntry *map = &T->snapmap[snap->mapofs];
+        pc = snap_pc(&map[snap->nent]);
+        pt = &gcref(T->startpt)->pt;
+      }
     }
+    if (pt) {
+      char loc[160];
+      if (resolved_line >= 0) {
+        sj_format_proto_loc(pt, resolved_line, loc, sizeof(loc));
+      } else if (pc && pc >= proto_bc(pt) && pc < proto_bc(pt) + pt->sizebc) {
+        sj_format_proto_loc(pt, lj_debug_line(pt, proto_bcpos(pt, pc)), loc, sizeof(loc));
+      } else {
+        sj_format_proto_loc(pt, pt->firstline, loc, sizeof(loc));
+      }
+      te->snap_loc_str_id = sj_str_intern_th(g_sjprof.main_thread, loc, strlen(loc));
+    }
+  }
+
+  /* Classify exit state & SJPIC health */
+  GCtrace *T = (traceno > 0 && traceno < J->sizetrace) ? traceref(J, traceno) : NULL;
+  SnapShot *snap = (T && exitno < T->nsnap) ? &T->snap[exitno] : NULL;
+  uint8_t pic_kind = snap ? snap->sj_pic_kind : 0;
+  uint8_t st = SJ_PROF_EXIT_WARMING;
+
+  if (exit_hint != 0 && exit_hint < SJ_PROF_EXIT__MAX) {
+    st = exit_hint;
+  } else if (T && snap) {
+#if LJ_TARGET_X64 && LJ_GC64
+    SJPIC *pic = NULL;
+    for (pic = T->sj_pic; pic; pic = pic->next) {
+      if (pic->exitno == exitno) break;
+    }
+    if (pic) {
+      pic_kind = pic->kind;
+      te->pic_kind = pic->kind;
+      te->pic_has_stub = pic->stub ? 1 : 0;
+      te->pic_count = pic->count;
+      if (pic->stub == NULL) {
+        st = (snap->count == SNAPCOUNT_DONE) ? SJ_PROF_EXIT_PIC_CLOSED : SJ_PROF_EXIT_PIC_WARMING;
+      } else if (pic->count >= SJPIC_MAX) {
+        st = SJ_PROF_EXIT_PIC_FULL;
+        g_sjprof.jit_pic_full_exits++;
+      } else if (snap->count == SNAPCOUNT_DONE) {
+        st = SJ_PROF_EXIT_PIC_CLOSED;
+        g_sjprof.jit_pic_closed_exits++;
+      } else {
+        st = SJ_PROF_EXIT_PIC_MISS;
+        g_sjprof.jit_pic_miss_exits++;
+      }
+      goto state_done;
+    }
+    if (exitno == 0 && T->sj_pic_hub != 0 && T->sj_pic_hub < J->sizetrace) {
+      GCtrace *H = traceref(J, T->sj_pic_hub);
+      if (H) {
+        SJPIC *hpic;
+        for (hpic = H->sj_pic; hpic; hpic = hpic->next) {
+          if (hpic->exitno == T->sj_pic_exit) break;
+        }
+        if (hpic) {
+          pic_kind = hpic->kind;
+          te->pic_kind = hpic->kind;
+          te->pic_has_stub = hpic->stub ? 1 : 0;
+          te->pic_count = hpic->stub ? hpic->count : 1;
+          if (hpic->stub == NULL) {
+            st = (snap->count == SNAPCOUNT_DONE) ? SJ_PROF_EXIT_PIC_CLOSED : SJ_PROF_EXIT_PIC_WARMING;
+          } else if (hpic->count >= SJPIC_MAX) {
+            st = SJ_PROF_EXIT_PIC_FULL;
+            g_sjprof.jit_pic_full_exits++;
+          } else {
+            st = SJ_PROF_EXIT_PIC_MISS;
+            g_sjprof.jit_pic_miss_exits++;
+          }
+          goto state_done;
+        }
+      }
+    }
+    if (snap->sj_pic_kind != 0 && snap->sj_pic_reg >= 16) {
+      te->pic_kind = snap->sj_pic_kind;
+      st = SJ_PROF_EXIT_PIC_DISQUAL;
+      g_sjprof.jit_pic_disqual_exits++;
+      goto state_done;
+    }
+#endif
+    if (T->linktype == LJ_TRLINK_STITCH && exitno == (ExitNo)(T->nsnap - 1)) {
+      st = SJ_PROF_EXIT_STITCH;
+    } else if (snap->count == SNAPCOUNT_DONE) {
+      if (T->root != 0 && T->linktype == LJ_TRLINK_INTERP) {
+        GCtrace *R = (T->root < J->sizetrace) ? traceref(J, T->root) : NULL;
+        if (R && R->nchild >= (uint16_t)J->param[JIT_P_maxside])
+          st = SJ_PROF_EXIT_MAXSIDE;
+        else
+          st = SJ_PROF_EXIT_SNAP_DONE_ABORT;
+        if (te->last_abort_reason_id == 0 && g_sjprof.trace_meta &&
+            (uint32_t)traceno < SJ_PROF_MAX_TRACES &&
+            g_sjprof.trace_meta[traceno].last_abort_reason_id != 0) {
+          te->last_abort_reason_id = g_sjprof.trace_meta[traceno].last_abort_reason_id;
+          te->last_abort_err = g_sjprof.trace_meta[traceno].last_abort_err;
+        }
+      } else if (exitno == (ExitNo)(T->nsnap - 1) &&
+                 (T->linktype == LJ_TRLINK_RETURN || T->linktype == LJ_TRLINK_INTERP)) {
+        st = SJ_PROF_EXIT_SNAP_DONE_TAIL;
+      } else {
+        st = SJ_PROF_EXIT_SNAP_DONE_ABORT;
+      }
+    } else if (T->root != 0 && T->root < J->sizetrace &&
+               traceref(J, T->root) &&
+               traceref(J, T->root)->nchild >= (uint16_t)J->param[JIT_P_maxside]) {
+      st = SJ_PROF_EXIT_MAXSIDE;
+    } else if (snap->count >= (uint8_t)J->param[JIT_P_hotexit]) {
+      st = SJ_PROF_EXIT_COMPILING;
+    } else {
+      st = SJ_PROF_EXIT_WARMING;
+    }
+  }
+#if LJ_TARGET_X64 && LJ_GC64
+state_done:
+#endif
+  /* Don't overwrite a sticky degradation state (PIC/abort/maxside) with transient profile/GC ticks */
+  if (is_new || (st != SJ_PROF_EXIT_PROFILE && st != SJ_PROF_EXIT_GC) ||
+      te->exit_state == SJ_PROF_EXIT_WARMING) {
+    te->exit_state = st;
+  }
+
+  /* Track distinct polymorphic keys at this side-exit site */
+  if (exit_pc && exit_hint == 0 && J->L) {
+    uintptr_t pkey = sj_extract_exit_poly_key(J->L, exit_pc, pic_kind);
+    if (pkey != 0)
+      sj_texit_record_key(te, pkey);
   }
 }
 
 #endif /* LJ_HASJIT */
+
+/* ---- Byte-Interval Sampled Lua Allocation Profiler ---------------------- */
+
+static uint32_t sj_format_alloc_frame(lua_State *L, SJProfThread *th,
+                                      cTValue *frame, cTValue *nextframe,
+                                      int on_jit_trace)
+{
+  GCfunc *fn = frame_func(frame);
+  char buf[224];
+  const char *fname = NULL;
+  /* Only call lj_debug_funcname when it takes the direct frame_islua/frame_iscont
+     fast path (avoids walking L->base/L->cframe while on a JIT trace!). */
+  if (frame > tvref(L->stack) + LJ_FR2 &&
+      (frame_islua(frame) || frame_iscont(frame) || !on_jit_trace)) {
+    cTValue *cf_chk = frame;
+    if (frame_isvarg(cf_chk)) cf_chk = frame_prevd(cf_chk);
+    if (cf_chk > tvref(L->stack) + LJ_FR2) {
+      cTValue *pf = frame_islua(cf_chk) ? frame_prevl(cf_chk) : frame_prevd(cf_chk);
+      if (pf > tvref(L->stack) + LJ_FR2 &&
+          sj_frame_is_func(L, pf) &&
+          isluafunc(frame_func(pf)) &&
+          (frame_islua(cf_chk) || frame_iscont(cf_chk))) {
+        const char *what = lj_debug_funcname(L, frame, &fname);
+        if (!what) fname = NULL;
+      }
+    }
+  }
+
+  if (isluafunc(fn)) {
+    GCproto *pt = funcproto(fn);
+    char loc[160];
+    BCLine line = pt->firstline;
+    const BCIns *ins = NULL;
+    if (nextframe != NULL) {
+      if (frame_islua(nextframe))
+        ins = frame_pc(nextframe);
+      else if (frame_iscont(nextframe))
+        ins = frame_contpc(nextframe);
+    } else if (!on_jit_trace && L->cframe != NULL) {
+      void *cf = cframe_raw(L->cframe);
+      if (cf && (char *)cframe_pc(cf) != (char *)cframe_L(cf))
+        ins = cframe_pc(cf);
+    }
+    /* Pointer-range check ONLY (never dereferences ins or runs trace pointer math!) */
+    if (ins && ins > proto_bc(pt) && ins <= proto_bc(pt) + pt->sizebc) {
+      BCLine dl = lj_debug_line(pt, (BCPos)(ins - proto_bc(pt)) - 1u);
+      if (dl >= 0) line = dl;
+    }
+    sj_format_proto_loc(pt, line, loc, sizeof(loc));
+    if (fname && fname[0])
+      snprintf(buf, sizeof(buf), "%s (%s)", loc, fname);
+    else
+      snprintf(buf, sizeof(buf), "%s", loc);
+  } else if (isffunc(fn)) {
+    if (fname && fname[0])
+      snprintf(buf, sizeof(buf), "[builtin:%s]", fname);
+    else
+      snprintf(buf, sizeof(buf), "[builtin#%d]", (int)fn->c.ffid);
+  } else {
+    void *cptr = (void *)fn->c.f;
+    if ((uintptr_t)cptr >= g_sjprof.exe_base && (uintptr_t)cptr < g_sjprof.exe_end) {
+      uintptr_t rva = (uintptr_t)cptr - g_sjprof.exe_base;
+      if (fname && fname[0])
+        snprintf(buf, sizeof(buf), "[C] %s (exe+0x%lx)", fname, (unsigned long)rva);
+      else
+        snprintf(buf, sizeof(buf), "[C] exe+0x%lx", (unsigned long)rva);
+    } else {
+      if (fname && fname[0])
+        snprintf(buf, sizeof(buf), "[C] %s (%p)", fname, cptr);
+      else
+        snprintf(buf, sizeof(buf), "[C] %p", cptr);
+    }
+  }
+  return sj_str_intern_th(th, buf, strlen(buf));
+}
+
+void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type)
+{
+  if (LJ_UNLIKELY(!sj_load_acq(&sj_prof_alloc_flag) || !sj_load_acq(&g_sjprof.active)))
+    return;
+  if (!L) return;
+  global_State *g = G(L);
+  if (g != g_sjprof.g) {
+    sj_prof_alloc_countdown = (int64_t)(g_sjprof.opt_alloc_bytes
+                                          ? g_sjprof.opt_alloc_bytes
+                                          : SJ_PROF_DEFAULT_ALLOC_BYTES);
+    return;
+  }
+  if (g_sjprof.in_alloc_hook) return;
+  g_sjprof.in_alloc_hook = 1;
+
+  int64_t interval = (int64_t)g_sjprof.opt_alloc_bytes;
+  if (interval < (int64_t)SJ_PROF_MIN_ALLOC_BYTES)
+    interval = (int64_t)SJ_PROF_DEFAULT_ALLOC_BYTES;
+  int64_t cd = sj_prof_alloc_countdown;
+  uint64_t sampled_bytes = (cd < interval) ? (uint64_t)(interval - cd) : (uint64_t)bytes;
+  if (sampled_bytes == 0) sampled_bytes = (uint64_t)bytes;
+  sj_prof_alloc_countdown = interval;
+
+  uint8_t otype = (obj_type < SJ_PROF_ALLOC__MAX) ? obj_type : SJ_PROF_ALLOC_OTHER;
+  g_sjprof.alloc_total_bytes += sampled_bytes;
+  g_sjprof.alloc_total_samples++;
+  g_sjprof.alloc_bytes_by_type[otype] += sampled_bytes;
+  g_sjprof.alloc_count_by_type[otype]++;
+
+  SJProfThread *th = g_sjprof.main_thread;
+  if (!th || !g_sjprof.alloc_samples || g_sjprof.num_alloc_samples >= g_sjprof.alloc_samples_cap) {
+    g_sjprof.alloc_dropped_samples++;
+    g_sjprof.in_alloc_hook = 0;
+    return;
+  }
+
+  sj_inc_seq(&th->in_hook);
+  if (sj_load_acq(&g_sjprof.active)) {
+    uint32_t raw_ids[SJ_PROF_MAX_SAMPLE_DEPTH];
+    int nframes = 0;
+    int32_t vmst = g->vmstate;
+    int on_jit = (!g->sj_in_jit_ccall && tvref(g->jit_base) != NULL);
+    uint32_t traceno = (vmst >= 0 && !g->sj_in_jit_ccall) ? (uint32_t)vmst : 0u;
+
+    /* Safely locate top Lua frame without trusting stale L->base on trace */
+    if (tvref(L->stack) != NULL) {
+      cTValue *bot = tvref(L->stack) + LJ_FR2;
+      cTValue *lim = tvref(L->maxstack);
+      cTValue *start_base = (on_jit && obj2gco(L) == gcref(g->cur_L))
+                              ? tvref(g->jit_base) : L->base;
+      if (start_base > bot && start_base <= lim) {
+        cTValue *frame = start_base - 1;
+        cTValue *nextframe = NULL;
+        int skip_varg_base = 0;
+        while (frame > bot && nframes < SJ_PROF_MAX_SAMPLE_DEPTH - 2) {
+          if (skip_varg_base) {
+            skip_varg_base = 0;
+          } else {
+            if (sj_frame_is_func(L, frame)) {
+              raw_ids[nframes++] = sj_format_alloc_frame(L, th, frame, nextframe, on_jit);
+            }
+          }
+          nextframe = frame;
+          cTValue *prev;
+          if (frame_islua(frame)) {
+            prev = frame_prevl(frame);
+          } else {
+            if (frame_isvarg(frame))
+              skip_varg_base = 1;
+            prev = frame_prevd(frame);
+          }
+          if (prev >= frame || prev < tvref(L->stack))
+            break;
+          frame = prev;
+        }
+      }
+    }
+
+    /* Reverse into root -> leaf order */
+    {
+      int l = 0, r = nframes - 1;
+      while (l < r) {
+        uint32_t tmp = raw_ids[l];
+        raw_ids[l] = raw_ids[r];
+        raw_ids[r] = tmp;
+        l++; r--;
+      }
+    }
+
+    /* Append JIT trace leaf or JIT compiler tag when applicable */
+    if (traceno > 0 && traceno < SJ_PROF_MAX_TRACES && nframes < SJ_PROF_MAX_SAMPLE_DEPTH) {
+      char tbuf[192];
+      const char *tloc = (g_sjprof.trace_meta && g_sjprof.trace_meta[traceno].seen)
+                           ? sj_str_get(g_sjprof.trace_meta[traceno].loc_str_id)
+                           : "";
+      if (tloc[0])
+        snprintf(tbuf, sizeof(tbuf), "[JIT #%u] %s", traceno, tloc);
+      else
+        snprintf(tbuf, sizeof(tbuf), "[JIT #%u]", traceno);
+      raw_ids[nframes++] = sj_str_intern_th(th, tbuf, strlen(tbuf));
+    } else if ((vmst == ~LJ_VMST_RECORD || vmst == ~LJ_VMST_OPT || vmst == ~LJ_VMST_ASM) &&
+               nframes < SJ_PROF_MAX_SAMPLE_DEPTH) {
+      raw_ids[nframes++] = sj_str_intern_cstr(th, "[JIT Compiler]");
+    } else if (nframes == 0) {
+      raw_ids[nframes++] = sj_str_intern_cstr(th, "[VM/C Root]");
+    }
+
+    if (g_sjprof.num_alloc_frames + (uint32_t)nframes > g_sjprof.alloc_frames_cap) {
+      uint32_t ncap = g_sjprof.alloc_frames_cap ? g_sjprof.alloc_frames_cap * 2u : 65536u;
+      while (ncap < g_sjprof.num_alloc_frames + (uint32_t)nframes) ncap *= 2u;
+      if (ncap <= 16777216u) {
+        uint32_t *nb = (uint32_t *)realloc(g_sjprof.alloc_frames, (size_t)ncap * sizeof(uint32_t));
+        if (nb) {
+          g_sjprof.alloc_frames = nb;
+          g_sjprof.alloc_frames_cap = ncap;
+        }
+      }
+    }
+
+    if (g_sjprof.num_alloc_frames + (uint32_t)nframes <= g_sjprof.alloc_frames_cap) {
+      uint64_t now_wall = sj_wall_ns();
+      SJProfAllocSample *as = &g_sjprof.alloc_samples[g_sjprof.num_alloc_samples++];
+      as->ts_ns = (now_wall >= g_sjprof.start_wall_ns) ? (now_wall - g_sjprof.start_wall_ns) : 0;
+      as->bytes = sampled_bytes;
+      as->obj_bytes = (bytes > 0xffffffffu) ? 0xffffffffu : (uint32_t)bytes;
+      as->traceno = traceno;
+      as->cpp_zone_id = th->snap_name_id;
+      as->frame_off = g_sjprof.num_alloc_frames;
+      as->obj_type = otype;
+      as->depth = (uint8_t)nframes;
+      if (nframes > 0) {
+        memcpy(&g_sjprof.alloc_frames[g_sjprof.num_alloc_frames],
+               raw_ids, (size_t)nframes * sizeof(uint32_t));
+        g_sjprof.num_alloc_frames += (uint32_t)nframes;
+      }
+    } else {
+      g_sjprof.alloc_dropped_samples++;
+    }
+  }
+  sj_dec_seq(&th->in_hook);
+  g_sjprof.in_alloc_hook = 0;
+}
 
 /* ---- Async Timer-Thread Tick Hook (Wall-Clock Stall & Trace Sampler) ---- */
 
@@ -2038,12 +3239,23 @@ static void sj_free_session_buffers(void)
   sj_mutex_unlock(&g_str_lock);
 
   free(g_sjprof.frames); g_sjprof.frames = NULL;
+  free(g_sjprof.frame_ext); g_sjprof.frame_ext = NULL;
   g_sjprof.num_frames = 0; g_sjprof.frames_cap = 0;
 
   free(g_sjprof.trace_meta); g_sjprof.trace_meta = NULL;
   free(g_sjprof.trace_timer_hits); g_sjprof.trace_timer_hits = NULL;
   free(g_sjprof.aborts); g_sjprof.aborts = NULL;
   free(g_sjprof.texits); g_sjprof.texits = NULL;
+  free(g_sjprof.rec_spans); g_sjprof.rec_spans = NULL;
+  g_sjprof.num_rec_spans = 0; g_sjprof.rec_spans_cap = 0;
+  free(g_sjprof.evict_diags); g_sjprof.evict_diags = NULL;
+  g_sjprof.num_evict_diags = 0; g_sjprof.evict_diags_cap = 0;
+  free(g_sjprof.flush_diags); g_sjprof.flush_diags = NULL;
+  g_sjprof.num_flush_diags = 0; g_sjprof.flush_diags_cap = 0;
+  free(g_sjprof.alloc_samples); g_sjprof.alloc_samples = NULL;
+  g_sjprof.num_alloc_samples = 0; g_sjprof.alloc_samples_cap = 0;
+  free(g_sjprof.alloc_frames); g_sjprof.alloc_frames = NULL;
+  g_sjprof.num_alloc_frames = 0; g_sjprof.alloc_frames_cap = 0;
   free(g_sjprof.async_zones); g_sjprof.async_zones = NULL;
 
   free(g_sjprof.samples); g_sjprof.samples = NULL;
@@ -2070,10 +3282,12 @@ static void sj_stop_internal(lua_State *L)
   /* 2. Flip global flags off and wait for any in-flight worker zone push/pop */
   g_sjprof.stop_wall_ns = sj_wall_ns();
   g_sjprof.stop_cpu_ns  = sj_prof_thread_cpu_ns();
+  sj_store_rel(&sj_prof_alloc_flag, 0);
   sj_store_rel(&sj_prof_vm_flag, 0);
   sj_store_rel(&sj_prof_active_flag, 0);
   sj_store_rel(&g_sjprof.active, 0);
   sj_drain_all_threads();
+  sj_store_rel(&sj_prof_alloc_g, NULL);
 
   if (g_sjprof.g) {
     g_sjprof.gc_end_bytes = (uint64_t)g_sjprof.g->gc.total;
@@ -2094,8 +3308,8 @@ void sj_prof_on_state_close(lua_State *L)
 static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mode,
                              uint32_t max_events, uint64_t min_zone_ns,
                              uint8_t ring, uint8_t zones, uint8_t vm,
-                             uint8_t frames, const char *label,
-                             const char *frame_zone)
+                             uint8_t frames, uint32_t alloc_bytes,
+                             const char *label, const char *frame_zone)
 {
   sj_platform_init();
   if (sj_load_acq(&g_sjprof.active))
@@ -2117,6 +3331,7 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   g_sjprof.opt_zones = zones ? 1 : 0;
   g_sjprof.opt_vm = vm ? 1 : 0;
   g_sjprof.opt_frames = frames ? 1 : 0;
+  g_sjprof.opt_alloc_bytes = alloc_bytes;
 
   if (g_sjprof.proc_name[0] == '\0')
     snprintf(g_sjprof.proc_name, sizeof(g_sjprof.proc_name), "StarveJIT");
@@ -2137,6 +3352,7 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
 
   g_sjprof.frames_cap = frames ? SJ_PROF_MAX_FRAMES : 0;
   g_sjprof.frames = frames ? (SJProfFrameRecord *)malloc((size_t)g_sjprof.frames_cap * sizeof(SJProfFrameRecord)) : NULL;
+  g_sjprof.frame_ext = frames ? (SJProfFrameExt *)calloc(g_sjprof.frames_cap, sizeof(SJProfFrameExt)) : NULL;
   g_sjprof.num_frames = 0;
 
   g_sjprof.trace_meta = (SJProfTraceMeta *)calloc(SJ_PROF_MAX_TRACES, sizeof(SJProfTraceMeta));
@@ -2144,6 +3360,39 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   g_sjprof.aborts = (SJProfAbortEntry *)calloc(SJ_PROF_ABORT_SLOTS, sizeof(SJProfAbortEntry));
   g_sjprof.texits = (SJProfTExitEntry *)calloc(SJ_PROF_TEXIT_SLOTS, sizeof(SJProfTExitEntry));
   g_sjprof.async_zones = (SJProfAsyncZoneEntry *)calloc(SJ_PROF_AZONE_SLOTS, sizeof(SJProfAsyncZoneEntry));
+
+  g_sjprof.rec_spans_cap = vm ? SJ_PROF_MAX_REC_SPANS : 0;
+  g_sjprof.rec_spans = g_sjprof.rec_spans_cap
+                         ? (SJProfJitRecSpan *)malloc((size_t)g_sjprof.rec_spans_cap * sizeof(SJProfJitRecSpan))
+                         : NULL;
+  g_sjprof.num_rec_spans = 0;
+
+  g_sjprof.evict_diags_cap = vm ? SJ_PROF_MAX_EVICT_DIAGS : 0;
+  g_sjprof.evict_diags = g_sjprof.evict_diags_cap
+                           ? (SJProfEvictRecord *)malloc((size_t)g_sjprof.evict_diags_cap * sizeof(SJProfEvictRecord))
+                           : NULL;
+  g_sjprof.num_evict_diags = 0;
+
+  g_sjprof.flush_diags_cap = vm ? SJ_PROF_MAX_FLUSH_DIAGS : 0;
+  g_sjprof.flush_diags = g_sjprof.flush_diags_cap
+                           ? (SJProfFlushRecord *)malloc((size_t)g_sjprof.flush_diags_cap * sizeof(SJProfFlushRecord))
+                           : NULL;
+  g_sjprof.num_flush_diags = 0;
+
+  g_sjprof.alloc_samples_cap = (alloc_bytes > 0) ? SJ_PROF_MAX_ALLOC_SAMPLES : 0;
+  g_sjprof.alloc_samples = g_sjprof.alloc_samples_cap
+                             ? (SJProfAllocSample *)malloc((size_t)g_sjprof.alloc_samples_cap * sizeof(SJProfAllocSample))
+                             : NULL;
+  g_sjprof.num_alloc_samples = 0;
+  g_sjprof.alloc_frames = NULL;
+  g_sjprof.num_alloc_frames = 0;
+  g_sjprof.alloc_frames_cap = 0;
+  g_sjprof.in_alloc_hook = 0;
+  g_sjprof.alloc_total_bytes = 0;
+  g_sjprof.alloc_total_samples = 0;
+  g_sjprof.alloc_dropped_samples = 0;
+  memset(g_sjprof.alloc_bytes_by_type, 0, sizeof(g_sjprof.alloc_bytes_by_type));
+  memset(g_sjprof.alloc_count_by_type, 0, sizeof(g_sjprof.alloc_count_by_type));
 
   g_sjprof.samples_cap = (sample_us > 0) ? SJ_PROF_MAX_SAMPLES : 0;
   g_sjprof.samples = (sample_us > 0) ? (SJProfSample *)malloc((size_t)g_sjprof.samples_cap * sizeof(SJProfSample)) : NULL;
@@ -2160,6 +3409,9 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   g_sjprof.prev_frame_lua_ns = 0;
   g_sjprof.prev_frame_gc_ns = 0;
   g_sjprof.prev_frame_jit_ns = 0;
+  g_sjprof.prev_frame_alloc_bytes = 0;
+  g_sjprof.prev_frame_rec_abort_ns = 0;
+  g_sjprof.prev_frame_rec_work_ns = 0;
   g_sjprof.prev_frame_compiles = 0;
   g_sjprof.prev_frame_aborts = 0;
   g_sjprof.prev_frame_flushes = 0;
@@ -2172,6 +3424,16 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   memset(g_sjprof.gc_child_cpu_ns, 0, sizeof(g_sjprof.gc_child_cpu_ns));
   g_sjprof.gc_total_wall_ns = 0;
   g_sjprof.gc_minor_count = 0; g_sjprof.gc_minor_wall_ns = 0; g_sjprof.gc_minor_max_ns = 0; g_sjprof.gc_minor_freed = 0;
+  g_sjprof.gc_minor_nursery_scanned = 0;
+  g_sjprof.gc_minor_remset_scanned = 0;
+  g_sjprof.gc_minor_remset_bytes = 0;
+  g_sjprof.gc_minor_oldweak_scanned = 0;
+  g_sjprof.gc_minor_oldthreads_scanned = 0;
+  g_sjprof.gc_minor_str_dirty_buckets = 0;
+  g_sjprof.gc_minor_promoted_bytes = 0;
+  g_sjprof.gc_minor_promoted_objs = 0;
+  g_sjprof.gc_minor_freed_bytes = 0;
+  g_sjprof.gc_minor_freed_objs = 0;
   g_sjprof.gc_major_step_count = 0; g_sjprof.gc_major_step_wall_ns = 0; g_sjprof.gc_major_step_max_ns = 0;
   g_sjprof.gc_atomic_count = 0; g_sjprof.gc_atomic_wall_ns = 0; g_sjprof.gc_atomic_max_ns = 0;
   g_sjprof.gc_full_count = 0; g_sjprof.gc_full_wall_ns = 0; g_sjprof.gc_full_max_ns = 0;
@@ -2182,11 +3444,58 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   g_sjprof.jit_rec_active = 0;
   g_sjprof.jit_rec_gc_wall_ns = 0;
   g_sjprof.jit_rec_gc_cpu_ns  = 0;
+  g_sjprof.jit_rec_sess_active = 0;
+  g_sjprof.jit_rec_is_side = 0;
+  g_sjprof.jit_rec_cur_retries = 0;
+  g_sjprof.jit_rec_cur_traceno = 0;
+  g_sjprof.jit_rec_cur_parent = 0;
+  g_sjprof.jit_rec_cur_exitno = 0;
+  g_sjprof.jit_rec_cur_loc_id = 0;
+  g_sjprof.jit_rec_cur_bc_count = 0;
+  g_sjprof.jit_rec_sess_start_wall = 0;
+  g_sjprof.jit_rec_sess_end_wall = 0;
+  g_sjprof.jit_rec_sess_gc_wall_ns = 0;
+  g_sjprof.jit_rec_sess_work_ns = 0;
+  g_sjprof.jit_rec_step_t0 = 0;
+  g_sjprof.jit_rec_ok_count = 0;
+  g_sjprof.jit_rec_ok_wall_ns = 0;
+  g_sjprof.jit_rec_ok_work_ns = 0;
+  g_sjprof.jit_rec_ok_ir = 0;
+  g_sjprof.jit_rec_ok_snap = 0;
+  g_sjprof.jit_rec_abort_count = 0;
+  g_sjprof.jit_rec_abort_wall_ns = 0;
+  g_sjprof.jit_rec_abort_work_ns = 0;
+  g_sjprof.jit_rec_abort_ir = 0;
+  g_sjprof.jit_rec_abort_snap = 0;
+  g_sjprof.jit_rec_retries = 0;
+  g_sjprof.jit_rec_max_abort_ns = 0;
+
   g_sjprof.jit_compiles = 0; g_sjprof.jit_side_traces = 0;
   g_sjprof.jit_compile_wall_ns = 0; g_sjprof.jit_compile_max_ns = 0;
   g_sjprof.jit_aborts = 0; g_sjprof.jit_abort_instants = 0;
-  g_sjprof.jit_flushes = 0; g_sjprof.jit_evicts = 0;
+  g_sjprof.jit_flushes = 0;
+  g_sjprof.jit_pending_flush_reason = SJ_PROF_FLUSH_UNKNOWN;
+  memset(g_sjprof.jit_flush_reasons, 0, sizeof(g_sjprof.jit_flush_reasons));
+  g_sjprof.jit_evicts = 0;
   g_sjprof.jit_evicted_traces = 0; g_sjprof.jit_evicted_mcode_bytes = 0;
+  g_sjprof.jit_evict_attempts = 0;
+  g_sjprof.jit_evict_failures = 0;
+  g_sjprof.jit_evict_reclaim_only = 0;
+  g_sjprof.jit_evict_mcode_attempts = 0;
+  g_sjprof.jit_evict_mcode_failures = 0;
+  g_sjprof.jit_evict_slabs_picked = 0;
+  g_sjprof.jit_evict_slabs_reclaimed = 0;
+  g_sjprof.jit_evict_blk_exitstub = 0;
+  g_sjprof.jit_evict_blk_pinned = 0;
+  g_sjprof.jit_evict_blk_pic_stub = 0;
+  g_sjprof.jit_evict_blk_cross_link = 0;
+  g_sjprof.jit_pic_armed = 0;
+  g_sjprof.jit_pic_promoted = 0;
+  g_sjprof.jit_pic_inserts = 0;
+  g_sjprof.jit_pic_full_exits = 0;
+  g_sjprof.jit_pic_miss_exits = 0;
+  g_sjprof.jit_pic_closed_exits = 0;
+  g_sjprof.jit_pic_disqual_exits = 0;
   g_sjprof.jit_total_exits = 0;
   g_sjprof.jit_active_traces = 0;
 
@@ -2223,7 +3532,7 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
       GCtrace *T = traceref(J, i);
       if (T && T != &J->cur) {
         g_sjprof.jit_active_traces++;
-        sj_populate_trace_meta(J, T, mth);
+        sj_populate_trace_meta(J, T, mth, 0);
       }
     }
   }
@@ -2240,9 +3549,12 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   g_sjprof.last_manual_frame_cpu_ns  = g_sjprof.start_cpu_ns;
 
   /* Publish active flags with release semantics */
+  sj_store_rel(&sj_prof_alloc_g, g);
+  sj_prof_alloc_countdown = (int64_t)(alloc_bytes ? alloc_bytes : SJ_PROF_DEFAULT_ALLOC_BYTES);
   sj_store_rel(&g_sjprof.active, 1);
   if (zones || frames) sj_store_rel(&sj_prof_active_flag, 1);
   if (vm) sj_store_rel(&sj_prof_vm_flag, 1);
+  if (alloc_bytes > 0) sj_store_rel(&sj_prof_alloc_flag, 1);
 
   /* Start native C sampler (zero Lua callbacks, zero trace flush in 'z' mode!) */
 #if LJ_HASPROFILE
@@ -2261,7 +3573,7 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   return 1;
 }
 
-/* ---- Binary (.sjprof v1) Writer ----------------------------------------- */
+/* ---- Binary (.sjprof v2) Writer ----------------------------------------- */
 
 static void wr_u8(FILE *fp, uint8_t v)   { fwrite(&v, 1, 1, fp); }
 static void wr_u16(FILE *fp, uint16_t v) { fwrite(&v, 2, 1, fp); }
@@ -2311,7 +3623,7 @@ static int sj_write_sjprof(const char *path, uint64_t wall_end, uint64_t cpu_end
   }
   if (g_sjprof.texits) {
     for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++)
-      if (g_sjprof.texits[i].count > 0) num_texits++;
+      if (g_sjprof.texits[i].count > 0 || g_sjprof.texits[i].abort_count > 0) num_texits++;
   }
   if (g_sjprof.async_zones) {
     for (i = 0; i < SJ_PROF_AZONE_SLOTS; i++)
@@ -2325,7 +3637,7 @@ static int sj_write_sjprof(const char *path, uint64_t wall_end, uint64_t cpu_end
 
   /* 1. Header */
   fwrite("SJPROF01", 1, 8, fp);
-  wr_u32(fp, 1u); /* version */
+  wr_u32(fp, 2u); /* version 2 (Sections 1..9 identical to v1 + Section 10 extended diagnostics) */
   wr_u32(fp, sj_prof_cpu_is_coarse() ? SJ_PROF_FLAG_COARSE_CPU : 0u); /* flags */
   wr_u64(fp, g_sjprof.start_realtime_ns);
   wr_u64(fp, dur_wall);
@@ -2498,7 +3810,7 @@ static int sj_write_sjprof(const char *path, uint64_t wall_end, uint64_t cpu_end
   if (g_sjprof.texits) {
     for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++) {
       SJProfTExitEntry *te = &g_sjprof.texits[i];
-      if (te->count == 0) continue;
+      if (te->count == 0 && te->abort_count == 0) continue;
       wr_u32(fp, te->traceno);
       wr_u32(fp, te->exitno);
       wr_u32(fp, te->snap_loc_str_id);
@@ -2530,6 +3842,197 @@ static int sj_write_sjprof(const char *path, uint64_t wall_end, uint64_t cpu_end
       wr_u8(fp, az->vm_bucket);
       wr_u8(fp, 0); wr_u16(fp, 0);
       wr_u64(fp, az->ticks);
+    }
+  }
+
+  /* 10. v2 Extended Diagnostics */
+  {
+    uint32_t num_frame_ext = (g_sjprof.frame_ext && g_sjprof.num_frames > 0) ? g_sjprof.num_frames : 0u;
+    /* 10a. Extended summary & section counts */
+    fwrite("SJV2", 1, 4, fp);
+    wr_u32(fp, g_sjprof.num_rec_spans);
+    wr_u32(fp, g_sjprof.num_alloc_samples);
+    wr_u32(fp, g_sjprof.num_evict_diags);
+    wr_u32(fp, g_sjprof.num_flush_diags);
+    wr_u32(fp, num_aborts);
+    wr_u32(fp, num_texits);
+    wr_u32(fp, num_frame_ext);
+    wr_u32(fp, g_sjprof.opt_alloc_bytes);
+
+    /* Minor GC internal counters (10 x u64) */
+    wr_u64(fp, g_sjprof.gc_minor_nursery_scanned);
+    wr_u64(fp, g_sjprof.gc_minor_remset_scanned);
+    wr_u64(fp, g_sjprof.gc_minor_remset_bytes);
+    wr_u64(fp, g_sjprof.gc_minor_oldweak_scanned);
+    wr_u64(fp, g_sjprof.gc_minor_oldthreads_scanned);
+    wr_u64(fp, g_sjprof.gc_minor_str_dirty_buckets);
+    wr_u64(fp, g_sjprof.gc_minor_promoted_bytes);
+    wr_u64(fp, g_sjprof.gc_minor_promoted_objs);
+    wr_u64(fp, g_sjprof.gc_minor_freed_bytes);
+    wr_u64(fp, g_sjprof.gc_minor_freed_objs);
+
+    /* JIT recording phase aggregates (12 x u64) */
+    wr_u64(fp, g_sjprof.jit_rec_ok_count);
+    wr_u64(fp, g_sjprof.jit_rec_ok_wall_ns);
+    wr_u64(fp, g_sjprof.jit_rec_ok_work_ns);
+    wr_u64(fp, g_sjprof.jit_rec_ok_ir);
+    wr_u64(fp, g_sjprof.jit_rec_ok_snap);
+    wr_u64(fp, g_sjprof.jit_rec_abort_count);
+    wr_u64(fp, g_sjprof.jit_rec_abort_wall_ns);
+    wr_u64(fp, g_sjprof.jit_rec_abort_work_ns);
+    wr_u64(fp, g_sjprof.jit_rec_abort_ir);
+    wr_u64(fp, g_sjprof.jit_rec_abort_snap);
+    wr_u64(fp, g_sjprof.jit_rec_retries);
+    wr_u64(fp, g_sjprof.jit_rec_max_abort_ns);
+
+    /* SJPIC aggregates (7 x u64) */
+    wr_u64(fp, g_sjprof.jit_pic_armed);
+    wr_u64(fp, g_sjprof.jit_pic_promoted);
+    wr_u64(fp, g_sjprof.jit_pic_inserts);
+    wr_u64(fp, g_sjprof.jit_pic_full_exits);
+    wr_u64(fp, g_sjprof.jit_pic_miss_exits);
+    wr_u64(fp, g_sjprof.jit_pic_closed_exits);
+    wr_u64(fp, g_sjprof.jit_pic_disqual_exits);
+
+    /* Eviction & Flush aggregates (11 x u64 + SJ_PROF_FLUSH__MAX x u32) */
+    wr_u64(fp, g_sjprof.jit_evict_attempts);
+    wr_u64(fp, g_sjprof.jit_evict_failures);
+    wr_u64(fp, g_sjprof.jit_evict_reclaim_only);
+    wr_u64(fp, g_sjprof.jit_evict_mcode_attempts);
+    wr_u64(fp, g_sjprof.jit_evict_mcode_failures);
+    wr_u64(fp, g_sjprof.jit_evict_slabs_picked);
+    wr_u64(fp, g_sjprof.jit_evict_slabs_reclaimed);
+    wr_u64(fp, g_sjprof.jit_evict_blk_exitstub);
+    wr_u64(fp, g_sjprof.jit_evict_blk_pinned);
+    wr_u64(fp, g_sjprof.jit_evict_blk_pic_stub);
+    wr_u64(fp, g_sjprof.jit_evict_blk_cross_link);
+    for (i = 0; i < SJ_PROF_FLUSH__MAX; i++)
+      wr_u32(fp, g_sjprof.jit_flush_reasons[i]);
+
+    /* Allocation profiler aggregates */
+    wr_u64(fp, g_sjprof.alloc_total_bytes);
+    wr_u64(fp, g_sjprof.alloc_total_samples);
+    wr_u32(fp, g_sjprof.alloc_dropped_samples);
+    wr_u32(fp, (uint32_t)SJ_PROF_ALLOC__MAX);
+    for (i = 0; i < SJ_PROF_ALLOC__MAX; i++) {
+      wr_u64(fp, g_sjprof.alloc_bytes_by_type[i]);
+      wr_u64(fp, g_sjprof.alloc_count_by_type[i]);
+    }
+
+    /* 10b. JIT Recording Spans */
+    if (g_sjprof.rec_spans && g_sjprof.num_rec_spans > 0) {
+      for (i = 0; i < g_sjprof.num_rec_spans; i++) {
+        const SJProfJitRecSpan *rs = &g_sjprof.rec_spans[i];
+        wr_u64(fp, rs->ts_ns);
+        wr_u64(fp, rs->dur_ns);
+        wr_u64(fp, rs->work_ns);
+        wr_u32(fp, rs->traceno);
+        wr_u32(fp, rs->parent);
+        wr_u32(fp, rs->exitno);
+        wr_u32(fp, rs->loc_str_id);
+        wr_u32(fp, rs->reason_str_id);
+        wr_u16(fp, rs->nins);
+        wr_u16(fp, rs->nsnap);
+        wr_u16(fp, rs->bc_count);
+        wr_u8(fp, rs->retries);
+        wr_u8(fp, rs->outcome);
+      }
+    }
+
+    /* 10c. Sampled Lua Allocations */
+    if (g_sjprof.alloc_samples && g_sjprof.num_alloc_samples > 0) {
+      for (i = 0; i < g_sjprof.num_alloc_samples; i++) {
+        const SJProfAllocSample *as = &g_sjprof.alloc_samples[i];
+        wr_u64(fp, as->ts_ns);
+        wr_u64(fp, as->bytes);
+        wr_u32(fp, as->obj_bytes);
+        wr_u32(fp, as->traceno);
+        wr_u32(fp, as->cpp_zone_id);
+        wr_u8(fp, as->obj_type);
+        wr_u8(fp, as->depth);
+        if (as->depth > 0 && g_sjprof.alloc_frames)
+          fwrite(&g_sjprof.alloc_frames[as->frame_off], sizeof(uint32_t), as->depth, fp);
+      }
+    }
+
+    /* 10d. Abort Extended Info (1-to-1 with Section 6) */
+    if (g_sjprof.aborts) {
+      for (i = 0; i < SJ_PROF_ABORT_SLOTS; i++) {
+        const SJProfAbortEntry *ae = &g_sjprof.aborts[i];
+        if (ae->count == 0) continue;
+        wr_u64(fp, ae->wasted_wall_ns);
+        wr_u64(fp, ae->wasted_work_ns);
+        wr_u64(fp, ae->wasted_ir);
+        wr_u64(fp, ae->wasted_snap);
+        wr_u32(fp, ae->retries);
+      }
+    }
+
+    /* 10e. Trace Exit Extended Info (1-to-1 with Section 7) */
+    if (g_sjprof.texits) {
+      for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++) {
+        const SJProfTExitEntry *te = &g_sjprof.texits[i];
+        if (te->count == 0 && te->abort_count == 0) continue;
+        wr_u8(fp, te->exit_state);
+        wr_u8(fp, te->pic_kind);
+        wr_u8(fp, te->pic_has_stub);
+        wr_u8(fp, te->key_overflow);
+        wr_u16(fp, te->pic_count);
+        wr_u16(fp, te->distinct_keys);
+        wr_u16(fp, te->last_abort_err);
+        wr_u32(fp, te->abort_count);
+        wr_u32(fp, te->last_abort_reason_id);
+      }
+    }
+
+    /* 10f. Eviction Diagnostic Records */
+    if (g_sjprof.evict_diags && g_sjprof.num_evict_diags > 0) {
+      for (i = 0; i < g_sjprof.num_evict_diags; i++) {
+        const SJProfEvictRecord *er = &g_sjprof.evict_diags[i];
+        wr_u64(fp, er->ts_ns);
+        wr_u64(fp, er->dur_ns);
+        wr_u64(fp, er->mcode_before);
+        wr_u64(fp, er->mcode_after);
+        wr_u32(fp, er->live_traces);
+        wr_u32(fp, er->evicted_traces);
+        wr_u32(fp, er->total_slabs);
+        wr_u32(fp, er->reclaimable_slabs);
+        wr_u32(fp, er->picked_slabs);
+        wr_u32(fp, er->reclaimed_slabs);
+        wr_u32(fp, er->blk_exitstub);
+        wr_u32(fp, er->blk_pinned);
+        wr_u32(fp, er->blk_pic_stub);
+        wr_u32(fp, er->blk_cross_link);
+        wr_u8(fp, er->need_mcode);
+        wr_u8(fp, er->succeeded);
+        wr_u8(fp, er->fail_stage);
+        wr_u8(fp, 0u);
+      }
+    }
+
+    /* 10g. Flush Diagnostic Records */
+    if (g_sjprof.flush_diags && g_sjprof.num_flush_diags > 0) {
+      for (i = 0; i < g_sjprof.num_flush_diags; i++) {
+        const SJProfFlushRecord *fr = &g_sjprof.flush_diags[i];
+        wr_u64(fp, fr->ts_ns);
+        wr_u64(fp, fr->mcode_bytes);
+        wr_u32(fp, fr->prev_traces);
+        wr_u32(fp, fr->total_slabs);
+        wr_u32(fp, fr->slabs_exitstub);
+        wr_u32(fp, fr->slabs_pic_stub);
+        wr_u8(fp, fr->reason);
+        wr_u8(fp, 0u); wr_u8(fp, 0u); wr_u8(fp, 0u);
+      }
+    }
+
+    /* 10h. Frame Extended Info (1-to-1 with Section 4) */
+    if (num_frame_ext > 0) {
+      for (i = 0; i < num_frame_ext; i++) {
+        const SJProfFrameExt *fe = &g_sjprof.frame_ext[i];
+        wr_u64(fp, fe->alloc_bytes);
+        wr_u64(fp, fe->rec_abort_ns);
+        wr_u64(fp, fe->rec_work_ns);
+      }
     }
   }
 
@@ -2683,6 +4186,35 @@ static int sj_write_perfetto_json(const char *path, char *errbuf, size_t errsz)
     }
   }
 
+  /* Independent JIT:record virtual track (never overlaps Main/Sim spans!) */
+  if (g_sjprof.rec_spans && g_sjprof.num_rec_spans > 0) {
+    const uint32_t rec_tid = 0x70000002u;
+    fprintf(fp, ",\n{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"name\":\"JIT:record\"}}",
+            pid, rec_tid);
+    for (i = 0; i < g_sjprof.num_rec_spans; i++) {
+      const SJProfJitRecSpan *rs = &g_sjprof.rec_spans[i];
+      const char *rname = (rs->outcome < 6u) ? sj_rec_outcome_names[rs->outcome] : "JIT:record";
+      double ts_us = (double)rs->ts_ns / 1000.0;
+      double dur_us = (double)rs->dur_ns / 1000.0;
+      fputs(",\n{\"name\":", fp);
+      json_write_str(fp, rname);
+      fprintf(fp, ",\"cat\":\"vm_jit\",\"ph\":\"X\",\"pid\":%u,\"tid\":%u,\"ts\":%.3f,\"dur\":%.3f,\"args\":{",
+              pid, rec_tid, ts_us, dur_us);
+      fputs("\"detail\":", fp);
+      json_write_str(fp, sj_str_get(rs->loc_str_id));
+      if (rs->reason_str_id) {
+        fputs(",\"reason\":", fp);
+        json_write_str(fp, sj_str_get(rs->reason_str_id));
+      }
+      fprintf(fp, ",\"work_ms\":%.4f,\"ir\":%u,\"snap\":%u,\"bc\":%u,\"retries\":%u,\"traceno\":%u",
+              (double)rs->work_ns / 1e6, (unsigned)rs->nins, (unsigned)rs->nsnap,
+              (unsigned)rs->bc_count, (unsigned)rs->retries, (unsigned)rs->traceno);
+      if (rs->parent)
+        fprintf(fp, ",\"parent\":%u,\"exitno\":%u", (unsigned)rs->parent, (unsigned)rs->exitno);
+      fputs("}}", fp);
+    }
+  }
+
   /* Frame counter tracks */
   for (i = 0; i < g_sjprof.num_frames; i++) {
     const SJProfFrameRecord *fr = &g_sjprof.frames[i];
@@ -2704,6 +4236,13 @@ static int sj_write_perfetto_json(const char *path, char *errbuf, size_t errsz)
             pid, ts_us, (double)fr->heap_bytes / 1024.0, (double)fr->old_bytes / 1024.0);
     fprintf(fp, ",\n{\"name\":\"JIT Traces\",\"ph\":\"C\",\"pid\":%u,\"ts\":%.3f,\"args\":{\"active\":%u,\"mcode_kb\":%.1f,\"exits\":%u}}",
             pid, ts_us, fr->active_traces, (double)fr->mcode_bytes / 1024.0, fr->texits);
+    if (g_sjprof.frame_ext && (g_sjprof.opt_alloc_bytes > 0 || g_sjprof.alloc_total_bytes > 0 ||
+                               g_sjprof.jit_rec_abort_wall_ns > 0 || g_sjprof.jit_rec_ok_work_ns > 0)) {
+      const SJProfFrameExt *fe = &g_sjprof.frame_ext[i];
+      fprintf(fp, ",\n{\"name\":\"Lua Alloc (KB)\",\"ph\":\"C\",\"pid\":%u,\"ts\":%.3f,\"args\":{\"alloc_kb\":%.1f,\"rec_abort_ms\":%.3f,\"rec_work_ms\":%.3f}}",
+              pid, ts_us, (double)fe->alloc_bytes / 1024.0,
+              (double)fe->rec_abort_ns / 1e6, (double)fe->rec_work_ns / 1e6);
+    }
   }
 
   (void)first;
@@ -2736,6 +4275,7 @@ static void sj_pause_for_snapshot(int *was_active, uint64_t *wall_end,
     *wall_end = sj_wall_ns();
     *cpu_end  = sj_prof_thread_cpu_ns();
     *gc_end_bytes = g_sjprof.g ? (uint64_t)g_sjprof.g->gc.total : g_sjprof.gc_end_bytes;
+    sj_store_rel(&sj_prof_alloc_flag, 0);
     sj_store_rel(&sj_prof_vm_flag, 0);
     sj_store_rel(&sj_prof_active_flag, 0);
     sj_store_rel(&g_sjprof.active, 0);
@@ -2764,9 +4304,11 @@ static void sj_resume_after_snapshot(int was_active)
       th->snap_cat = 0;
     }
   }
+  sj_store_rel(&sj_prof_alloc_g, g_sjprof.g);
   sj_store_rel(&g_sjprof.active, 1);
   if (g_sjprof.opt_zones || g_sjprof.opt_frames) sj_store_rel(&sj_prof_active_flag, 1);
   if (g_sjprof.opt_vm) sj_store_rel(&sj_prof_vm_flag, 1);
+  if (g_sjprof.opt_alloc_bytes > 0) sj_store_rel(&sj_prof_alloc_flag, 1);
 }
 
 /* ---- Summary Helpers for Lua API ---------------------------------------- */
@@ -2823,6 +4365,8 @@ static int cmp_texit_cnt(const void *a, const void *b)
   const SJProfTExitEntry *y = (const SJProfTExitEntry *)b;
   if (y->count > x->count) return 1;
   if (y->count < x->count) return -1;
+  if (y->abort_count > x->abort_count) return 1;
+  if (y->abort_count < x->abort_count) return -1;
   return 0;
 }
 
@@ -2857,7 +4401,7 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
     dropped_events += th->ev_dropped;
   }
 
-  lua_createtable(L, 0, 16);
+  lua_createtable(L, 0, 20);
   lua_pushboolean(L, is_active != 0); lua_setfield(L, -2, "active");
   lua_pushboolean(L, sj_prof_cpu_is_coarse()); lua_setfield(L, -2, "coarse_cpu");
   lua_pushstring(L, g_sjprof.proc_name); lua_setfield(L, -2, "proc_name");
@@ -2870,6 +4414,11 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
   lua_pushnumber(L, (double)g_sjprof.num_samples); lua_setfield(L, -2, "samples");
   lua_pushnumber(L, (double)g_sjprof.total_sample_weight); lua_setfield(L, -2, "sample_weight");
   lua_pushnumber(L, (double)g_sjprof.num_frames); lua_setfield(L, -2, "frame_count");
+  lua_pushnumber(L, (double)g_sjprof.num_alloc_samples); lua_setfield(L, -2, "alloc_samples");
+  lua_pushnumber(L, (double)g_sjprof.alloc_total_bytes); lua_setfield(L, -2, "alloc_total_bytes");
+  lua_pushnumber(L, (double)g_sjprof.num_rec_spans); lua_setfield(L, -2, "rec_spans");
+  lua_pushnumber(L, (double)g_sjprof.num_evict_diags); lua_setfield(L, -2, "evict_diags");
+  lua_pushnumber(L, (double)g_sjprof.num_flush_diags); lua_setfield(L, -2, "flush_diags");
 
   /* Frame MSPT stats */
   lua_createtable(L, 0, 14);
@@ -2912,12 +4461,23 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
   lua_setfield(L, -2, "frames");
 
   /* GC stats */
-  lua_createtable(L, 0, 14);
+  lua_createtable(L, 0, 26);
   lua_pushnumber(L, (double)g_sjprof.gc_total_wall_ns / 1e6); lua_setfield(L, -2, "total_ms");
   lua_pushnumber(L, (double)g_sjprof.gc_minor_count); lua_setfield(L, -2, "minor_count");
   lua_pushnumber(L, (double)g_sjprof.gc_minor_wall_ns / 1e6); lua_setfield(L, -2, "minor_ms");
   lua_pushnumber(L, (double)g_sjprof.gc_minor_max_ns / 1e6); lua_setfield(L, -2, "minor_max_ms");
   lua_pushnumber(L, (double)g_sjprof.gc_minor_freed / 1024.0); lua_setfield(L, -2, "minor_freed_kb");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_nursery_scanned); lua_setfield(L, -2, "minor_nursery_scanned");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_remset_scanned); lua_setfield(L, -2, "minor_remset_scanned");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_remset_bytes / 1024.0); lua_setfield(L, -2, "minor_remset_kb");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_oldweak_scanned); lua_setfield(L, -2, "minor_oldweak_scanned");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_oldthreads_scanned); lua_setfield(L, -2, "minor_oldthreads_scanned");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_str_dirty_buckets); lua_setfield(L, -2, "minor_str_dirty_buckets");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_promoted_bytes); lua_setfield(L, -2, "minor_promoted_bytes");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_promoted_bytes / 1024.0); lua_setfield(L, -2, "minor_promoted_kb");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_promoted_objs); lua_setfield(L, -2, "minor_promoted_objs");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_freed_bytes); lua_setfield(L, -2, "minor_freed_bytes");
+  lua_pushnumber(L, (double)g_sjprof.gc_minor_freed_objs); lua_setfield(L, -2, "minor_freed_objs");
   lua_pushnumber(L, (double)g_sjprof.gc_major_step_count); lua_setfield(L, -2, "major_step_count");
   lua_pushnumber(L, (double)g_sjprof.gc_major_step_wall_ns / 1e6); lua_setfield(L, -2, "major_step_ms");
   lua_pushnumber(L, (double)g_sjprof.gc_atomic_count); lua_setfield(L, -2, "atomic_count");
@@ -2931,7 +4491,7 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
   lua_setfield(L, -2, "gc");
 
   /* JIT stats */
-  lua_createtable(L, 0, 12);
+  lua_createtable(L, 0, 44);
   lua_pushnumber(L, (double)g_sjprof.jit_compiles); lua_setfield(L, -2, "compiles");
   lua_pushnumber(L, (double)g_sjprof.jit_side_traces); lua_setfield(L, -2, "side_traces");
   lua_pushnumber(L, (double)g_sjprof.jit_compile_wall_ns / 1e6); lua_setfield(L, -2, "compile_ms");
@@ -2943,7 +4503,117 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
   lua_pushnumber(L, (double)g_sjprof.jit_evicted_mcode_bytes / 1024.0); lua_setfield(L, -2, "evicted_mcode_kb");
   lua_pushnumber(L, (double)g_sjprof.jit_total_exits); lua_setfield(L, -2, "total_exits");
   lua_pushnumber(L, (double)g_sjprof.jit_active_traces); lua_setfield(L, -2, "active_traces");
+  /* Recording phase & wasted time */
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_ok_count); lua_setfield(L, -2, "rec_ok_count");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_ok_wall_ns / 1e6); lua_setfield(L, -2, "rec_ok_ms");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_ok_work_ns / 1e6); lua_setfield(L, -2, "rec_ok_work_ms");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_ok_ir); lua_setfield(L, -2, "rec_ok_ir");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_ok_snap); lua_setfield(L, -2, "rec_ok_snap");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_abort_count); lua_setfield(L, -2, "rec_abort_count");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_abort_wall_ns / 1e6); lua_setfield(L, -2, "rec_abort_ms");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_abort_work_ns / 1e6); lua_setfield(L, -2, "rec_abort_work_ms");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_abort_ir); lua_setfield(L, -2, "rec_abort_ir");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_abort_snap); lua_setfield(L, -2, "rec_abort_snap");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_retries); lua_setfield(L, -2, "rec_retries");
+  lua_pushnumber(L, (double)g_sjprof.jit_rec_max_abort_ns / 1e6); lua_setfield(L, -2, "rec_max_abort_ms");
+  /* SJPIC degradation */
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_armed); lua_setfield(L, -2, "pic_armed");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_promoted); lua_setfield(L, -2, "pic_promoted");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_inserts); lua_setfield(L, -2, "pic_inserts");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_full_exits); lua_setfield(L, -2, "pic_full_exits");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_miss_exits); lua_setfield(L, -2, "pic_miss_exits");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_closed_exits); lua_setfield(L, -2, "pic_closed_exits");
+  lua_pushnumber(L, (double)g_sjprof.jit_pic_disqual_exits); lua_setfield(L, -2, "pic_disqual_exits");
+  /* Eviction & MCode slab failure diagnostics */
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_attempts); lua_setfield(L, -2, "evict_attempts");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_failures); lua_setfield(L, -2, "evict_failures");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_reclaim_only); lua_setfield(L, -2, "evict_reclaim_only");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_mcode_attempts); lua_setfield(L, -2, "evict_mcode_attempts");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_mcode_failures); lua_setfield(L, -2, "evict_mcode_failures");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_slabs_picked); lua_setfield(L, -2, "evict_slabs_picked");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_slabs_reclaimed); lua_setfield(L, -2, "evict_slabs_reclaimed");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_blk_exitstub); lua_setfield(L, -2, "evict_blk_exitstub");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_blk_pinned); lua_setfield(L, -2, "evict_blk_pinned");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_blk_pic_stub); lua_setfield(L, -2, "evict_blk_pic_stub");
+  lua_pushnumber(L, (double)g_sjprof.jit_evict_blk_cross_link); lua_setfield(L, -2, "evict_blk_cross_link");
+  lua_createtable(L, 0, SJ_PROF_FLUSH__MAX);
+  for (i = 0; i < SJ_PROF_FLUSH__MAX; i++) {
+    if (g_sjprof.jit_flush_reasons[i] > 0) {
+      lua_pushnumber(L, (double)g_sjprof.jit_flush_reasons[i]);
+      lua_setfield(L, -2, sj_flush_reason_names[i]);
+    }
+  }
+  lua_setfield(L, -2, "flush_reasons");
   lua_setfield(L, -2, "jit");
+
+  /* Allocation Profiler stats */
+  lua_createtable(L, 0, 8);
+  lua_pushnumber(L, (double)g_sjprof.opt_alloc_bytes); lua_setfield(L, -2, "interval_bytes");
+  lua_pushnumber(L, (double)g_sjprof.alloc_total_bytes); lua_setfield(L, -2, "total_bytes");
+  lua_pushnumber(L, (double)g_sjprof.alloc_total_bytes / 1024.0); lua_setfield(L, -2, "total_kb");
+  lua_pushnumber(L, (double)g_sjprof.alloc_total_samples); lua_setfield(L, -2, "samples");
+  lua_pushnumber(L, (double)g_sjprof.num_alloc_samples); lua_setfield(L, -2, "stored_samples");
+  lua_pushnumber(L, (double)g_sjprof.alloc_dropped_samples); lua_setfield(L, -2, "dropped_samples");
+  lua_createtable(L, 0, SJ_PROF_ALLOC__MAX);
+  for (i = 0; i < SJ_PROF_ALLOC__MAX; i++) {
+    if (g_sjprof.alloc_bytes_by_type[i] > 0 || g_sjprof.alloc_count_by_type[i] > 0) {
+      lua_createtable(L, 0, 3);
+      lua_pushnumber(L, (double)g_sjprof.alloc_bytes_by_type[i]); lua_setfield(L, -2, "bytes");
+      lua_pushnumber(L, (double)g_sjprof.alloc_bytes_by_type[i] / 1024.0); lua_setfield(L, -2, "kb");
+      lua_pushnumber(L, (double)g_sjprof.alloc_count_by_type[i]); lua_setfield(L, -2, "samples");
+      lua_setfield(L, -2, sj_alloc_type_names[i]);
+    }
+  }
+  lua_setfield(L, -2, "by_type");
+  /* Top allocation sites (leaf frame) */
+  lua_createtable(L, top_n, 0);
+  if (g_sjprof.alloc_samples && g_sjprof.num_alloc_samples > 0 && g_sjprof.num_strings > 0) {
+    uint32_t ns = g_sjprof.num_strings + 1;
+    uint64_t *ab = (uint64_t *)calloc(ns, sizeof(uint64_t));
+    uint64_t *ac = (uint64_t *)calloc(ns, sizeof(uint64_t));
+    if (ab && ac) {
+      for (i = 0; i < g_sjprof.num_alloc_samples; i++) {
+        const SJProfAllocSample *as = &g_sjprof.alloc_samples[i];
+        if (as->depth == 0 || !g_sjprof.alloc_frames) continue;
+        uint32_t leaf = g_sjprof.alloc_frames[as->frame_off + as->depth - 1];
+        if (leaf < ns) {
+          ab[leaf] += as->bytes;
+          ac[leaf] += 1;
+        }
+      }
+      uint32_t nf = 0;
+      for (i = 1; i < ns; i++) if (ab[i] > 0) nf++;
+      SJFuncHit *ah = nf ? (SJFuncHit *)malloc((size_t)nf * sizeof(SJFuncHit)) : NULL;
+      if (ah) {
+        uint32_t idx = 0;
+        for (i = 1; i < ns; i++) {
+          if (ab[i] > 0) {
+            ah[idx].name_id = i;
+            ah[idx].self_w = ab[i];
+            ah[idx].total_w = ac[i];
+            idx++;
+          }
+        }
+        qsort(ah, nf, sizeof(SJFuncHit), cmp_fhit_self);
+        uint32_t lim = (nf < (uint32_t)top_n) ? nf : (uint32_t)top_n;
+        double tb = g_sjprof.alloc_total_bytes ? (double)g_sjprof.alloc_total_bytes : 1.0;
+        for (i = 0; i < lim; i++) {
+          lua_createtable(L, 0, 5);
+          lua_pushstring(L, sj_str_get(ah[i].name_id)); lua_setfield(L, -2, "name");
+          lua_pushnumber(L, (double)ah[i].self_w); lua_setfield(L, -2, "bytes");
+          lua_pushnumber(L, (double)ah[i].self_w / 1024.0); lua_setfield(L, -2, "kb");
+          lua_pushnumber(L, (double)ah[i].self_w * 100.0 / tb); lua_setfield(L, -2, "pct");
+          lua_pushnumber(L, (double)ah[i].total_w); lua_setfield(L, -2, "samples");
+          lua_rawseti(L, -2, (int)(i + 1));
+        }
+        free(ah);
+      }
+    }
+    free(ab);
+    free(ac);
+  }
+  lua_setfield(L, -2, "top_sites");
+  lua_setfield(L, -2, "alloc");
 
   /* Async VM state ticks */
   lua_createtable(L, 0, 7);
@@ -3093,10 +4763,15 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
       qsort(arr, na, sizeof(SJProfAbortEntry), cmp_abort_cnt);
       uint32_t lim = (na < (uint32_t)top_n) ? na : (uint32_t)top_n;
       for (i = 0; i < lim; i++) {
-        lua_createtable(L, 0, 4);
+        lua_createtable(L, 0, 8);
         lua_pushstring(L, sj_str_get(arr[i].loc_str_id)); lua_setfield(L, -2, "loc");
         lua_pushstring(L, sj_str_get(arr[i].reason_str_id)); lua_setfield(L, -2, "reason");
         lua_pushnumber(L, (double)arr[i].count); lua_setfield(L, -2, "count");
+        lua_pushnumber(L, (double)arr[i].wasted_wall_ns / 1e6); lua_setfield(L, -2, "wasted_ms");
+        lua_pushnumber(L, (double)arr[i].wasted_work_ns / 1e6); lua_setfield(L, -2, "wasted_work_ms");
+        lua_pushnumber(L, (double)arr[i].wasted_ir); lua_setfield(L, -2, "wasted_ir");
+        lua_pushnumber(L, (double)arr[i].wasted_snap); lua_setfield(L, -2, "wasted_snap");
+        lua_pushnumber(L, (double)arr[i].retries); lua_setfield(L, -2, "retries");
         lua_rawseti(L, -2, (int)(i + 1));
       }
       free(arr);
@@ -3109,26 +4784,90 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
   if (g_sjprof.texits) {
     uint32_t nt = 0;
     for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++)
-      if (g_sjprof.texits[i].count > 0) nt++;
+      if (g_sjprof.texits[i].count > 0 || g_sjprof.texits[i].abort_count > 0) nt++;
     SJProfTExitEntry *arr = nt ? (SJProfTExitEntry *)malloc((size_t)nt * sizeof(SJProfTExitEntry)) : NULL;
     if (arr) {
       uint32_t idx = 0;
       for (i = 0; i < SJ_PROF_TEXIT_SLOTS; i++)
-        if (g_sjprof.texits[i].count > 0) arr[idx++] = g_sjprof.texits[i];
+        if (g_sjprof.texits[i].count > 0 || g_sjprof.texits[i].abort_count > 0) arr[idx++] = g_sjprof.texits[i];
       qsort(arr, nt, sizeof(SJProfTExitEntry), cmp_texit_cnt);
       uint32_t lim = (nt < (uint32_t)top_n) ? nt : (uint32_t)top_n;
       for (i = 0; i < lim; i++) {
-        lua_createtable(L, 0, 4);
+        uint8_t st = (arr[i].exit_state < SJ_PROF_EXIT__MAX) ? arr[i].exit_state : 0;
+        lua_createtable(L, 0, 12);
         lua_pushnumber(L, (double)arr[i].traceno); lua_setfield(L, -2, "trace");
         lua_pushnumber(L, (double)arr[i].exitno); lua_setfield(L, -2, "exitno");
         lua_pushstring(L, sj_str_get(arr[i].snap_loc_str_id)); lua_setfield(L, -2, "loc");
         lua_pushnumber(L, (double)arr[i].count); lua_setfield(L, -2, "count");
+        lua_pushstring(L, sj_exit_state_names[st]); lua_setfield(L, -2, "state");
+        lua_pushnumber(L, (double)arr[i].pic_kind); lua_setfield(L, -2, "pic_kind");
+        lua_pushboolean(L, arr[i].pic_has_stub != 0); lua_setfield(L, -2, "pic_has_stub");
+        lua_pushnumber(L, (double)arr[i].pic_count); lua_setfield(L, -2, "pic_count");
+        lua_pushnumber(L, (double)arr[i].distinct_keys); lua_setfield(L, -2, "distinct_keys");
+        lua_pushboolean(L, arr[i].key_overflow != 0); lua_setfield(L, -2, "key_overflow");
+        lua_pushnumber(L, (double)arr[i].abort_count); lua_setfield(L, -2, "abort_count");
+        if (arr[i].last_abort_reason_id) {
+          lua_pushstring(L, sj_str_get(arr[i].last_abort_reason_id));
+          lua_setfield(L, -2, "last_abort");
+        }
         lua_rawseti(L, -2, (int)(i + 1));
       }
       free(arr);
     }
   }
   lua_setfield(L, -2, "top_texits");
+
+  /* Eviction Diagnostic Log (up to top_n entries) */
+  lua_createtable(L, top_n, 0);
+  if (g_sjprof.evict_diags && g_sjprof.num_evict_diags > 0) {
+    uint32_t lim = (g_sjprof.num_evict_diags < (uint32_t)top_n)
+                     ? g_sjprof.num_evict_diags : (uint32_t)top_n;
+    for (i = 0; i < lim; i++) {
+      const SJProfEvictRecord *er = &g_sjprof.evict_diags[i];
+      const char *fs = (er->fail_stage <= SJ_PROF_EVICT_RECLAIM_ONLY)
+                         ? sj_evict_stage_names[er->fail_stage] : "unknown";
+      lua_createtable(L, 0, 16);
+      lua_pushboolean(L, er->need_mcode != 0); lua_setfield(L, -2, "need_mcode");
+      lua_pushboolean(L, er->succeeded != 0); lua_setfield(L, -2, "succeeded");
+      lua_pushstring(L, fs); lua_setfield(L, -2, "fail_stage");
+      lua_pushnumber(L, (double)er->dur_ns / 1e6); lua_setfield(L, -2, "dur_ms");
+      lua_pushnumber(L, (double)er->live_traces); lua_setfield(L, -2, "live_traces");
+      lua_pushnumber(L, (double)er->evicted_traces); lua_setfield(L, -2, "evicted_traces");
+      lua_pushnumber(L, (double)er->total_slabs); lua_setfield(L, -2, "total_slabs");
+      lua_pushnumber(L, (double)er->reclaimable_slabs); lua_setfield(L, -2, "reclaimable_slabs");
+      lua_pushnumber(L, (double)er->picked_slabs); lua_setfield(L, -2, "picked_slabs");
+      lua_pushnumber(L, (double)er->reclaimed_slabs); lua_setfield(L, -2, "reclaimed_slabs");
+      lua_pushnumber(L, (double)er->blk_exitstub); lua_setfield(L, -2, "blk_exitstub");
+      lua_pushnumber(L, (double)er->blk_pinned); lua_setfield(L, -2, "blk_pinned");
+      lua_pushnumber(L, (double)er->blk_pic_stub); lua_setfield(L, -2, "blk_pic_stub");
+      lua_pushnumber(L, (double)er->blk_cross_link); lua_setfield(L, -2, "blk_cross_link");
+      lua_pushnumber(L, (double)er->mcode_before / 1024.0); lua_setfield(L, -2, "mcode_before_kb");
+      lua_pushnumber(L, (double)er->mcode_after / 1024.0); lua_setfield(L, -2, "mcode_after_kb");
+      lua_rawseti(L, -2, (int)(i + 1));
+    }
+  }
+  lua_setfield(L, -2, "evict_log");
+
+  /* Flush Diagnostic Log (up to top_n entries) */
+  lua_createtable(L, top_n, 0);
+  if (g_sjprof.flush_diags && g_sjprof.num_flush_diags > 0) {
+    uint32_t lim = (g_sjprof.num_flush_diags < (uint32_t)top_n)
+                     ? g_sjprof.num_flush_diags : (uint32_t)top_n;
+    for (i = 0; i < lim; i++) {
+      const SJProfFlushRecord *fr = &g_sjprof.flush_diags[i];
+      const char *rn = (fr->reason < SJ_PROF_FLUSH__MAX)
+                         ? sj_flush_reason_names[fr->reason] : "unknown";
+      lua_createtable(L, 0, 6);
+      lua_pushstring(L, rn); lua_setfield(L, -2, "reason");
+      lua_pushnumber(L, (double)fr->prev_traces); lua_setfield(L, -2, "prev_traces");
+      lua_pushnumber(L, (double)fr->mcode_bytes / 1024.0); lua_setfield(L, -2, "mcode_kb");
+      lua_pushnumber(L, (double)fr->total_slabs); lua_setfield(L, -2, "total_slabs");
+      lua_pushnumber(L, (double)fr->slabs_exitstub); lua_setfield(L, -2, "slabs_exitstub");
+      lua_pushnumber(L, (double)fr->slabs_pic_stub); lua_setfield(L, -2, "slabs_pic_stub");
+      lua_rawseti(L, -2, (int)(i + 1));
+    }
+  }
+  lua_setfield(L, -2, "flush_log");
 }
 
 /* ---- Lua Module API: starvejit.profiler.* ------------------------------- */
@@ -3140,6 +4879,8 @@ static int l_prof_start(lua_State *L)
   uint32_t max_events = SJ_PROF_DEFAULT_MAX_EVENTS;
   uint64_t min_zone_ns = 0;
   uint8_t ring = 0, zones = 1, vm = 1, frames = 1;
+  uint32_t alloc_bytes = SJ_PROF_DEFAULT_ALLOC_BYTES;
+  int alloc_bytes_explicit = 0;
   char label_buf[64];
   char fz_buf[64];
   const char *label = NULL;
@@ -3207,6 +4948,26 @@ static int l_prof_start(lua_State *L)
     if (!lua_isnil(L, -1)) frames = lua_toboolean(L, -1) ? 1 : 0;
     lua_pop(L, 1);
 
+    lua_getfield(L, 1, "alloc_bytes");
+    if (lua_isboolean(L, -1)) {
+      alloc_bytes_explicit = 1;
+      alloc_bytes = lua_toboolean(L, -1) ? SJ_PROF_DEFAULT_ALLOC_BYTES : 0u;
+    } else if (lua_isnumber(L, -1)) {
+      double v = lua_tonumber(L, -1);
+      if (isfinite(v)) {
+        alloc_bytes_explicit = 1;
+        if (v <= 0.0)
+          alloc_bytes = 0u;
+        else if (v < (double)SJ_PROF_MIN_ALLOC_BYTES)
+          alloc_bytes = SJ_PROF_MIN_ALLOC_BYTES;
+        else if (v > (double)SJ_PROF_MAX_ALLOC_BYTES)
+          alloc_bytes = SJ_PROF_MAX_ALLOC_BYTES;
+        else
+          alloc_bytes = (uint32_t)v;
+      }
+    }
+    lua_pop(L, 1);
+
     /* Copy string options BEFORE lua_pop so __index/GC cannot collect them! */
     lua_getfield(L, 1, "label");
     if (lua_isstring(L, -1)) {
@@ -3229,8 +4990,11 @@ static int l_prof_start(lua_State *L)
     lua_pop(L, 1);
   }
 
+  if (!alloc_bytes_explicit && !vm)
+    alloc_bytes = 0u;
+
   sj_start_internal(L, sample_us, sample_mode, max_events, min_zone_ns,
-                    ring, zones, vm, frames, label, frame_zone);
+                    ring, zones, vm, frames, alloc_bytes, label, frame_zone);
   lua_pushboolean(L, 1);
   return 1;
 }
@@ -3288,13 +5052,15 @@ static int l_prof_status(lua_State *L)
     }
   }
   global_State *g = G(L);
-  lua_createtable(L, 0, 14);
+  lua_createtable(L, 0, 16);
   lua_pushboolean(L, active); lua_setfield(L, -2, "active");
   lua_pushboolean(L, g_sjprof.has_data != 0); lua_setfield(L, -2, "has_data");
   lua_pushnumber(L, elapsed_ms); lua_setfield(L, -2, "elapsed_ms");
   lua_pushnumber(L, (double)events); lua_setfield(L, -2, "events");
   lua_pushnumber(L, (double)dropped); lua_setfield(L, -2, "dropped");
   lua_pushnumber(L, (double)g_sjprof.num_samples); lua_setfield(L, -2, "samples");
+  lua_pushnumber(L, (double)g_sjprof.num_alloc_samples); lua_setfield(L, -2, "alloc_samples");
+  lua_pushnumber(L, (double)g_sjprof.opt_alloc_bytes); lua_setfield(L, -2, "alloc_bytes");
   lua_pushnumber(L, (double)g_sjprof.num_frames); lua_setfield(L, -2, "frames");
   lua_pushnumber(L, (double)nthreads); lua_setfield(L, -2, "threads");
   lua_pushnumber(L, (double)g_sjprof.opt_sample_us); lua_setfield(L, -2, "sample_us");
@@ -3365,13 +5131,53 @@ static int l_prof_format_summary(lua_State *L)
            (double)g_sjprof.gc_start_bytes / 1024.0, (double)gc_end / 1024.0,
            (double)peak_bytes / 1024.0);
   luaL_addstring(&b, line);
+  if (g_sjprof.gc_minor_count > 0) {
+    snprintf(line, sizeof(line),
+             "    Minor GC internals: nursery_scan=%llu remset_scan=%llu(%.1fKB) promoted=%.1fKB(%llu) freed=%.1fKB(%llu)\n",
+             (unsigned long long)g_sjprof.gc_minor_nursery_scanned,
+             (unsigned long long)g_sjprof.gc_minor_remset_scanned,
+             (double)g_sjprof.gc_minor_remset_bytes / 1024.0,
+             (double)g_sjprof.gc_minor_promoted_bytes / 1024.0,
+             (unsigned long long)g_sjprof.gc_minor_promoted_objs,
+             (double)g_sjprof.gc_minor_freed_bytes / 1024.0,
+             (unsigned long long)g_sjprof.gc_minor_freed_objs);
+    luaL_addstring(&b, line);
+  }
   snprintf(line, sizeof(line),
-           "  JIT: compiles=%u(side=%u,%.2fms,max=%.2fms) aborts=%u flushes=%u evicts=%u exits=%llu active=%u\n",
+           "  JIT: compiles=%u(side=%u,%.2fms,max=%.2fms) aborts=%u flushes=%u evicts=%u(fail=%llu) exits=%llu active=%u\n",
            g_sjprof.jit_compiles, g_sjprof.jit_side_traces,
            (double)g_sjprof.jit_compile_wall_ns / 1e6, (double)g_sjprof.jit_compile_max_ns / 1e6,
            g_sjprof.jit_aborts, g_sjprof.jit_flushes, g_sjprof.jit_evicts,
+           (unsigned long long)g_sjprof.jit_evict_failures,
            (unsigned long long)g_sjprof.jit_total_exits, g_sjprof.jit_active_traces);
   luaL_addstring(&b, line);
+  if (g_sjprof.jit_rec_ok_count > 0 || g_sjprof.jit_rec_abort_count > 0 ||
+      g_sjprof.jit_pic_armed > 0 || g_sjprof.jit_pic_full_exits > 0) {
+    snprintf(line, sizeof(line),
+             "    JIT Rec: ok=%llu(%.2fms,work=%.2fms) abort=%llu(%.2fms,work=%.2fms,ir=%llu,snap=%llu,retry=%llu) PIC(arm=%llu,prom=%llu,full=%llu,miss=%llu)\n",
+             (unsigned long long)g_sjprof.jit_rec_ok_count,
+             (double)g_sjprof.jit_rec_ok_wall_ns / 1e6,
+             (double)g_sjprof.jit_rec_ok_work_ns / 1e6,
+             (unsigned long long)g_sjprof.jit_rec_abort_count,
+             (double)g_sjprof.jit_rec_abort_wall_ns / 1e6,
+             (double)g_sjprof.jit_rec_abort_work_ns / 1e6,
+             (unsigned long long)g_sjprof.jit_rec_abort_ir,
+             (unsigned long long)g_sjprof.jit_rec_abort_snap,
+             (unsigned long long)g_sjprof.jit_rec_retries,
+             (unsigned long long)g_sjprof.jit_pic_armed,
+             (unsigned long long)g_sjprof.jit_pic_promoted,
+             (unsigned long long)g_sjprof.jit_pic_full_exits,
+             (unsigned long long)g_sjprof.jit_pic_miss_exits);
+    luaL_addstring(&b, line);
+  }
+  if (g_sjprof.alloc_total_bytes > 0) {
+    snprintf(line, sizeof(line),
+             "  Alloc: %.1fKB sampled (%llu samples @ %uB/sample)\n",
+             (double)g_sjprof.alloc_total_bytes / 1024.0,
+             (unsigned long long)g_sjprof.alloc_total_samples,
+             g_sjprof.opt_alloc_bytes);
+    luaL_addstring(&b, line);
+  }
 
   /* Append top zones from main/all threads */
   uint32_t nthreads = __atomic_load_n(&g_sjprof.num_threads, __ATOMIC_ACQUIRE);

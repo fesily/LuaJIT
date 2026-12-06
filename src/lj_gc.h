@@ -126,6 +126,44 @@ LJ_FUNC void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz);
 LJ_FUNC void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size);
 LJ_FUNC void *lj_mem_grow(lua_State *L, void *p,
 			  MSize *szp, MSize lim, MSize esz);
+#ifdef STARVEJIT
+#ifndef _SJ_ALLOC_TYPES_DEFINED
+#define _SJ_ALLOC_TYPES_DEFINED
+enum {
+  SJ_PROF_ALLOC_OTHER    = 0,
+  SJ_PROF_ALLOC_TAB      = 1,
+  SJ_PROF_ALLOC_TAB_DATA = 2,
+  SJ_PROF_ALLOC_STR      = 3,
+  SJ_PROF_ALLOC_FUNC     = 4,
+  SJ_PROF_ALLOC_UPVAL    = 5,
+  SJ_PROF_ALLOC_UDATA    = 6,
+  SJ_PROF_ALLOC_THREAD   = 7,
+  SJ_PROF_ALLOC_PROTO    = 8,
+  SJ_PROF_ALLOC_BUF      = 9,
+  SJ_PROF_ALLOC_TRACE    = 10,
+  SJ_PROF_ALLOC_CDATA    = 11,
+  SJ_PROF_ALLOC__MAX     = 12
+};
+#endif
+LJ_FUNC void *lj_mem_realloc_t(lua_State *L, void *p, GCSize osz, GCSize nsz,
+			       uint8_t atype);
+LJ_FUNC void * LJ_FASTCALL lj_mem_newgco_t(lua_State *L, GCSize size,
+					  uint8_t atype);
+LJ_FUNC void *lj_mem_realloc_nosample(lua_State *L, void *p,
+				      GCSize osz, GCSize nsz);
+#define lj_mem_new_t(L, s, at)		lj_mem_realloc_t(L, NULL, 0, (s), (at))
+#define lj_mem_newvec_t(L, n, t, at)	((t *)lj_mem_new_t(L, (GCSize)((n)*sizeof(t)), (at)))
+#define lj_mem_newobj_t(L, t, at)	((t *)lj_mem_newgco_t(L, sizeof(t), (at)))
+#define lj_mem_newt_t(L, s, t, at)	((t *)lj_mem_new_t(L, (s), (at)))
+#else
+#define lj_mem_realloc_t(L, p, osz, nsz, at)	lj_mem_realloc(L, p, osz, nsz)
+#define lj_mem_newgco_t(L, size, at)		lj_mem_newgco(L, size)
+#define lj_mem_realloc_nosample(L, p, osz, nsz)	lj_mem_realloc(L, p, osz, nsz)
+#define lj_mem_new_t(L, s, at)			lj_mem_new(L, s)
+#define lj_mem_newvec_t(L, n, t, at)		lj_mem_newvec(L, n, t)
+#define lj_mem_newobj_t(L, t, at)		lj_mem_newobj(L, t)
+#define lj_mem_newt_t(L, s, t, at)		lj_mem_newt(L, s, t)
+#endif
 
 #define lj_mem_new(L, s)	lj_mem_realloc(L, NULL, 0, (s))
 

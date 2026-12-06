@@ -19,6 +19,9 @@
 #include "lj_trace.h"
 #endif
 #include "lj_profile.h"
+#if defined(STARVEJIT) && LJ_HASJIT
+#include "sj_profiler.h"
+#endif
 
 #include "luajit.h"
 
@@ -410,6 +413,10 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 #if LJ_HASJIT
     case 'l': case 'f':
       L2J(L)->prof_mode = m;
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+	sj_prof_set_flush_reason(L2J(L), SJ_PROF_FLUSH_PROFILE);
+#endif
       lj_trace_flushall(L);
       break;
 #endif
@@ -462,6 +469,8 @@ LUA_API void luaJIT_profile_stop(lua_State *L)
 #ifdef STARVEJIT
     if (G2J(g)->prof_mode) {
       G2J(g)->prof_mode = 0;
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+	sj_prof_set_flush_reason(G2J(g), SJ_PROF_FLUSH_PROFILE);
       lj_trace_flushall(L);
     }
 #else

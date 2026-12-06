@@ -15,6 +15,9 @@
 #include "lj_trace.h"
 #include "lj_dispatch.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include "sj_profiler.h"
+#endif
 #endif
 #if LJ_HASJIT || LJ_HASFFI
 #include "lj_vm.h"
@@ -342,6 +345,10 @@ fail:
   } else {
     J->mcmax = 0;  /* Switch to a new range after the flush. */
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_OS);
+#endif
   lj_trace_err(J, LJ_TRERR_MCODEAL);  /* Give up. OS probably ignores hints? */
   return NULL;
 }
@@ -358,7 +365,13 @@ static void *mcode_alloc(jit_State *J, size_t sz)
 #else
   void *p = mcode_alloc_at(0, sz, MCPROT_GEN);
 #endif
-  if (!p) lj_trace_err(J, LJ_TRERR_MCODEAL);
+  if (!p) {
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_OS);
+#endif
+    lj_trace_err(J, LJ_TRERR_MCODEAL);
+  }
   return p;
 }
 
@@ -584,6 +597,10 @@ void lj_mcode_limiterr(jit_State *J, size_t need)
         lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
       }
     }
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_FULL);
+#endif
     lj_trace_err(J, LJ_TRERR_MCODEAL);
   }
   mcode_allocarea(J);

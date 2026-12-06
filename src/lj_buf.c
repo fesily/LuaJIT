@@ -26,12 +26,12 @@ static void buf_grow(SBuf *sb, MSize sz)
   flag = sbufflag(sb);
   if ((flag & SBUF_FLAG_COW)) {  /* Copy-on-write semantics. */
     lj_assertG_(G(sbufL(sb)), sb->w == sb->e, "bad SBuf COW");
-    b = (char *)lj_mem_new(sbufL(sb), nsz);
+    b = (char *)lj_mem_new_t(sbufL(sb), nsz, SJ_PROF_ALLOC_BUF);
     setsbufflag(sb, flag & ~(GCSize)SBUF_FLAG_COW);
     setgcrefnull(sbufX(sb)->cowref);
     memcpy(b, sb->b, osz);
   } else {
-    b = (char *)lj_mem_realloc(sbufL(sb), sb->b, osz, nsz);
+    b = (char *)lj_mem_realloc_t(sbufL(sb), sb->b, osz, nsz, SJ_PROF_ALLOC_BUF);
   }
   if ((flag & SBUF_FLAG_EXT)) {
     sbufX(sb)->r = sbufX(sb)->r - sb->b + b;  /* Adjust read pointer, too. */

@@ -25,6 +25,7 @@
 #if defined(STARVEJIT) && LJ_HASJIT
 #include "lj_dispatch.h"
 #include "lj_ffrecord.h"
+#include "sj_profiler.h"
 #endif
 #include "lj_vm.h"
 #include "lj_strscan.h"
@@ -1121,6 +1122,8 @@ LUA_API int lua_setmetatable(lua_State *L, int idx)
       if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
       if (g->sj_ccall_depth > 0) g->sj_ccall_force_exit = 1;
     }
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason(G2J(g), SJ_PROF_FLUSH_BASEMT);
 #endif
     if (lj_trace_flushall(L))
       lj_err_caller(L, LJ_ERR_NOGCMM);
@@ -1191,8 +1194,11 @@ LUA_API const char *lua_setupvalue(lua_State *L, int idx, int n)
             if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
             if (g->sj_ccall_depth > 0) g->sj_ccall_force_exit = 1;
           }
-          if (G2J(g)->sizetrace > 0)
+          if (G2J(g)->sizetrace > 0) {
+            if (LJ_UNLIKELY(sj_prof_vm_flag))
+              sj_prof_set_flush_reason(G2J(g), SJ_PROF_FLUSH_SETUPVAL);
             lj_trace_flushall(L);  /* Defers safely via sj_ccall_need_flush if in ccall. */
+          }
         }
 #endif
       }

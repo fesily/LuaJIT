@@ -28,6 +28,7 @@
 #include "lj_trace.h"
 #if defined(STARVEJIT) && LJ_HASJIT
 #include "lj_ffrecord.h"
+#include "sj_profiler.h"
 #endif
 #include "lj_dispatch.h"
 #if LJ_HASPROFILE
@@ -270,6 +271,10 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
 #if LJ_HASJIT
   case LUAJIT_MODE_ENGINE:
     if ((mode & LUAJIT_MODE_FLUSH)) {
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+	sj_prof_set_flush_reason(G2J(g), SJ_PROF_FLUSH_USER);
+#endif
       lj_trace_flushall(L);
     } else {
       if (!(mode & LUAJIT_MODE_ON))
@@ -363,8 +368,11 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   lj_trace_abort(g);  /* Abort recording on any hook change. */
 #if defined(STARVEJIT) && LJ_HASJIT
   if ((mask & ~oldmask) != 0 &&
-      !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
+      !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0) {
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason(G2J(g), SJ_PROF_FLUSH_HOOK);
     lj_trace_flushall(L);
+  }
 #endif
   lj_dispatch_update(g, 0);
   return 1;

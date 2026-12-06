@@ -1721,7 +1721,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       ofsli = sizept; sizept += sizeli;
       ofsdbg = sizept; sizept += sizevar;
 
-      pt = (GCproto *)lj_mem_newgco(T.L, (MSize)sizept);
+      pt = (GCproto *)lj_mem_newgco_t(T.L, (MSize)sizept, SJ_PROF_ALLOC_PROTO);
       pt->gct = ~LJ_TPROTO;
       pt->sizept = (MSize)sizept;
       pt->numparams = p->numparams;
@@ -1756,7 +1756,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
 
       /* Copy extended constants if any. */
       if (T.nkext > 0) {
-        pt->kext = lj_mem_newvec(T.L, T.nkext, TValue);
+        pt->kext = lj_mem_newvec_t(T.L, T.nkext, TValue, SJ_PROF_ALLOC_PROTO);
         pt->sizekext = T.nkext;
         for (i = 0; i < T.nkext; i++) {
           pt->kext[i] = T.kext[i];
@@ -1802,7 +1802,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         if (p->raw_src_empty && p->source && body_len >= sizeof(size_t)) {
           size_t slen = p->source->len + 1;
           size_t total_len = 12 + sizeof(size_t) + slen + (body_len - sizeof(size_t));
-          pt->sj_luac51 = (uint8_t *)lj_mem_new(T.L, (MSize)total_len);
+          pt->sj_luac51 = (uint8_t *)lj_mem_new_t(T.L, (MSize)total_len, SJ_PROF_ALLOC_PROTO);
           pt->sj_luac51_len = (MSize)total_len;
           memcpy(pt->sj_luac51, R->raw_header, 12);
           memcpy(pt->sj_luac51 + 12, &slen, sizeof(size_t));
@@ -1812,7 +1812,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
                  R->data + p->raw_start + sizeof(size_t), body_len - sizeof(size_t));
         } else {
           size_t total_len = 12 + body_len;
-          pt->sj_luac51 = (uint8_t *)lj_mem_new(T.L, (MSize)total_len);
+          pt->sj_luac51 = (uint8_t *)lj_mem_new_t(T.L, (MSize)total_len, SJ_PROF_ALLOC_PROTO);
           pt->sj_luac51_len = (MSize)total_len;
           memcpy(pt->sj_luac51, R->raw_header, 12);
           memcpy(pt->sj_luac51 + 12, R->data + p->raw_start, body_len);

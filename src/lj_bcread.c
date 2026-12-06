@@ -349,7 +349,7 @@ GCproto *lj_bcread_proto(LexState *ls)
   ofsdbg = sizept; sizept += sizedbg;
 
   /* Allocate prototype object and initialize its fields. */
-  pt = (GCproto *)lj_mem_newgco(ls->L, (MSize)sizept);
+  pt = (GCproto *)lj_mem_newgco_t(ls->L, (MSize)sizept, SJ_PROF_ALLOC_PROTO);
   pt->gct = ~LJ_TPROTO;
   pt->numparams = (uint8_t)numparams;
   pt->framesize = (uint8_t)framesize;

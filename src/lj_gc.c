@@ -496,8 +496,63 @@ static void gc_sweepstr(global_State *g, GCRef *chain)
 
 /* -- Minor (generational) sweep helpers ---------------------------------- */
 
+#ifdef STARVEJIT
+static size_t sj_gc_obj_size(GCobj *o)
+{
+  int gct = o->gch.gct;
+  if (gct == ~LJ_TTAB) {
+    GCtab *t = gco2tab(o);
+    size_t sz = (LJ_MAX_COLOSIZE != 0 && t->colo)
+                  ? sizetabcolo((uint32_t)t->colo & 0x7fu) : sizeof(GCtab);
+    if (t->asize > 0 && (LJ_MAX_COLOSIZE == 0 || t->colo <= 0))
+      sz += (size_t)t->asize * sizeof(TValue);
+    if (t->hmask > 0)
+      sz += (size_t)(t->hmask + 1u) * sizeof(Node);
+    return sz;
+  } else if (gct == ~LJ_TFUNC) {
+    GCfunc *fn = gco2func(o);
+    return isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues)
+                         : sizeCfunc((MSize)fn->c.nupvalues);
+  } else if (gct == ~LJ_TSTR) {
+    return lj_str_size(gco2str(o)->len);
+  } else if (gct == ~LJ_TUDATA) {
+    return sizeudata(gco2ud(o));
+  } else if (gct == ~LJ_TUPVAL) {
+    return sizeof(GCupval);
+  } else if (gct == ~LJ_TTHREAD) {
+    lua_State *th = gco2th(o);
+    return sizeof(lua_State) + (size_t)th->stacksize * sizeof(TValue);
+  } else if (gct == ~LJ_TPROTO) {
+    GCproto *pt = gco2pt(o);
+    size_t sz = pt->sizept;
+    if (pt->kext) sz += (size_t)pt->sizekext * sizeof(TValue);
+    if (pt->sj_luac51) sz += (size_t)pt->sj_luac51_len;
+    return sz;
+  }
+#if LJ_HASJIT
+  else if (gct == ~LJ_TTRACE) {
+    GCtrace *T = gco2trace(o);
+    return ((sizeof(GCtrace) + 7u) & ~(size_t)7u) +
+           (size_t)(T->nins - T->nk) * sizeof(IRIns) +
+           (size_t)T->nsnap * sizeof(SnapShot) +
+           (size_t)T->nsnapmap * sizeof(SnapEntry);
+  }
+#endif
+#if LJ_HASFFI
+  else if (gct == ~LJ_TCDATA) {
+    return sizeof(GCcdata);
+  }
+#endif
+  return 0;
+}
+#endif
+
 /* Sweep open upvalues of a thread during minor GC. */
-static void gc_minor_sweep_uv(global_State *g, GCRef *p)
+static void gc_minor_sweep_uv(global_State *g, GCRef *p
+#ifdef STARVEJIT
+                              , SJProfMinorGCStats *pstats
+#endif
+                              )
 {
   GCobj *o;
   while ((o = gcref(*p)) != NULL) {
@@ -506,6 +561,13 @@ static void gc_minor_sweep_uv(global_State *g, GCRef *p)
     if (iswhite(o)) {
       setgcrefr(*p, o->gch.nextgc);
       lj_func_freeuv(g, gco2uv(o));
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(pstats != NULL)) {
+	pstats->nursery_scanned++;
+	pstats->freed_objs++;
+	pstats->freed_bytes += sizeof(GCupval);
+      }
+#endif
     } else {
       lj_assertG(isgray(o), "open upvalue turned black");
       p = &o->gch.nextgc;
@@ -514,17 +576,37 @@ static void gc_minor_sweep_uv(global_State *g, GCRef *p)
 }
 
 /* Sweep young objects in a GC list up to the old-gen boundary sentinel. */
-static void gc_minor_sweep(global_State *g, GCRef *p, GCobj *stop)
+static void gc_minor_sweep(global_State *g, GCRef *p, GCobj *stop
+#ifdef STARVEJIT
+                           , SJProfMinorGCStats *pstats
+#endif
+                           )
 {
   GCobj *o;
   while ((o = gcref(*p)) != stop) {
     if (iswhite(o) && !(o->gch.marked & LJ_GC_FIXED)) {
       if (o->gch.gct == ~LJ_TTHREAD)
-	gc_minor_sweep_uv(g, &gco2th(o)->openupval);
+	gc_minor_sweep_uv(g, &gco2th(o)->openupval
+#ifdef STARVEJIT
+			  , pstats
+#endif
+			  );
       setgcrefr(*p, o->gch.nextgc);
       if (o == gcref(g->gc.root))
 	setgcrefr(g->gc.root, o->gch.nextgc);
-      gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(pstats != NULL)) {
+	GCSize before = g->gc.total;
+	gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
+	pstats->nursery_scanned++;
+	pstats->freed_objs++;
+	if (before > g->gc.total)
+	  pstats->freed_bytes += (uint64_t)(before - g->gc.total);
+      } else
+#endif
+      {
+	gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
+      }
     } else {
       if (o->gch.gct == ~LJ_TCDATA) {
 	white2gray(o);
@@ -538,13 +620,24 @@ static void gc_minor_sweep(global_State *g, GCRef *p, GCobj *stop)
 		 (o->gch.gct == ~LJ_TTAB && isgray(o) &&
 		  (o->gch.marked & LJ_GC_WEAK)),
 		 "bad color on surviving young object");
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(pstats != NULL)) {
+	pstats->nursery_scanned++;
+	pstats->promoted_objs++;
+	pstats->promoted_bytes += (uint64_t)sj_gc_obj_size(o);
+      }
+#endif
       p = &o->gch.nextgc;
     }
   }
 }
 
 /* Sweep one dirty string hash chain during minor GC. */
-static void gc_minor_sweepstr(global_State *g, GCRef *chain)
+static void gc_minor_sweepstr(global_State *g, GCRef *chain
+#ifdef STARVEJIT
+                              , SJProfMinorGCStats *pstats
+#endif
+                              )
 {
   uintptr_t u = gcrefu(*chain);
   GCRef q;
@@ -553,12 +646,29 @@ static void gc_minor_sweepstr(global_State *g, GCRef *chain)
   setgcrefp(q, (u & ~(uintptr_t)1));
   while ((o = gcref(*p)) != NULL) {
     if (iswhite(o) && !(o->gch.marked & LJ_GC_FIXED)) {
+#ifdef STARVEJIT
+      size_t ssz = LJ_UNLIKELY(pstats != NULL) ? lj_str_size(gco2str(o)->len) : 0;
+#endif
       setgcrefr(*p, o->gch.nextgc);
       lj_str_free(g, gco2str(o));
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(pstats != NULL)) {
+	pstats->nursery_scanned++;
+	pstats->freed_objs++;
+	pstats->freed_bytes += (uint64_t)ssz;
+      }
+#endif
     } else {
       if (!isblack(o)) {
 	white2gray(o);
 	gray2black(o);
+#ifdef STARVEJIT
+	if (LJ_UNLIKELY(pstats != NULL)) {
+	  pstats->nursery_scanned++;
+	  pstats->promoted_objs++;
+	  pstats->promoted_bytes += (uint64_t)lj_str_size(gco2str(o)->len);
+	}
+#endif
       }
       p = &o->gch.nextgc;
     }
@@ -567,7 +677,11 @@ static void gc_minor_sweepstr(global_State *g, GCRef *chain)
 }
 
 /* Sweep only string hash buckets touched since the last GC. */
-static void gc_minor_sweepstr_all(global_State *g)
+static void gc_minor_sweepstr_all(global_State *g
+#ifdef STARVEJIT
+                                  , SJProfMinorGCStats *pstats
+#endif
+                                  )
 {
   if (g->gcgen.strdirty && g->str.mask != ~(MSize)0) {
     MSize w, nwords = (g->str.mask >> 5) + 1;
@@ -580,7 +694,13 @@ static void gc_minor_sweepstr_all(global_State *g)
 	do {
 	  uint32_t b = lj_ffs(bits);
 	  bits &= bits - 1;
+#ifdef STARVEJIT
+	  if (LJ_UNLIKELY(pstats != NULL))
+	    pstats->str_dirty_buckets++;
+	  gc_minor_sweepstr(g, &tab[(w << 5) + b], pstats);
+#else
 	  gc_minor_sweepstr(g, &tab[(w << 5) + b]);
+#endif
 	} while (bits);
       }
     }
@@ -817,10 +937,16 @@ static void gc_minor(lua_State *L)
 #ifdef STARVEJIT
   uint64_t sj_t0 = 0, sj_c0 = 0;
   size_t sj_b0 = 0;
+  SJProfMinorGCStats sj_mstats;
+  SJProfMinorGCStats *sj_mp = NULL;
   if (LJ_UNLIKELY(sj_prof_vm_flag)) {
+    memset(&sj_mstats, 0, sizeof(sj_mstats));
     sj_b0 = (size_t)g->gc.total;
     sj_t0 = sj_prof_gc_begin(g, SJ_PROF_GC_MINOR);
-    if (sj_t0) sj_c0 = sj_prof_fast_cpu_ns();
+    if (sj_t0) {
+      sj_c0 = sj_prof_fast_cpu_ns();
+      sj_mp = &sj_mstats;
+    }
   }
 #endif
 
@@ -844,6 +970,9 @@ static void gc_minor(lua_State *L)
   /* 2. Traverse all live old threads (mainthread, vmthread, old coroutines). */
   for (o = gcref(g->gcgen.oldthreads); o != NULL; o = gcref(o->gch.gclist)) {
     lj_assertG(o->gch.gct == ~LJ_TTHREAD && isgray(o), "bad old thread");
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_mp != NULL)) sj_mp->oldthreads_scanned++;
+#endif
     gc_traverse_thread(g, gco2th(o));
   }
 
@@ -853,10 +982,19 @@ static void gc_minor(lua_State *L)
     setgcrefnull(g->gc.grayagain);
     while (ga != NULL) {
       GCobj *next = gcref(ga->gch.gclist);
+      GCtab *gt = gco2tab(ga);
       lj_assertG(isgray(ga) && ga->gch.gct == ~LJ_TTAB,
 		 "unexpected object on grayagain in minor GC");
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_mp != NULL)) {
+	sj_mp->remset_scanned++;
+	sj_mp->remset_bytes += (uint64_t)(sizeof(GCtab) +
+	  sizeof(TValue) * gt->asize +
+	  (gt->hmask ? sizeof(Node) * (gt->hmask + 1u) : 0u));
+      }
+#endif
       gray2black(ga);
-      if (gc_traverse_tab(g, gco2tab(ga)) > 0)
+      if (gc_traverse_tab(g, gt) > 0)
 	black2gray(ga);  /* Became weak -> linked onto g->gc.weak. */
       ga = next;
     }
@@ -869,6 +1007,9 @@ static void gc_minor(lua_State *L)
     while (ow != NULL) {
       GCobj *next = gcref(ow->gch.gclist);
       lj_assertG(ow->gch.gct == ~LJ_TTAB && isgray(ow), "bad old weak table");
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_mp != NULL)) sj_mp->oldweak_scanned++;
+#endif
       gray2black(ow);
       if (gc_traverse_tab(g, gco2tab(ow)) > 0)
 	black2gray(ow);  /* Still weak -> linked onto g->gc.weak. */
@@ -926,6 +1067,15 @@ static void gc_minor(lua_State *L)
   lj_buf_shrink(L, &g->tmpbuf);
 
   /* 10. Sweep ONLY the young generation! */
+#ifdef STARVEJIT
+  gc_minor_sweepstr_all(g, sj_mp);
+  for (o = gcref(g->gcgen.oldthreads); o != NULL; o = gcref(o->gch.gclist))
+    gc_minor_sweep_uv(g, &gco2th(o)->openupval, sj_mp);
+  gc_minor_sweep(g, &g->gc.root, gcref(g->gcgen.oldroot), sj_mp);
+  setgcrefr(g->gcgen.oldroot, g->gc.root);
+  gc_minor_sweep(g, &mainthread(g)->nextgc, gcref(g->gcgen.oldudata), sj_mp);
+  setgcrefr(g->gcgen.oldudata, mainthread(g)->nextgc);
+#else
   gc_minor_sweepstr_all(g);
   for (o = gcref(g->gcgen.oldthreads); o != NULL; o = gcref(o->gch.gclist))
     gc_minor_sweep_uv(g, &gco2th(o)->openupval);
@@ -933,6 +1083,7 @@ static void gc_minor(lua_State *L)
   setgcrefr(g->gcgen.oldroot, g->gc.root);
   gc_minor_sweep(g, &mainthread(g)->nextgc, gcref(g->gcgen.oldudata));
   setgcrefr(g->gcgen.oldudata, mainthread(g)->nextgc);
+#endif
 
   if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
     lj_str_resize(L, g->str.mask >> 1);
@@ -947,7 +1098,7 @@ static void gc_minor(lua_State *L)
   }
 #ifdef STARVEJIT
   if (LJ_UNLIKELY(sj_t0))
-    sj_prof_gc_end(g, SJ_PROF_GC_MINOR, sj_t0, sj_c0, sj_b0);
+    sj_prof_gc_minor_end(g, sj_t0, sj_c0, sj_b0, sj_mp);
 #endif
 }
 
@@ -1328,6 +1479,66 @@ void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 
 /* -- Allocator ----------------------------------------------------------- */
 
+#ifdef STARVEJIT
+static LJ_AINLINE void *mem_realloc_core(lua_State *L, void *p,
+                                         GCSize osz, GCSize nsz,
+                                         uint8_t atype, int do_sample)
+{
+  global_State *g = G(L);
+  lj_assertG((osz == 0) == (p == NULL), "realloc API violation");
+  p = g->allocf(g->allocd, p, osz, nsz);
+  if (p == NULL && nsz > 0)
+    lj_err_mem(L);
+  lj_assertG((nsz == 0) == (p == NULL), "allocf API violation");
+  lj_assertG(checkptrGC(p),
+	     "allocated memory address %p outside required range", p);
+  g->gc.total = (g->gc.total - osz) + nsz;
+  if (do_sample && LJ_UNLIKELY(sj_prof_alloc_flag)) {
+    if (nsz > osz)
+      sj_prof_on_alloc(L, (size_t)(nsz - osz), atype);
+  }
+  return p;
+}
+
+void *lj_mem_realloc_t(lua_State *L, void *p, GCSize osz, GCSize nsz,
+                       uint8_t atype)
+{
+  return mem_realloc_core(L, p, osz, nsz, atype, 1);
+}
+
+void *lj_mem_realloc_nosample(lua_State *L, void *p, GCSize osz, GCSize nsz)
+{
+  return mem_realloc_core(L, p, osz, nsz, SJ_PROF_ALLOC_OTHER, 0);
+}
+
+/* Call pluggable memory allocator to allocate or resize a fragment. */
+void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
+{
+  return mem_realloc_core(L, p, osz, nsz, SJ_PROF_ALLOC_OTHER, 1);
+}
+
+void * LJ_FASTCALL lj_mem_newgco_t(lua_State *L, GCSize size, uint8_t atype)
+{
+  global_State *g = G(L);
+  GCobj *o = (GCobj *)g->allocf(g->allocd, NULL, 0, size);
+  if (o == NULL)
+    lj_err_mem(L);
+  lj_assertG(checkptrGC(o),
+	     "allocated memory address %p outside required range", o);
+  g->gc.total += size;
+  setgcrefr(o->gch.nextgc, g->gc.root);
+  setgcref(g->gc.root, o);
+  newwhite(g, o);
+  sj_prof_on_alloc(L, (size_t)size, atype);
+  return o;
+}
+
+/* Allocate new GC object and link it to the root set. */
+void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
+{
+  return lj_mem_newgco_t(L, size, SJ_PROF_ALLOC_OTHER);
+}
+#else
 /* Call pluggable memory allocator to allocate or resize a fragment. */
 void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
 {
@@ -1358,6 +1569,7 @@ void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
   newwhite(g, o);
   return o;
 }
+#endif
 
 /* Resize growable vector. */
 void *lj_mem_grow(lua_State *L, void *p, MSize *szp, MSize lim, MSize esz)

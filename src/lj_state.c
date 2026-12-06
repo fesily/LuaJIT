@@ -68,11 +68,14 @@ static void resizestack(lua_State *L, MSize n)
   TValue *st, *oldst = tvref(L->stack);
   ptrdiff_t delta;
   MSize oldsize = L->stacksize;
+#ifdef STARVEJIT
+  MSize origsize = oldsize;
+#endif
   MSize realsize = n + 1 + LJ_STACK_EXTRA;
   GCobj *up;
   lj_assertL((MSize)(tvref(L->maxstack)-oldst) == L->stacksize-LJ_STACK_EXTRA-1,
 	     "inconsistent stack size");
-  st = (TValue *)lj_mem_realloc(L, tvref(L->stack),
+  st = (TValue *)lj_mem_realloc_nosample(L, tvref(L->stack),
 				(MSize)(oldsize*sizeof(TValue)),
 				(MSize)(realsize*sizeof(TValue)));
   setmref(L->stack, st);
@@ -87,6 +90,11 @@ static void resizestack(lua_State *L, MSize n)
   L->top = (TValue *)((char *)L->top + delta);
   for (up = gcref(L->openupval); up != NULL; up = gcnext(up))
     setmref(gco2uv(up)->v, (TValue *)((char *)uvval(gco2uv(up)) + delta));
+#ifdef STARVEJIT
+  if (realsize > origsize)
+    sj_prof_on_alloc(L, (size_t)(realsize - origsize) * sizeof(TValue),
+                     SJ_PROF_ALLOC_THREAD);
+#endif
 }
 
 /* Relimit stack after error, in case the limit was overdrawn. */
@@ -175,7 +183,7 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
 /* Allocate basic stack for new state. */
 static void stack_init(lua_State *L1, lua_State *L)
 {
-  TValue *stend, *st = lj_mem_newvec(L, LJ_STACK_START+LJ_STACK_EXTRA, TValue);
+  TValue *stend, *st = lj_mem_newvec_t(L, LJ_STACK_START+LJ_STACK_EXTRA, TValue, SJ_PROF_ALLOC_THREAD);
   setmref(L1->stack, st);
   L1->stacksize = LJ_STACK_START + LJ_STACK_EXTRA;
   stend = st + L1->stacksize;
@@ -379,7 +387,7 @@ LUA_API void lua_close(lua_State *L)
 
 lua_State *lj_state_new(lua_State *L)
 {
-  lua_State *L1 = lj_mem_newobj(L, lua_State);
+  lua_State *L1 = lj_mem_newobj_t(L, lua_State, SJ_PROF_ALLOC_THREAD);
   L1->gct = ~LJ_TTHREAD;
   L1->dummy_ffid = FF_C;
   L1->status = LUA_OK;

@@ -144,7 +144,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
     g->gcgen.strdirty_words = newwords;
   }
 
-  newtab = lj_mem_newvec(L, newmask+1, GCRef);
+  newtab = lj_mem_newvec_t(L, newmask+1, GCRef, SJ_PROF_ALLOC_STR);
   memset(newtab, 0, (newmask+1)*sizeof(GCRef));
   memset(g->gcgen.strdirty, 0, newwords * sizeof(uint32_t));
 
@@ -313,7 +313,7 @@ static StrID sj_lua51_strhash(const char *str, MSize len)
 static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
 			   StrHash hash, int hashalg)
 {
-  GCstr *s = lj_mem_newt(L, lj_str_size(len), GCstr);
+  GCstr *s = lj_mem_newt_t(L, lj_str_size(len), GCstr, SJ_PROF_ALLOC_STR);
   global_State *g = G(L);
   uintptr_t u;
   newwhite(g, s);

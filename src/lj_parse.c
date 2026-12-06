@@ -1698,7 +1698,7 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   pt->sj_luac51 = NULL;
   pt->sj_luac51_len = 0;
   if (fs->nkext > 0) {
-    pt->kext = lj_mem_newvec(fs->L, fs->nkext, TValue);
+    pt->kext = lj_mem_newvec_t(fs->L, fs->nkext, TValue, SJ_PROF_ALLOC_PROTO);
     pt->sizekext = fs->nkext;
     for (i = 0; i < fs->nkext; i++)
       setnilV(&pt->kext[i]);
@@ -1970,7 +1970,7 @@ static GCproto *fs_finish(LexState *ls)
   ofsdbg = sizept; sizept += fs_prep_var(ls, fs, &ofsvar);
 
   /* Allocate prototype and initialize its fields. */
-  pt = (GCproto *)lj_mem_newgco(L, (MSize)sizept);
+  pt = (GCproto *)lj_mem_newgco_t(L, (MSize)sizept, SJ_PROF_ALLOC_PROTO);
   pt->gct = ~LJ_TPROTO;
   pt->sizept = (MSize)sizept;
   pt->trace = 0;
