@@ -20,6 +20,9 @@
 #include "lj_strfmt.h"
 #if LJ_HASJIT
 #include "lj_jit.h"
+#ifdef STARVEJIT
+#include "lj_ffrecord.h"
+#endif
 #endif
 
 /* -- Frames -------------------------------------------------------------- */
@@ -503,6 +506,14 @@ void lj_debug_pushloc(lua_State *L, GCproto *pt, BCPos pc)
 LUA_API const char *lua_getlocal(lua_State *L, const lua_Debug *ar, int n)
 {
   const char *name = NULL;
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (ar && LJ_UNLIKELY(G(L)->sj_recording_ccall || G(L)->sj_in_jit_ccall)) {
+    global_State *g = G(L);
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+    if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
+    if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+  }
+#endif
   if (ar) {
     TValue *o = debug_localname(L, ar, &name, (BCReg)n);
     if (name) {
@@ -523,6 +534,14 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
 {
   const char *name = NULL;
   TValue *o = debug_localname(L, ar, &name, (BCReg)n);
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(G(L)->sj_recording_ccall || G(L)->sj_in_jit_ccall)) {
+    global_State *g = G(L);
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+    if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
+    if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+  }
+#endif
   if (name)
     copyTV(L, o, L->top-1);
   L->top--;
@@ -688,6 +707,14 @@ LUA_API int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar)
 LUA_API int lua_getstack(lua_State *L, int level, lua_Debug *ar)
 {
   int size;
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(G(L)->sj_recording_ccall || G(L)->sj_in_jit_ccall)) {
+    global_State *g = G(L);
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+    if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
+    if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+  }
+#endif
 #ifdef STARVEJIT
   int is_tail = 0;
   cTValue *frame = lj_debug_frame_ex(L, level, &size, &is_tail);

@@ -693,11 +693,14 @@ typedef struct global_State {
   uint8_t sj_in_jit_ccall;        /* Currently inside sj_jit_ccall() at runtime. */
   uint8_t sj_ccall_depth;         /* Active sj_jit_ccall frames on C stack (blocks re-entry). */
   uint8_t sj_ccall_force_exit;    /* Runtime C call re-entered/grew stack; force exit. */
+  uint8_t sj_ccall_need_flush;    /* Deferred lj_trace_flushall requested during sj_jit_ccall. */
   uint8_t sj_ccall_poly_flag;     /* Pending post-call result copy in lj_trace_exit. */
   uint8_t sj_ccall_poly_cbase;    /* Destination caller slot for poly exit copy. */
   uint8_t sj_ccall_poly_multres;  /* Whether to set L->top = L->base + cbase + nwant. */
   uint32_t sj_ccall_poly_nwant;   /* Number of results to copy in lj_trace_exit. */
+  uint32_t sj_ccall_grow_need;    /* Stack headroom needed after -1 exit in lj_trace_exit. */
   GCfunc *sj_active_ccall_fn;     /* Active C function being recorded or executed. */
+  GCRef sj_active_ccall_L;        /* Active lua_State executing sj_jit_ccall. */
   GCSize sj_saved_gc_threshold;   /* Saved g->gc.threshold during sj_jit_ccall. */
   TValue *sj_saved_stack;         /* Saved tvref(L->stack) before fn->c.f(L). */
   ptrdiff_t sj_saved_base_ofs;    /* Saved (L->base - stack) offset. */

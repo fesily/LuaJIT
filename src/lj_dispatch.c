@@ -354,16 +354,15 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0)) {
     sj_ccall_blacklist(L, g->sj_active_ccall_fn);
     if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
-    if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+    if (g->sj_ccall_depth > 0) g->sj_ccall_force_exit = 1;
   }
 #endif
   lj_trace_abort(g);  /* Abort recording on any hook change. */
 #if defined(STARVEJIT) && LJ_HASJIT
   if ((mask & ~oldmask) != 0 &&
-      !g->sj_in_jit_ccall &&
       !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
     lj_trace_flushall(L);
 #endif

@@ -258,6 +258,13 @@ unpatch:
 /* Flush a trace. Only root traces are considered. */
 void lj_trace_flush(jit_State *J, TraceNo traceno)
 {
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0)) {
+    J2G(J)->sj_ccall_force_exit = 1;
+    J2G(J)->sj_ccall_need_flush = 1;
+    return;
+  }
+#endif
   if (traceno > 0 && traceno < J->sizetrace) {
     GCtrace *T = traceref(J, traceno);
     if (T && T->root == 0)
@@ -279,6 +286,13 @@ int lj_trace_flushall(lua_State *L)
   ptrdiff_t i;
   if ((J2G(J)->hookmask & HOOK_GC))
     return 1;
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0)) {
+    J2G(J)->sj_ccall_force_exit = 1;
+    J2G(J)->sj_ccall_need_flush = 1;
+    return 0;
+  }
+#endif
   for (i = (ptrdiff_t)J->sizetrace-1; i > 0; i--) {
     GCtrace *T = traceref(J, i);
     if (T) {
@@ -938,6 +952,11 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   if (errcode) {
 #ifdef STARVEJIT
     G(L)->sj_ccall_poly_flag = 0;
+    G(L)->sj_ccall_grow_need = 0;
+    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush)) {
+      G(L)->sj_ccall_need_flush = 0;
+      lj_trace_flushall(L);
+    }
 #endif
     return -errcode;  /* Return negated error code. */
   }
@@ -947,6 +966,14 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
 #ifdef STARVEJIT
   {
     int sj_was_poly = 0;
+    if (LJ_UNLIKELY(G(L)->sj_ccall_grow_need)) {
+      MSize need = (MSize)G(L)->sj_ccall_grow_need;
+      G(L)->sj_ccall_grow_need = 0;
+      sj_was_poly = 1;
+      if (L->base + need >= tvref(L->maxstack) &&
+          L->stacksize + need < LUAI_MAXSTACK)
+        lj_state_growstack(L, need);
+    }
     if (LJ_UNLIKELY(G(L)->sj_ccall_poly_flag)) {
       global_State *g = G(L);
       uint32_t nw = g->sj_ccall_poly_nwant;
@@ -959,16 +986,24 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
       g->sj_ccall_poly_multres = 0;
       sj_was_poly = 1;
       if (LJ_UNLIKELY(L->base + cb + nw >= tvref(L->maxstack))) {
-        L->top = L->base + cb;
+        if (is_m || L->top < L->base + cb)
+          L->top = L->base + cb;
         lj_state_growstack(L, (MSize)(cb + nw + 8));
       }
       if (ctab) {
         TValue *src = tvref(ctab->array);
-        for (i = 0; i < nw; i++)
+        for (i = 0; i < nw; i++) {
           copyTV(L, L->base + cb + i, &src[i]);
+          setnilV(&src[i]);
+        }
       }
       if (is_m)
         L->top = L->base + cb + nw;
+    }
+    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush)) {
+      G(L)->sj_ccall_need_flush = 0;
+      sj_was_poly = 1;
+      lj_trace_flushall(L);
     }
 #endif
 

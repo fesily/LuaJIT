@@ -24,6 +24,11 @@
 #include "lj_parse.h"
 #ifdef STARVEJIT
 #include "sj_luac51.h"
+#if LJ_HASJIT
+#include "lj_dispatch.h"
+#include "lj_jit.h"
+#include "lj_ffrecord.h"
+#endif
 #endif
 
 /* -- Load Lua source code and bytecode ----------------------------------- */
@@ -67,6 +72,32 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
 {
   LexState ls;
   int status;
+#if defined(STARVEJIT) && LJ_HASJIT
+  global_State *g = G(L);
+  int sj_in = 0;
+  int32_t sj_vmstate = 0;
+  uint32_t sj_jflags = 0;
+  lua_State *sj_saved_L = NULL;
+  if (LJ_UNLIKELY(g->sj_recording_ccall)) {
+    g->sj_ccall_reentered = 1;
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+  }
+  if (LJ_UNLIKELY(g->sj_in_jit_ccall)) {
+    jit_State *J = G2J(g);
+    sj_in = 1;
+    sj_vmstate = g->vmstate;
+    sj_jflags = J->flags;
+    sj_saved_L = gcref(g->sj_active_ccall_L)
+                   ? gco2th(gcref(g->sj_active_ccall_L))
+                   : gco2th(gcref(g->cur_L));
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+    g->sj_ccall_force_exit = 1;
+    g->sj_in_jit_ccall = 0;
+    setvmstate(g, INTERP);
+    setmref(g->jit_base, NULL);
+    J->flags &= ~JIT_F_ON;
+  }
+#endif
   ls.rfunc = reader;
   ls.rdata = data;
   ls.chunkarg = chunkname ? chunkname : "?";
@@ -74,6 +105,16 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
   lj_buf_init(L, &ls.sb);
   status = lj_vm_cpcall(L, NULL, &ls, cpparser);
   lj_lex_cleanup(L, &ls);
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(sj_in)) {
+    jit_State *J = G2J(g);
+    g->vmstate = sj_vmstate;
+    setgcref(g->cur_L, obj2gco(sj_saved_L));
+    setmref(g->jit_base, tvref(sj_saved_L->stack) + g->sj_saved_jit_base_ofs);
+    J->flags = sj_jflags;
+    g->sj_in_jit_ccall = 1;
+  }
+#endif
   lj_gc_check(L);
   return status;
 }

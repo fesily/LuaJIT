@@ -42,6 +42,7 @@ typedef struct SJCCallReenterState {
   MRef jit_base;
   uint32_t jit_flags;
   uint8_t prev_in_ccall;
+  lua_State *saved_L;
 } SJCCallReenterState;
 
 static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
@@ -59,6 +60,9 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
     st->jit_base = g->jit_base;
     st->jit_flags = J->flags;
     st->prev_in_ccall = g->sj_in_jit_ccall;
+    st->saved_L = gcref(g->sj_active_ccall_L)
+                    ? gco2th(gcref(g->sj_active_ccall_L))
+                    : gco2th(gcref(g->cur_L));
     sj_ccall_blacklist(L, g->sj_active_ccall_fn);
     g->sj_ccall_force_exit = 1;
     g->sj_in_jit_ccall = 0;
@@ -74,7 +78,11 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
     global_State *g = G(L);
     jit_State *J = G2J(g);
     g->vmstate = st->vmstate;
-    g->jit_base = st->jit_base;
+    /* Restore outer cur_L (lj_vm_resume overwrites cur_L with the coroutine)
+    ** and relocate jit_base against saved_L->stack in case re-entry grew it.
+    */
+    setgcref(g->cur_L, obj2gco(st->saved_L));
+    setmref(g->jit_base, tvref(st->saved_L->stack) + g->sj_saved_jit_base_ofs);
     J->flags = st->jit_flags;
     g->sj_in_jit_ccall = st->prev_in_ccall;
   }
@@ -1107,6 +1115,13 @@ LUA_API int lua_setmetatable(lua_State *L, int idx)
       lj_gc_objbarrier(L, udataV(o), mt);
   } else {
     /* Flush cache, since traces specialize to basemt. But not during __gc. */
+#if defined(STARVEJIT) && LJ_HASJIT
+    if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0)) {
+      sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+      if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
+      if (g->sj_ccall_depth > 0) g->sj_ccall_force_exit = 1;
+    }
+#endif
     if (lj_trace_flushall(L))
       lj_err_caller(L, LJ_ERR_NOGCMM);
     o = index2adr(L, idx);  /* Stack may have been reallocated. */
@@ -1171,13 +1186,13 @@ LUA_API const char *lua_setupvalue(lua_State *L, int idx, int n)
 #if LJ_HASJIT
         {
           global_State *g = G(L);
-          if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+          if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0)) {
             sj_ccall_blacklist(L, g->sj_active_ccall_fn);
             if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
-            if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+            if (g->sj_ccall_depth > 0) g->sj_ccall_force_exit = 1;
           }
-          if (!g->sj_in_jit_ccall && G2J(g)->sizetrace > 0)
-            lj_trace_flushall(L);
+          if (G2J(g)->sizetrace > 0)
+            lj_trace_flushall(L);  /* Defers safely via sj_ccall_need_flush if in ccall. */
         }
 #endif
       }
@@ -1353,10 +1368,24 @@ LUA_API int lua_yield(lua_State *L, int nresults)
 
 LUA_API int lua_resume(lua_State *L, int nargs)
 {
-  if (L->cframe == NULL && L->status <= LUA_YIELD)
+  if (L->cframe == NULL && L->status <= LUA_YIELD) {
+#if defined(STARVEJIT) && LJ_HASJIT
+    global_State *g = G(L);
+    if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+      SJCCallReenterState sj_st;
+      int status;
+      sj_ccall_reenter_begin(L, &sj_st);
+      status = lj_vm_resume(L,
+        L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
+        0, 0);
+      sj_ccall_reenter_end(L, &sj_st);
+      return status;
+    }
+#endif
     return lj_vm_resume(L,
       L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
       0, 0);
+  }
   L->top = L->base;
   setstrV(L, L->top, lj_err_str(L, LJ_ERR_COSUSP));
   incr_top(L);
@@ -1370,13 +1399,13 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
   global_State *g = G(L);
   int res = 0;
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0)) {
     if (what == LUA_GCSTOP || what == LUA_GCRESTART ||
         what == LUA_GCCOLLECT || what == LUA_GCSTEP) {
       sj_ccall_blacklist(L, g->sj_active_ccall_fn);
       if (g->sj_recording_ccall)
         g->sj_ccall_reentered = 1;
-      if (g->sj_in_jit_ccall) {
+      if (g->sj_ccall_depth > 0) {
         g->sj_ccall_force_exit = 1;
         if (what == LUA_GCSTOP) {
           g->sj_saved_gc_threshold = LJ_MAX_MEM;
