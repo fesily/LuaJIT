@@ -136,6 +136,9 @@ typedef struct FuncScope {
 #define VSTACK_GOTO		0x02	/* Pending goto. */
 #define VSTACK_LABEL		0x04	/* Label. */
 #define VSTACK_CONST		0x08	/* Constant variable. */
+#ifdef STARVEJIT
+#define VSTACK_SELF_FN		0x10	/* local function f() being parsed. */
+#endif
 
 /* Per-function state. */
 typedef struct FuncState {
@@ -1670,7 +1673,12 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt)
     else if ((vstack[vidx].info & VSTACK_VAR_RW))
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL;
     else
+#ifdef STARVEJIT
+      uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE |
+              ((vstack[vidx].info & VSTACK_SELF_FN) ? 0 : PROTO_UV_PRECLOSE);
+#else
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE;
+#endif
   }
 }
 
@@ -2890,12 +2898,19 @@ static void parse_local(LexState *ls, int vinfo)
     ExpDesc v, b;
     FuncState *fs = ls->fs;
     MSize vidx = var_new(ls, 0, lex_str(ls));
+#ifdef STARVEJIT
+    ls->vstack[vidx].info = (uint8_t)(vinfo | VSTACK_SELF_FN);
+#else
     ls->vstack[vidx].info = (uint8_t)vinfo;
+#endif
     expr_init(&v, VLOCAL, fs->freereg);
     v.u.s.aux = fs->varmap[fs->freereg];
     bcreg_reserve(fs, 1);
     var_add(ls, 1);
     parse_body(ls, &b, 0, ls->linenumber);
+#ifdef STARVEJIT
+    ls->vstack[vidx].info &= (uint8_t)~VSTACK_SELF_FN;
+#endif
     /* bcemit_store(fs, &v, &b) without setting VSTACK_VAR_RW. */
     expr_free(fs, &b);
     expr_toreg(fs, &b, v.u.s.info);

@@ -621,18 +621,65 @@ static void add_value(MatchState *ms, luaL_Buffer *b,
 
 LJLIB_CF(string_gsub)
 {
-  size_t srcl;
+  size_t srcl, patl;
   const char *src = luaL_checklstring(L, 1, &srcl);
-  const char *p = luaL_checkstring(L, 2);
+  const char *p = luaL_checklstring(L, 2, &patl);
   int  tr = lua_type(L, 3);
   int max_s = luaL_optint(L, 4, (int)(srcl+1));
-  int anchor = (*p == '^') ? (p++, 1) : 0;
+  int anchor;
   int n = 0;
   MatchState ms;
   luaL_Buffer b;
   if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
 	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
     lj_err_arg(L, 3, LJ_ERR_NOSFT);
+#ifdef STARVEJIT
+  /* Fast path for 1-byte literal patterns (e.g. '\\', '"', '\n', '%.' etc.). */
+  {
+    int lit = -1;
+    if (patl == 1 && p[0] != '\0' && !strchr("^$()%.[]*+-?", p[0])) {
+      lit = (unsigned char)p[0];
+    } else if (patl == 2 && p[0] == '%' && p[1] != '\0' && !lj_char_isalnum(uchar(p[1]))) {
+      lit = (unsigned char)p[1];
+    }
+    if (lit >= 0) {
+      const char *hit = (max_s > 0 && srcl > 0)
+			  ? (const char *)memchr(src, lit, srcl)
+			  : NULL;
+      if (hit == NULL) {
+	/* Zero matches: return original string without allocating a buffer. */
+	lua_pushvalue(L, 1);
+	lua_pushinteger(L, 0);
+	return 2;
+      }
+      if (tr == LUA_TSTRING || tr == LUA_TNUMBER) {
+	size_t repll;
+	const char *repl = lua_tolstring(L, 3, &repll);
+	if (memchr(repl, L_ESC, repll) == NULL) {
+	  const char *cur = src;
+	  const char *end = src + srcl;
+	  luaL_buffinit(L, &b);
+	  while (hit != NULL && n < max_s) {
+	    if (hit > cur)
+	      luaL_addlstring(&b, cur, (size_t)(hit - cur));
+	    if (repll > 0)
+	      luaL_addlstring(&b, repl, repll);
+	    n++;
+	    cur = hit + 1;
+	    if (cur >= end || n >= max_s) break;
+	    hit = (const char *)memchr(cur, lit, (size_t)(end - cur));
+	  }
+	  if (cur < end)
+	    luaL_addlstring(&b, cur, (size_t)(end - cur));
+	  luaL_pushresult(&b);
+	  lua_pushinteger(L, n);
+	  return 2;
+	}
+      }
+    }
+  }
+#endif
+  anchor = (*p == '^') ? (p++, 1) : 0;
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.src_init = src;

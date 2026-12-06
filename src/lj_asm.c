@@ -136,7 +136,7 @@ typedef struct ASMState {
    (o) == IR_FLOAD || (o) == IR_XLOAD || (o) == IR_SLOAD || (o) == IR_VLOAD)
 
 /* Sparse limit checks using a red zone before the actual limit. */
-#define MCLIM_REDZONE	64
+#define MCLIM_REDZONE	128
 
 static LJ_NORET LJ_NOINLINE void asm_mclimit(ASMState *as)
 {
@@ -1910,7 +1910,13 @@ static void asm_ir(ASMState *as, IRIns *ir)
   case IR_CALLA:
     as->gcsteps++;
     /* fallthrough */
-  case IR_CALLN: case IR_CALLL: case IR_CALLS: asm_call(as, ir); break;
+  case IR_CALLN: case IR_CALLL: case IR_CALLS:
+#ifdef STARVEJIT
+    if (ir->o == IR_CALLS && ir->op2 == IRCALL_sj_jit_ccall)
+      as->gcsteps++;
+#endif
+    asm_call(as, ir);
+    break;
   case IR_CALLXS: asm_callx(as, ir); break;
   case IR_CARG: break;
 

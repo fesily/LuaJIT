@@ -18,11 +18,15 @@
 #include "lj_buf.h"
 #include "lj_str.h"
 #include "lj_tab.h"
+#include "lj_func.h"
 #include "lj_ir.h"
 #include "lj_jit.h"
 #include "lj_ircall.h"
 #include "lj_iropt.h"
 #include "lj_trace.h"
+#ifdef STARVEJIT
+#include "lj_ffrecord.h"
+#endif
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #include "lj_cdata.h"

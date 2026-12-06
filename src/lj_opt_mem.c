@@ -72,6 +72,20 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
   return aa_escape(J, taba, tabb);
 }
 
+#ifdef STARVEJIT
+/* Return ref of most recent sj_jit_ccall above lim, or lim if none. */
+static IRRef sj_last_ccall(jit_State *J, IRRef lim)
+{
+  IRRef ref = J->chain[IR_CALLS];
+  while (ref > lim) {
+    if (IR(ref)->op2 == IRCALL_sj_jit_ccall)
+      return ref;
+    ref = IR(ref)->prev;
+  }
+  return lim;
+}
+#endif
+
 /* Check whether there's no aliasing table.clear (or table reasize). */
 static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
@@ -82,6 +96,8 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 	(ta == calls->op1 || aa_table(J, ta, calls->op1) != ALIAS_NO))
       return 0;  /* Conflict. */
 #ifdef STARVEJIT
+    if (calls->op2 == IRCALL_sj_jit_ccall)
+      return 0;  /* Arbitrary C call may mutate/resize/clear any table. */
     if (calls->op2 == IRCALL_lj_tab_reasize) {
       IRRef ctab = IR(calls->op1)->op1;
       if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO)
@@ -173,8 +189,11 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
   IRRef ref;
 
   /* Search for conflicting stores. */
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
   ref = J->chain[fins->o+IRDELTA_L2S];
-  while (ref > xref) {
+  while (ref > lim) {
     IRIns *store = IR(ref);
     switch (aa_ahref(J, xr, IR(store->op1))) {
     case ALIAS_NO:   break;  /* Continue searching. */
@@ -183,6 +202,9 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
     }
     ref = store->prev;
   }
+#ifdef STARVEJIT
+  if (lim > xref) goto cselim;
+#endif
 
   /* No conflicting store (yet): const-fold loads from allocations. */
   {
@@ -367,7 +389,12 @@ TRef LJ_FASTCALL lj_opt_dse_ahstore(jit_State *J)
   IRIns *xr = IR(xref);
   IRRef1 *refp = &J->chain[fins->o];
   IRRef ref = *refp;
+#ifdef STARVEJIT
+  IRRef lim = sj_last_ccall(J, xref);
+  while (ref > lim) {  /* Search for redundant or conflicting stores. */
+#else
   while (ref > xref) {  /* Search for redundant or conflicting stores. */
+#endif
     IRIns *store = IR(ref);
     switch (aa_ahref(J, xr, IR(store->op1))) {
     case ALIAS_NO:
@@ -409,6 +436,9 @@ TRef LJ_FASTCALL lj_opt_fwd_alen(jit_State *J)
   IRRef lim = tab;  /* Search limit. */
   IRRef ref;
   IROp op;
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
 
   /* Search for conflicting HSTORE or NEWREF with numeric key. */
   ref = J->chain[IR_HSTORE];
@@ -528,6 +558,9 @@ TRef LJ_FASTCALL lj_opt_fwd_uload(jit_State *J)
   IRRef lim = REF_BASE;  /* Search limit. */
   IRIns *xr = IR(uref);
   IRRef ref;
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
 
   /* Search for conflicting stores. */
   ref = J->chain[IR_USTORE];
@@ -562,7 +595,12 @@ TRef LJ_FASTCALL lj_opt_dse_ustore(jit_State *J)
   IRIns *xr = IR(xref);
   IRRef1 *refp = &J->chain[IR_USTORE];
   IRRef ref = *refp;
+#ifdef STARVEJIT
+  IRRef lim = sj_last_ccall(J, xref);
+  while (ref > lim) {  /* Search for redundant or conflicting stores. */
+#else
   while (ref > xref) {  /* Search for redundant or conflicting stores. */
+#endif
     IRIns *store = IR(ref);
     switch (aa_uref(xr, IR(store->op1))) {
     case ALIAS_NO:
@@ -631,8 +669,11 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
   IRRef ref;
 
   /* Search for conflicting stores. */
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
   ref = J->chain[IR_FSTORE];
-  while (ref > oref) {
+  while (ref > lim) {
     IRIns *store = IR(ref);
     switch (aa_fref(J, fins, IR(store->op1))) {
     case ALIAS_NO:   break;  /* Continue searching. */
@@ -643,7 +684,7 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
   }
 
   /* No conflicting store: const-fold field loads from allocations. */
-  if (fid == IRFL_TAB_META) {
+  if (fid == IRFL_TAB_META && lim == oref) {
     IRIns *ir = IR(oref);
     if (ir->o == IR_TNEW || ir->o == IR_TDUP)
       return lj_ir_knull(J, IRT_TAB);
@@ -662,7 +703,12 @@ TRef LJ_FASTCALL lj_opt_dse_fstore(jit_State *J)
   IRIns *xr = IR(fref);
   IRRef1 *refp = &J->chain[IR_FSTORE];
   IRRef ref = *refp;
+#ifdef STARVEJIT
+  IRRef lim = sj_last_ccall(J, fref);
+  while (ref > lim) {  /* Search for redundant or conflicting stores. */
+#else
   while (ref > fref) {  /* Search for redundant or conflicting stores. */
+#endif
     IRIns *store = IR(ref);
     switch (aa_fref(J, xr, IR(store->op1))) {
     case ALIAS_NO:
@@ -704,6 +750,10 @@ int LJ_FASTCALL lj_opt_fwd_sbuf(jit_State *J, IRRef lim)
   ref = J->chain[IR_CALLS];
   while (ref > lim) {
     IRIns *ir = IR(ref);
+#ifdef STARVEJIT
+    if (ir->op2 == IRCALL_sj_jit_ccall)
+      return 0;  /* Conflict. */
+#endif
     if (ir->op2 >= IRCALL_lj_strfmt_putint && ir->op2 < IRCALL_lj_buf_tostr)
       return 0;  /* Conflict. */
     ref = ir->prev;
@@ -875,6 +925,9 @@ TRef LJ_FASTCALL lj_opt_fwd_xload(jit_State *J)
 retry:
   if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
   if (J->chain[IR_XBAR] > lim) lim = J->chain[IR_XBAR];
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
   while (ref > lim) {
     IRIns *store = IR(ref);
     switch (aa_xref(J, xr, fins, store)) {
@@ -937,6 +990,9 @@ TRef LJ_FASTCALL lj_opt_dse_xstore(jit_State *J)
   if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
   if (J->chain[IR_XBAR] > lim) lim = J->chain[IR_XBAR];
   if (J->chain[IR_XSNEW] > lim) lim = J->chain[IR_XSNEW];
+#ifdef STARVEJIT
+  lim = sj_last_ccall(J, lim);
+#endif
   while (ref > lim) {  /* Search for redundant or conflicting stores. */
     IRIns *store = IR(ref);
     switch (aa_xref(J, xr, fins, store)) {
@@ -986,7 +1042,12 @@ int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
 {
   /* First check stores. */
   IRRef ref = J->chain[loadop+IRDELTA_L2S];
+#ifdef STARVEJIT
+  IRRef lim = sj_last_ccall(J, xref);
+  while (ref > lim) {
+#else
   while (ref > xref) {
+#endif
     IRIns *store = IR(ref);
     if (store->op1 == xref) {  /* Same xREF. */
       /* A nil store MAY alias, but a non-nil store MUST alias. */
@@ -1008,7 +1069,11 @@ int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
 
   /* Check loads since nothing could be derived from stores. */
   ref = J->chain[loadop];
+#ifdef STARVEJIT
+  while (ref > lim) {
+#else
   while (ref > xref) {
+#endif
     IRIns *load = IR(ref);
     if (load->op1 == xref) {  /* Same xREF. */
       /* A nil load MAY alias, but a non-nil load MUST alias. */

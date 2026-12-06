@@ -105,6 +105,30 @@
 /* -- JIT engine parameters ----------------------------------------------- */
 
 /* Optimization parameters and their defaults. Length is a char in octal! */
+#ifdef STARVEJIT
+#define JIT_PARAMDEF(_) \
+  _(\010, maxtrace,	8000)	/* Max. # of traces in cache. */ \
+  _(\011, maxrecord,	8000)	/* Max. # of recorded IR instructions. */ \
+  _(\012, maxirconst,	1000)	/* Max. # of IR constants of a trace. */ \
+  _(\007, maxside,	200)	/* Max. # of side traces of a root trace. */ \
+  _(\007, maxsnap,	1000)	/* Max. # of snapshots for a trace. */ \
+  _(\011, minstitch,	0)	/* Min. # of IR ins for a stitched trace. */ \
+  \
+  _(\007, hotloop,	56)	/* # of iter. to detect a hot loop/call. */ \
+  _(\007, hotexit,	10)	/* # of taken exits to start a side trace. */ \
+  _(\007, tryside,	8)	/* # of attempts to compile a side trace. */ \
+  \
+  _(\012, instunroll,	4)	/* Max. unroll for instable loops. */ \
+  _(\012, loopunroll,	40)	/* Max. unroll for loop ops in side traces. */ \
+  _(\012, callunroll,	10)	/* Max. unroll for recursive calls. */ \
+  _(\011, recunroll,	4)	/* Min. unroll for true recursion. */ \
+  \
+  /* Size of each machine code area (in KBytes). */ \
+  _(\011, sizemcode,	256) \
+  /* Max. total size of all machine code areas (in KBytes). */ \
+  _(\010, maxmcode,	16384) \
+  /* End of list. */
+#else
 #define JIT_PARAMDEF(_) \
   _(\010, maxtrace,	1000)	/* Max. # of traces in cache. */ \
   _(\011, maxrecord,	4000)	/* Max. # of recorded IR instructions. */ \
@@ -127,6 +151,7 @@
   /* Max. total size of all machine code areas (in KBytes). */ \
   _(\010, maxmcode,	2048) \
   /* End of list. */
+#endif
 
 enum {
 #define JIT_PARAMENUM(len, name, value)	JIT_P_##name,
@@ -161,7 +186,26 @@ typedef enum {
   LJ_POST_FIXBOOL,	/* Fixup boolean result. */
   LJ_POST_FIXCONST,	/* Fixup constant results. */
   LJ_POST_FFRETRY	/* Suppress recording of retried fast functions. */
+#ifdef STARVEJIT
+  , LJ_POST_CCALL	/* Direct leaf lua_CFunction post-execution recording. */
+#endif
 } PostProc;
+
+#ifdef STARVEJIT
+#define SJ_CCALL_MAXARGS	8
+#define SJ_CCALL_MAXRES		7
+#define SJ_CCALL_HTSIZE		2048
+#define SJ_CCALL_BLACKLIST	0x01
+#define SJ_CCALL_F_MULTRES	0x01
+#define SJ_CCALL_F_ALT		0x02
+
+typedef struct SJCCallEntry {
+  lua_CFunction f;
+  uint64_t uv0;
+  uint16_t poly_exits;
+  uint8_t flags;
+} SJCCallEntry;
+#endif
 
 /* Machine code type. */
 #if LJ_TARGET_X86ORX64
@@ -453,6 +497,7 @@ typedef struct jit_State {
   uint8_t sj_tc_rec_slot[8]; /* Active tail-call baseslots during recording. */
   uint8_t sj_tc_rec_cnt[8];  /* Active tail-call counts during recording. */
   uint8_t sj_tc_rec_len;     /* Number of active tail-call entries. */
+  uint32_t sj_preclosed_uv[8]; /* Trace slots whose upvals were preclosed by rec_fnew. */
 #endif
 
 #if LJ_K32__USED
@@ -525,6 +570,18 @@ typedef struct jit_State {
   GCproto *prev_pt;	/* Previous prototype. */
   BCLine prev_line;	/* Previous line. */
   int prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
+#endif
+#ifdef STARVEJIT
+  SJCCallEntry *sj_ccall_ht;          /* Open-addressed table of C call profiles. */
+  GCfunc *sj_ccall_fn;                /* Pending C function in LJ_POST_CCALL. */
+  GCproto *sj_ccall_caller_pt;        /* Caller proto for LJ_POST_CCALL. */
+  const BCIns *sj_ccall_retpc;        /* Expected post-call PC in caller. */
+  TValue *sj_ccall_caller_lbase;      /* Expected caller L->base after call. */
+  TRef sj_ccall_fn_tr;                /* Function TRef for pending C call. */
+  TRef sj_ccall_args[SJ_CCALL_MAXARGS]; /* Saved arg TRefs for pending C call. */
+  uint8_t sj_ccall_nargs;
+  int8_t sj_ccall_nwant;              /* -1 for MULTRES, 0..7 for fixed. */
+  uint8_t sj_ccall_cbase;
 #endif
 } jit_State;
 

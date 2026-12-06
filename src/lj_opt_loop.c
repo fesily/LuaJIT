@@ -228,8 +228,8 @@ static void loop_subst_snap(jit_State *J, SnapShot *osnap,
   snap->mcofs = 0;
   snap->nslots = nslots;
   snap->topslot = osnap->topslot;
-  snap->count = 0;
 #ifdef STARVEJIT
+  snap->count = (osnap->count == SNAPCOUNT_DONE) ? SNAPCOUNT_DONE : 0;
   snap->sj_tc_slot[0] = osnap->sj_tc_slot[0];
   snap->sj_tc_slot[1] = osnap->sj_tc_slot[1];
   snap->sj_tc_cnt[0] = osnap->sj_tc_cnt[0];

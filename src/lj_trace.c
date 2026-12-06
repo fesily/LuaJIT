@@ -372,6 +372,10 @@ void lj_trace_freestate(global_State *g)
   lj_mem_freevec(g, J->snapbuf, J->sizesnap, SnapShot);
   lj_mem_freevec(g, J->irbuf + J->irbotlim, J->irtoplim - J->irbotlim, IRIns);
   lj_mem_freevec(g, J->trace, J->sizetrace, GCRef);
+#ifdef STARVEJIT
+  if (J->sj_ccall_ht)
+    lj_mem_freevec(g, J->sj_ccall_ht, SJ_CCALL_HTSIZE, SJCCallEntry);
+#endif
 }
 
 /* -- Penalties and blacklisting ------------------------------------------ */
@@ -597,6 +601,10 @@ static int trace_abort(jit_State *J)
   TraceNo traceno;
 
   J->postproc = LJ_POST_NONE;
+#ifdef STARVEJIT
+  J2G(J)->sj_recording_ccall = 0;
+  J2G(J)->sj_ccall_reentered = 0;
+#endif
   lj_mcode_abort(J);
   if (J->curfinal) {
     lj_trace_free(J2G(J), J->curfinal);
@@ -927,10 +935,42 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   exd.J = J;
   exd.exptr = exptr;
   errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
-  if (errcode)
+  if (errcode) {
+#ifdef STARVEJIT
+    G(L)->sj_ccall_poly_flag = 0;
+#endif
     return -errcode;  /* Return negated error code. */
+  }
 
   if (exitcode) copyTV(L, L->top++, &exiterr);  /* Anchor the error object. */
+
+#ifdef STARVEJIT
+  {
+    int sj_was_poly = 0;
+    if (LJ_UNLIKELY(G(L)->sj_ccall_poly_flag)) {
+      global_State *g = G(L);
+      uint32_t nw = g->sj_ccall_poly_nwant;
+      BCReg cb = g->sj_ccall_poly_cbase;
+      uint32_t is_m = g->sj_ccall_poly_multres;
+      GCtab *ctab = tabref(g->gcroot[GCROOT_SJ_CCALL_TAB]);
+      uint32_t i;
+      g->sj_ccall_poly_flag = 0;
+      g->sj_ccall_poly_nwant = 0;
+      g->sj_ccall_poly_multres = 0;
+      sj_was_poly = 1;
+      if (LJ_UNLIKELY(L->base + cb + nw >= tvref(L->maxstack))) {
+        L->top = L->base + cb;
+        lj_state_growstack(L, (MSize)(cb + nw + 8));
+      }
+      if (ctab) {
+        TValue *src = tvref(ctab->array);
+        for (i = 0; i < nw; i++)
+          copyTV(L, L->base + cb + i, &src[i]);
+      }
+      if (is_m)
+        L->top = L->base + cb + nw;
+    }
+#endif
 
   if (!(LJ_HASPROFILE && (G(L)->hookmask & HOOK_PROFILE)))
     lj_vmevent_send(G(L), TEXIT,
@@ -950,9 +990,16 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize) {
     if (!(G(L)->hookmask & HOOK_GC))
       lj_gc_step(L);  /* Exited because of GC: drive GC forward. */
+#ifdef STARVEJIT
+  } else if ((J->flags & JIT_F_ON) && !sj_was_poly) {
+    trace_hotside(J, pc);
+  }
+  }
+#else
   } else if ((J->flags & JIT_F_ON)) {
     trace_hotside(J, pc);
   }
+#endif
   /* Return MULTRES or 0 or -17. */
   ERRNO_RESTORE
   switch (bc_op(*pc)) {

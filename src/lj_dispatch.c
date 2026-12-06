@@ -26,6 +26,9 @@
 #include "lj_ccallback.h"
 #endif
 #include "lj_trace.h"
+#if defined(STARVEJIT) && LJ_HASJIT
+#include "lj_ffrecord.h"
+#endif
 #include "lj_dispatch.h"
 #if LJ_HASPROFILE
 #include "lj_profile.h"
@@ -350,9 +353,17 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   g->hookf = func;
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+    if (g->sj_recording_ccall) g->sj_ccall_reentered = 1;
+    if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
+  }
+#endif
   lj_trace_abort(g);  /* Abort recording on any hook change. */
 #if defined(STARVEJIT) && LJ_HASJIT
   if ((mask & ~oldmask) != 0 &&
+      !g->sj_in_jit_ccall &&
       !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
     lj_trace_flushall(L);
 #endif

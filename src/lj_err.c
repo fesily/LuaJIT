@@ -15,6 +15,9 @@
 #include "lj_frame.h"
 #include "lj_ff.h"
 #include "lj_trace.h"
+#if defined(STARVEJIT) && LJ_HASJIT
+#include "lj_ffrecord.h"
+#endif
 #include "lj_vm.h"
 #include "lj_strfmt.h"
 
@@ -364,6 +367,10 @@ static void err_unwind_win_jit(global_State *g, int errcode)
     PRUNTIME_FUNCTION func = RtlLookupFunctionEntry(addr, &base, &hist);
     if (!func) {  /* Found frame without .pdata: must be JIT-compiled code. */
       ExitNo exitno;
+#if defined(STARVEJIT) && LJ_HASJIT
+      if (LJ_UNLIKELY(g->sj_in_jit_ccall))
+        sj_ccall_abort_cleanup(g);
+#endif
       uintptr_t stub = lj_trace_unwind(G2J(g), (uintptr_t)(addr - sizeof(MCode)), &exitno);
       if (stub) {  /* Jump to side exit to unwind the trace. */
 	ctx.CONTEXT_REG_PC = stub;
@@ -536,6 +543,10 @@ static int err_unwind_jit(int version, int actions,
     global_State *g = *(global_State **)(uex+1);
     ExitNo exitno;
     uintptr_t addr = _Unwind_GetIP(ctx);  /* Return address _after_ call. */
+#if defined(STARVEJIT) && LJ_HASJIT
+    if (LJ_UNLIKELY(g->sj_in_jit_ccall))
+      sj_ccall_abort_cleanup(g);
+#endif
     uintptr_t stub = lj_trace_unwind(G2J(g), addr - sizeof(MCode), &exitno);
     lj_assertG(tvref(g->jit_base), "unexpected throw across mcode frame");
     if (stub) {  /* Jump to side exit to unwind the trace. */
@@ -791,6 +802,10 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
     G(L)->panic(L);
 #else
 #if LJ_HASJIT
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(g->sj_in_jit_ccall))
+    sj_ccall_abort_cleanup(g);
+#endif
   setmref(g->jit_base, NULL);
 #endif
   {

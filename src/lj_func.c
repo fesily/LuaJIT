@@ -188,6 +188,33 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
   return fn;
 }
 
+#ifdef STARVEJIT
+/* JIT helper: create closure whose local upvalues are all PROTO_UV_PRECLOSE.
+** Trace populates each preclosed uv->tv via IR_UREFC + IR_USTORE right after.
+*/
+GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
+{
+  GCfunc *fn = func_newL(L, pt, tabref(parent->env));
+  GCRef *puv = parent->uvptr;
+  MSize i, nuv = pt->sizeuv;
+  /* NOBARRIER: The GCfunc and newly allocated GCupvals are white. */
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    GCupval *uv;
+    if ((v & PROTO_UV_LOCAL)) {
+      uv = func_emptyuv(L);
+      uv->immutable = 1;
+      uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
+    } else {
+      uv = &gcref(puv[v])->uv;
+    }
+    setgcref(fn->l.uvptr[i], obj2gco(uv));
+  }
+  fn->l.nupvalues = (uint8_t)nuv;
+  return fn;
+}
+#endif
+
 void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)
 {
   MSize size = isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :

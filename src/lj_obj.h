@@ -424,6 +424,9 @@ typedef struct GCproto {
 
 #define PROTO_UV_LOCAL		0x8000	/* Upvalue for local slot. */
 #define PROTO_UV_IMMUTABLE	0x4000	/* Immutable upvalue. */
+#ifdef STARVEJIT
+#define PROTO_UV_PRECLOSE	0x2000	/* Already-initialized immutable local. */
+#endif
 
 #define proto_kgc(pt, idx) \
   check_exp((uintptr_t)(intptr_t)(idx) >= ~(uintptr_t)(pt)->sizekgc+1u, \
@@ -602,6 +605,9 @@ typedef enum {
 #if LJ_HASFFI
   GCROOT_FFI_FIN,	/* FFI finalizer table. */
 #endif
+#ifdef STARVEJIT
+  GCROOT_SJ_CCALL_TAB,	/* Preallocated table for direct JIT C-call arg/res bridge. */
+#endif
   GCROOT_MAX
 } GCRootID;
 
@@ -681,6 +687,23 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+#ifdef STARVEJIT
+  uint8_t sj_recording_ccall;     /* Currently recording C call via LJ_POST_CCALL. */
+  uint8_t sj_ccall_reentered;     /* C call re-entered Lua/GC/hook during recording. */
+  uint8_t sj_in_jit_ccall;        /* Currently inside sj_jit_ccall() at runtime. */
+  uint8_t sj_ccall_depth;         /* Active sj_jit_ccall frames on C stack (blocks re-entry). */
+  uint8_t sj_ccall_force_exit;    /* Runtime C call re-entered/grew stack; force exit. */
+  uint8_t sj_ccall_poly_flag;     /* Pending post-call result copy in lj_trace_exit. */
+  uint8_t sj_ccall_poly_cbase;    /* Destination caller slot for poly exit copy. */
+  uint8_t sj_ccall_poly_multres;  /* Whether to set L->top = L->base + cbase + nwant. */
+  uint32_t sj_ccall_poly_nwant;   /* Number of results to copy in lj_trace_exit. */
+  GCfunc *sj_active_ccall_fn;     /* Active C function being recorded or executed. */
+  GCSize sj_saved_gc_threshold;   /* Saved g->gc.threshold during sj_jit_ccall. */
+  TValue *sj_saved_stack;         /* Saved tvref(L->stack) before fn->c.f(L). */
+  ptrdiff_t sj_saved_base_ofs;    /* Saved (L->base - stack) offset. */
+  ptrdiff_t sj_saved_top_ofs;     /* Saved (L->top - stack) offset. */
+  ptrdiff_t sj_saved_jit_base_ofs;/* Saved (jit_base - stack) offset. */
+#endif
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
