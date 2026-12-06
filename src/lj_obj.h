@@ -657,6 +657,7 @@ typedef struct GCGenState {
   GCSize last_minor_after;	/* g->gc.total after last minor/major GC. */
   GCSize step_accum;		/* Accumulated LUA_GCSTEP credit when auto_gc_disabled. */
   uint32_t budget_skip_frames;	/* Consecutive budgeted UpdateGC calls skipping minor GC. */
+  uint32_t young_objs;		/* Objects linked ahead of oldroot/oldudata since last cut. */
   uint8_t minor_backoff;	/* Adaptive nursery shift (0..2) after >75% survival. */
   uint8_t in_finalizer;		/* Non-zero while running a candidate C __gc finalizer. */
   uint8_t fin_dirty;		/* Set on any mutating/reentrant API call in C finalizer. */

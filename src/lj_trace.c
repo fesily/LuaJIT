@@ -2069,9 +2069,10 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     } else if (G(L)->sj_ccall_poly_flag || G(L)->sj_ccall_grow_need ||
                G(L)->sj_ccall_need_flush) {
       sj_ehint = SJ_PROF_EXIT_CCALL_POLY;
-    } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
-               G(L)->gc.state == GCSfinalize ||
-               (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND)) {
+    } else if (!G(L)->gcgen.auto_gc_disabled &&
+               (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
+                G(L)->gc.state == GCSfinalize ||
+                (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND))) {
       sj_ehint = SJ_PROF_EXIT_GC;
     }
     sj_prof_trace_exit(J, J->parent, J->exitno, exd.pc, sj_ehint);
@@ -2140,9 +2141,10 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     return -exitcode;
   } else if (LJ_HASPROFILE && (G(L)->hookmask & HOOK_PROFILE)) {
     /* Just exit to interpreter. */
-  } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
-	     G(L)->gc.state == GCSfinalize ||
-	     (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND)) {
+  } else if (!G(L)->gcgen.auto_gc_disabled &&
+	     (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSatomic2 ||
+	      G(L)->gc.state == GCSfinalize ||
+	      (G(L)->gc.genflags & LJ_GC_GEN_MINORPEND))) {
     if (!(G(L)->hookmask & HOOK_GC))
       lj_gc_step(L);  /* Exited because of GC: drive GC forward. */
 #ifdef STARVEJIT

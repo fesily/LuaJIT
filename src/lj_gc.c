@@ -959,6 +959,7 @@ static void gc_finalize(lua_State *L)
     /* Add cdata back to the GC list and make it white. */
     setgcrefr(o->gch.nextgc, g->gc.root);
     setgcref(g->gc.root, o);
+    g->gcgen.young_objs++;
     makewhite(g, o);
     o->gch.marked &= (uint8_t)~LJ_GC_CDATA_FIN;
     /* Resolve finalizer. */
@@ -975,6 +976,7 @@ static void gc_finalize(lua_State *L)
   /* Add userdata back to the main userdata list and make it white. */
   setgcrefr(o->gch.nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, o);
+  g->gcgen.young_objs++;
   makewhite(g, o);
   /* Resolve the __gc metamethod. */
   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
@@ -998,6 +1000,7 @@ static void gc_finalize(lua_State *L)
 	setgcrefr(mainthread(g)->nextgc, o->gch.nextgc);
 	if (gcref(g->gcgen.oldudata) == o)
 	  setgcrefr(g->gcgen.oldudata, o->gch.nextgc);
+	if (g->gcgen.young_objs > 0) g->gcgen.young_objs--;
 	lj_udata_free(g, gco2ud(o));
       }
     }
@@ -1007,6 +1010,7 @@ static void gc_finalize(lua_State *L)
     setgcrefr(mainthread(g)->nextgc, o->gch.nextgc);
     if (gcref(g->gcgen.oldudata) == o)
       setgcrefr(g->gcgen.oldudata, o->gch.nextgc);
+    if (g->gcgen.young_objs > 0) g->gcgen.young_objs--;
     lj_udata_free(g, gco2ud(o));
   }
 }
@@ -1289,6 +1293,7 @@ static void gc_minor(lua_State *L)
   gc_minor_sweep(g, &mainthread(g)->nextgc, gcref(g->gcgen.oldudata));
   setgcrefr(g->gcgen.oldudata, mainthread(g)->nextgc);
 #endif
+  g->gcgen.young_objs = 0;
 
   if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
     lj_str_resize(L, g->str.mask >> 1);
@@ -1431,6 +1436,7 @@ static void atomic2(global_State *g, lua_State *L)
     setgcrefnull(g->gc.grayagain);
     setgcrefr(g->gcgen.oldroot, g->gc.root);
     setgcrefr(g->gcgen.oldudata, mainthread(g)->nextgc);
+    g->gcgen.young_objs = 0;
     if (g->gcgen.strdirty)
       memset(g->gcgen.strdirty, 0, g->gcgen.strdirty_words * sizeof(uint32_t));
   }
@@ -1474,6 +1480,8 @@ static size_t gc_onestep(lua_State *L)
     g->gc.state = GCSseparate;
     return 0;
   case GCSseparate:
+    if (gcref(g->gc.gray) != NULL)
+      return propagatemark(g);
     gc_separateudata_step(g, GCSWEEPMAX * 4);
     if (gcref(*mref(g->gcgen.sep_p, GCRef)) == NULL)
       g->gc.state = GCSatomic2;
@@ -1778,28 +1786,35 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
     } else {
       GCSize young = g->gc.total > g->gcgen.last_minor_after
 		       ? (g->gc.total - g->gcgen.last_minor_after) : 0;
-      GCSize floor_bytes = old >> 6;  /* ~1.5% of old_bytes: ~2MB Client, ~4MB Server */
-      GCSize nursery = lj_gc_minor_budget(g);
-      if (floor_bytes < (1024u * 1024u)) floor_bytes = 1024u * 1024u;
-      if (floor_bytes > (4u * 1024u * 1024u)) floor_bytes = 4u * 1024u * 1024u;
-      if (floor_bytes > nursery) floor_bytes = nursery;
-      g->gcgen.budget_skip_frames++;
-      if (young >= floor_bytes ||
-	  (g->gcgen.budget_skip_frames >= 20u && young >= (256u * 1024u))) {
+      if (g->gcgen.young_objs >= 50000u || young >= (12u * 1024u * 1024u)) {
+	/* Massive burst (e.g., synchronous spawn or post-sweep surge): avoid a
+	** 60-125ms stop-the-world minor GC; escalate directly to budgeted major GC. */
 	g->gcgen.budget_skip_frames = 0;
-	gc_minor(L);
-	if (g->gc.total >= major_trig) {
-	  if (g->gc.state == GCSpause) {
-	    gc_enter_major(g);
-	  } else {
-	    g->gc.genflags |= LJ_GC_GEN_NEEDMAJOR;
-	  }
-	} else if (g->gc.state == GCSpause) {
-	  res = 1;
-	  goto done;
-	}
+	gc_enter_major(g);
       } else {
-	goto done;  /* Keep short-lived objects in nursery to die young! */
+	GCSize floor_bytes = old >> 7;  /* ~0.78% of old_bytes: ~1MB Client, ~2MB Server */
+	GCSize nursery = lj_gc_minor_budget(g);
+	if (floor_bytes < (1024u * 1024u)) floor_bytes = 1024u * 1024u;
+	if (floor_bytes > (2u * 1024u * 1024u)) floor_bytes = 2u * 1024u * 1024u;
+	if (floor_bytes > nursery) floor_bytes = nursery;
+	g->gcgen.budget_skip_frames++;
+	if (young >= floor_bytes || g->gcgen.young_objs >= 16000u ||
+	    (g->gcgen.budget_skip_frames >= 20u && young >= (256u * 1024u))) {
+	  g->gcgen.budget_skip_frames = 0;
+	  gc_minor(L);
+	  if (g->gc.total >= major_trig) {
+	    if (g->gc.state == GCSpause) {
+	      gc_enter_major(g);
+	    } else {
+	      g->gc.genflags |= LJ_GC_GEN_NEEDMAJOR;
+	    }
+	  } else if (g->gc.state == GCSpause) {
+	    res = 1;
+	    goto done;
+	  }
+	} else {
+	  goto done;  /* Keep short-lived objects in nursery to die young! */
+	}
       }
     }
   }
@@ -1812,12 +1827,12 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
     uint64_t sj_t0 = 0, sj_c0 = 0;
     size_t sj_b0 = 0;
 
-    if (ratio_pct <= 125u) {
-      budget_ns = base_ns;
-    } else if (ratio_pct < 132u) {
-      budget_ns = base_ns + (base_ns * (ratio_pct - 125u)) / 7u;
+    if (ratio_pct <= 120u) {
+      budget_ns = (base_ns * 3u) / 2u;  /* ~1.5ms/frame baseline finishes major in ~3.5-4.5s */
+    } else if (ratio_pct < 130u) {
+      budget_ns = (base_ns * 3u) / 2u + (base_ns * (ratio_pct - 120u)) / 10u;
     } else if (ratio_pct < 142u) {
-      budget_ns = (base_ns * 2u) + ((base_ns * 3u) * (ratio_pct - 132u)) / 20u;
+      budget_ns = (base_ns * 5u) / 2u + (base_ns * (ratio_pct - 130u)) / 12u;
     } else {
       budget_ns = (base_ns * 7u) / 2u;
     }
@@ -1919,6 +1934,7 @@ void lj_gc_closeuv(global_State *g, GCupval *uv)
   uv->closed = 1;
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
+  g->gcgen.young_objs++;
   if (isgray(o)) {  /* A closed upvalue is never gray, so fix this. */
     if ((g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) ||
 	(g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN))) {
@@ -2002,6 +2018,7 @@ void * LJ_FASTCALL lj_mem_newgco_t(lua_State *L, GCSize size, uint8_t atype)
   g->gc.total += size;
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
+  g->gcgen.young_objs++;
   newwhite(g, o);
   sj_prof_on_alloc(L, (size_t)size, atype);
   return o;
@@ -2040,6 +2057,7 @@ void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
   g->gc.total += size;
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
+  g->gcgen.young_objs++;
   newwhite(g, o);
   return o;
 }

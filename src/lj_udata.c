@@ -25,6 +25,7 @@ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
   /* Chain to userdata list (after main thread). */
   setgcrefr(ud->nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, obj2gco(ud));
+  g->gcgen.young_objs++;
   if (LJ_UNLIKELY(g->gc.state == GCSseparate &&
                   mref(g->gcgen.sep_p, GCRef) == &mainthread(g)->nextgc)) {
     /* Keep GCSseparate cursor past newly allocated live userdata (S_new). */

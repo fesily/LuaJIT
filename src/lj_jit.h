@@ -107,15 +107,15 @@
 /* Optimization parameters and their defaults. Length is a char in octal! */
 #ifdef STARVEJIT
 #if LJ_64
-#define SJ_DEFAULT_MAXMCODE	32768
+#define SJ_DEFAULT_MAXMCODE	49152
 #else
 #define SJ_DEFAULT_MAXMCODE	16384
 #endif
 #define JIT_PARAMDEF(_) \
-  _(\010, maxtrace,	8000)	/* Max. # of traces in cache. */ \
+  _(\010, maxtrace,	10000)	/* Max. # of traces in cache. */ \
   _(\011, maxrecord,	4000)	/* Max. # of recorded IR instructions. */ \
   _(\012, maxirconst,	1000)	/* Max. # of IR constants of a trace. */ \
-  _(\007, maxside,	200)	/* Max. # of side traces of a root trace. */ \
+  _(\007, maxside,	512)	/* Max. # of side traces of a root trace. */ \
   _(\007, maxsnap,	480)	/* Max. # of snapshots for a trace (< 512). */ \
   _(\011, minstitch,	0)	/* Min. # of IR ins for a stitched trace. */ \
   \

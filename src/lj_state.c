@@ -39,7 +39,7 @@
 #define LJ_STACK_MIN	LUA_MINSTACK	/* Min. stack size. */
 #define LJ_STACK_MAX	LUAI_MAXSTACK	/* Max. stack size. */
 #ifdef STARVEJIT
-#define LJ_STACK_START	64			/* Starting stack size (coroutine C-call headroom). */
+#define LJ_STACK_START	96			/* Starting stack size (coroutine C-call headroom). */
 #else
 #define LJ_STACK_START	(2*LJ_STACK_MIN)	/* Starting stack size. */
 #endif
