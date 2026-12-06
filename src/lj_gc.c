@@ -120,6 +120,22 @@ static void gc_mark_gcroot(global_State *g)
         gc_marktv(g, &src[j]);
     }
   }
+#if LJ_GC64
+  if (g->sj_tpl_probe_tab)
+    gc_markobj(g, g->sj_tpl_probe_tab);
+  if (g->sj_tpl_k1_cnt) {
+    uint32_t j;
+    for (j = 0; j < g->sj_tpl_k1_cnt; j++)
+      gc_markobj(g, g->sj_tpl_k1[j]);
+  }
+  if (g->sj_tpl_pool) {
+    uint32_t j, n = g->sj_tpl_count;
+    for (j = 0; j < n; j++) {
+      if (g->sj_tpl_pool[j].gc_tpl)
+        gc_markobj(g, g->sj_tpl_pool[j].gc_tpl);
+    }
+  }
+#endif
 #endif
 }
 
@@ -1556,9 +1572,6 @@ static size_t gc_onestep(lua_State *L)
       }
       if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
-#ifdef SJ_USE_SLAB
-      sj_slab_trim(g);
-#endif
       if (g->gc.genflags & LJ_GC_GEN_SWEEP2GEN) {
 	g->gc.genflags = (uint8_t)((g->gc.genflags & ~LJ_GC_GEN_SWEEP2GEN) |
 				   LJ_GC_GEN_ACTIVE);
@@ -2139,6 +2152,13 @@ static LJ_AINLINE void *sj_slab_alloc_fast(global_State *g, GCSize sz)
   }
   return sj_slab_refill(g, cls);
 }
+
+#if LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+void *sj_slab_alloc_nothrow(global_State *g, GCSize sz)
+{
+  return sj_slab_alloc_fast(g, sz);
+}
+#endif
 
 #define SJ_SLAB_TRIM_MAX 512u
 

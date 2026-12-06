@@ -1158,10 +1158,20 @@ static void asm_snew(ASMState *as, IRIns *ir)
   asm_gencall(as, ci, args);
 }
 
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+static void asm_tnew_inline(ASMState *as, IRIns *ir);
+#endif
+
 static void asm_tnew(ASMState *as, IRIns *ir)
 {
   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_new1];
   IRRef args[2];
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  if (ir->op2 == 0 && ir->op1 <= LJ_MAX_COLOSIZE) {
+    asm_tnew_inline(as, ir);
+    return;
+  }
+#endif
   asm_snap_prep(as);
   args[0] = ASMREF_L;     /* lua_State *L    */
   args[1] = ASMREF_TMP1;  /* uint32_t ahsize */
@@ -2365,8 +2375,22 @@ static void asm_setup_regsp(ASMState *as)
     case IR_CNEW:
 #endif
       /* fallthrough */
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+    case IR_TNEW:
+      ir->prev = REGSP_HINT(RID_RET);
+      if (inloop) {
+	if (ir->op2 == 0 && ir->op1 <= LJ_MAX_COLOSIZE)
+	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX));
+	else
+	  as->modset = RSET_SCRATCH;
+      }
+      continue;
+    case IR_TDUP: case IR_CNEWI: case IR_TOSTR:
+    case IR_BUFSTR:
+#else
     case IR_TNEW: case IR_TDUP: case IR_CNEWI: case IR_TOSTR:
     case IR_BUFSTR:
+#endif
       ir->prev = REGSP_HINT(RID_RET);
       if (inloop)
 	as->modset = RSET_SCRATCH;

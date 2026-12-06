@@ -2812,6 +2812,60 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |.endif
   |
+  |// Zero-XMM-clobber slow trampoline for JIT-inlined IR_TNEW (hbits == 0, asize <= 16).
+  |// Input: ecx = asize (0..16), DISPATCH = dispatch table.
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |// Preserves: ALL other GPRs and ALL XMM registers on both POSIX and Win64.
+  |->vm_tnew_slow:
+  |.if JIT
+#if defined(SJ_USE_SLAB)
+  |  endbr
+  |.if X64WIN
+  |  // Entry: rsp % 16 == 8. Push 5 caller-saved GPRs (40B) -> rsp % 16 == 0.
+  |  push rdx; push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8			// 32B Win64 shadow space + xmm0..xmm5 (80B).
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG2d, ecx			// edx = asize (before overwriting CARG1=rcx!).
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_new1_slab_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdx
+  |  ret
+  |.else
+  |  // Entry: rsp % 16 == 8. Push 7 caller-saved GPRs (56B) -> rsp % 16 == 0.
+  |  push rdx; push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8			// xmm0..xmm15 (128B, 16B aligned).
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2d, ecx			// esi = asize.
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_new1_slab_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi; pop rdx
+  |  ret
+  |.endif
+#endif
+  |.endif
+  |
   |//-----------------------------------------------------------------------
   |//-- Assertions ---------------------------------------------------------
   |//-----------------------------------------------------------------------

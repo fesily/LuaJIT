@@ -1680,7 +1680,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
 	ir->op1 = asize; ir->op2 = hbits;
 	J->retryrec = 1;  /* Abort the trace at the end of recording. */
       }
-    } else if (ir->o == IR_TDUP) {
+    } else if (ir->o == IR_TDUP && bc_op(*pc) == BC_TDUP) {
       GCtab *tpl = gco2tab(proto_kgc(&gcref(rbc->pt)->pt, ~(ptrdiff_t)bc_d(*pc)));
       /* Grow template table, but preserve keys with nil values. */
       if ((tb->asize > tpl->asize && (1u << nhbits)-1 == tpl->hmask) ||
@@ -2604,8 +2604,13 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
   TRef tr;
   if (asize == 0x7ff) asize = 0x801;
 #if defined(STARVEJIT) && LJ_GC64
-  if (ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb)
-    lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
+  if (ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb) {
+    GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
+    if (tpl != NULL) {
+      /* Proto-table template cloning: emit IR_TDUP directly, do NOT register in rbchash. */
+      return emitir(IRTG(IR_TDUP, IRT_TAB), lj_ir_ktab(J, tpl), 0);
+    }
+  }
 #endif
   tr = emitir(IRTG(IR_TNEW, IRT_TAB), asize, hbits);
 #ifdef LUAJIT_ENABLE_TABLE_BUMP

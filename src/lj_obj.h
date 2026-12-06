@@ -705,23 +705,44 @@ typedef struct SJUdMtCache {
 } SJUdMtCache;
 
 #if LJ_GC64
-/* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (16B/slot, 64KB lazy). */
-#define SJ_TNEW_FB_SLOTS	4096u
-#define SJ_TNEW_FB_MASK		(SJ_TNEW_FB_SLOTS - 1u)
-#define SJ_TNEW_FB_MAX_HBITS	6u	/* 64 nodes = 1536B = SJ_SLAB_MAX_SIZE */
-#define SJ_TNEW_FB_MAX_AIDX	4u	/* array levels {0, 2, 4, 8, 16} */
+/* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (24B/slot, 96KB lazy). */
+#define SJ_TNEW_FB_SLOTS		4096u
+#define SJ_TNEW_FB_MASK			(SJ_TNEW_FB_SLOTS - 1u)
+#define SJ_TNEW_FB_MAX_HBITS		6u	/* 64 nodes = 1536B = SJ_SLAB_MAX_SIZE */
+#define SJ_TNEW_FB_MAX_AIDX		4u	/* array levels {0, 2, 4, 8, 16} */
+
+#define SJ_PROTO_TPL_MAX		512u
+#define SJ_PROTO_TPL_MAX_KEYS		64u
+#define SJ_PROTO_TPL_MAX_CHAINS		32u
+#define SJ_PROTO_TPL_PROBE_TIMEOUT	512u
+
+typedef struct SJProtoTpl {
+  GCtab   *gc_tpl;       /* Standard GCtab with settabV(&n->val, gc_tpl) sentinels (GC-rooted!) */
+  Node    *raw_nodes;    /* Pre-baked Node[hsize] with val = LJ_TNIL and next = NULL */
+  uint16_t hsize;        /* 1 << hbits (4..64) */
+  uint16_t freetop_i;    /* Index of freetop in raw_nodes[] */
+  uint8_t  hbits;        /* 2..6 */
+  uint8_t  nchains;      /* Non-NULL collision chain count (0..32) */
+  uint8_t  nomm_safe;    /* 1 if zero fast-metamethod keys -> cloned t->nomm = 0xff */
+  uint8_t  pad;
+  uint8_t  chain_src[SJ_PROTO_TPL_MAX_CHAINS];
+  uint8_t  chain_dst[SJ_PROTO_TPL_MAX_CHAINS];
+} SJProtoTpl;
 
 typedef struct SJTNewFB {
   uint64_t tag;		/* Non-zero site identity hash key. */
+  uint16_t tpl_id;	/* 0=none, 1..512=pool_idx, 0xffff=disabled. */
   uint8_t hbits;	/* Learned hash bits (0..SJ_TNEW_FB_MAX_HBITS). */
   uint8_t asize_idx;	/* Learned array level index (0..SJ_TNEW_FB_MAX_AIDX). */
   uint8_t h_votes;	/* Distinct-table votes for hbits + 1. */
   uint8_t a_votes;	/* Distinct-table votes for asize_idx + 1. */
   uint8_t gen;		/* Generation counter (bumped on slot eviction). */
   uint8_t decay_cnt;	/* Allocation counter (decays votes every 64 allocs). */
-  uint16_t pad;		/* Pad to exact 16 bytes. */
+  uint8_t tpl_state;	/* 0=idle, 1=probing1, 2=probing2, 3=ready, 4=disabled. */
+  uint8_t alloc_cnt;	/* Saturating allocation counter for template learning. */
+  uint8_t pad[6];	/* Pad to exact 24 bytes. */
 } SJTNewFB;
-LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 16);
+LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 24);
 #endif
 
 #if !defined(LUAJIT_USE_VALGRIND)
@@ -809,10 +830,20 @@ typedef struct global_State {
   TValue sj_ccall_poly[SJ_CCALL_MAXRES];   /* GC-rooted poly-exit results (active iff poly_flag). */
   TValue *sj_ccall_poly_ext;      /* Overflow poly-exit buffer for MULTRES > SJ_CCALL_MAXRES. */
   uint32_t sj_ccall_poly_ext_cap; /* Capacity of sj_ccall_poly_ext. */
+  uint8_t sj_prof_alloc_on;       /* Mirrored sj_prof_alloc_flag for inline JIT TNEW check. */
 #if LJ_GC64
   uint8_t sj_tnew_presize;        /* Adaptive TNEW(0,0) pre-sizing enabled flag. */
   uint8_t sj_tnew_presize_locked; /* Set if STARVEJIT_TNEW_PRESIZE=0 overrides API. */
+  uint8_t sj_tnew_tpl_disabled;   /* Set if STARVEJIT_TNEW_TEMPLATE=0 disables cloning. */
+  uint8_t sj_tpl_probe_gen;       /* Generation tag of probed SJTNewFB slot. */
+  uint8_t sj_tpl_k1_cnt;          /* Captured candidate key count from probe #1. */
+  uint16_t sj_tpl_probe_slot;     /* SJTNewFB slot index currently being probed. */
+  uint16_t sj_tpl_probe_age;      /* Other lj_tab_new_fb calls since probe started. */
+  uint16_t sj_tpl_count;          /* Allocated SJProtoTpl entries (0..SJ_PROTO_TPL_MAX). */
   SJTNewFB *sj_tnew_fb;           /* Lazily allocated 4096-slot TNEW feedback table. */
+  SJProtoTpl *sj_tpl_pool;        /* Lazily allocated 512-entry proto-table template pool. */
+  GCtab *sj_tpl_probe_tab;        /* GC-rooted table being probed (NULL = idle). */
+  GCstr *sj_tpl_k1[SJ_PROTO_TPL_MAX_KEYS]; /* GC-rooted candidate keys from probe #1. */
 #endif
   uintptr_t sj_ro_start;          /* Host .rodata/.rdata base for ptr-identity MT cache. */
   size_t sj_ro_size;              /* Host .rodata/.rdata size (0 = disabled). */

@@ -271,6 +271,24 @@ static void close_state(lua_State *L)
 	     "memory leak of %lld bytes",
 	     (long long)(g->gc.total - sizeof(GG_State)));
 #if defined(STARVEJIT) && LJ_GC64
+  if (g->sj_tpl_pool) {
+    uint32_t i;
+    for (i = 0; i < g->sj_tpl_count; i++) {
+      SJProtoTpl *ptpl = &g->sj_tpl_pool[i];
+      if (ptpl->raw_nodes) {
+        g->allocf(g->allocd, ptpl->raw_nodes,
+                  (size_t)ptpl->hsize * sizeof(Node), 0);
+        ptpl->raw_nodes = NULL;
+      }
+      ptpl->gc_tpl = NULL;
+    }
+    g->allocf(g->allocd, g->sj_tpl_pool,
+              SJ_PROTO_TPL_MAX * sizeof(SJProtoTpl), 0);
+    g->sj_tpl_pool = NULL;
+    g->sj_tpl_count = 0;
+  }
+  g->sj_tpl_probe_tab = NULL;
+  g->sj_tpl_k1_cnt = 0;
   if (g->sj_tnew_fb) {
     g->allocf(g->allocd, g->sj_tnew_fb, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB), 0);
     g->sj_tnew_fb = NULL;
@@ -355,11 +373,13 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
 #if defined(STARVEJIT) && LJ_GC64
   {
     const char *env = getenv("STARVEJIT_TNEW_PRESIZE");
+    const char *tenv = getenv("STARVEJIT_TNEW_TEMPLATE");
     if (env && env[0] == '1' && env[1] == '\0')
       g->sj_tnew_presize = 1;
     else
       g->sj_tnew_presize = 0;
     g->sj_tnew_presize_locked = (env && env[0] == '0' && env[1] == '\0') ? 1 : 0;
+    g->sj_tnew_tpl_disabled = (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
   }
 #endif
   lj_dispatch_init((GG_State *)L);

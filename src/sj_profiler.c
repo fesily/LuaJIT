@@ -3283,6 +3283,7 @@ static void sj_stop_internal(lua_State *L)
   g_sjprof.stop_wall_ns = sj_wall_ns();
   g_sjprof.stop_cpu_ns  = sj_prof_thread_cpu_ns();
   sj_store_rel(&sj_prof_alloc_flag, 0);
+  if (g_sjprof.g) __atomic_store_n(&g_sjprof.g->sj_prof_alloc_on, 0, __ATOMIC_RELEASE);
   sj_store_rel(&sj_prof_vm_flag, 0);
   sj_store_rel(&sj_prof_active_flag, 0);
   sj_store_rel(&g_sjprof.active, 0);
@@ -3554,7 +3555,12 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
   sj_store_rel(&g_sjprof.active, 1);
   if (zones || frames) sj_store_rel(&sj_prof_active_flag, 1);
   if (vm) sj_store_rel(&sj_prof_vm_flag, 1);
-  if (alloc_bytes > 0) sj_store_rel(&sj_prof_alloc_flag, 1);
+  if (alloc_bytes > 0) {
+    __atomic_store_n(&g->sj_prof_alloc_on, 1, __ATOMIC_RELEASE);
+    sj_store_rel(&sj_prof_alloc_flag, 1);
+  } else {
+    __atomic_store_n(&g->sj_prof_alloc_on, 0, __ATOMIC_RELEASE);
+  }
 
   /* Start native C sampler (zero Lua callbacks, zero trace flush in 'z' mode!) */
 #if LJ_HASPROFILE
@@ -4276,6 +4282,7 @@ static void sj_pause_for_snapshot(int *was_active, uint64_t *wall_end,
     *cpu_end  = sj_prof_thread_cpu_ns();
     *gc_end_bytes = g_sjprof.g ? (uint64_t)g_sjprof.g->gc.total : g_sjprof.gc_end_bytes;
     sj_store_rel(&sj_prof_alloc_flag, 0);
+    if (g_sjprof.g) __atomic_store_n(&g_sjprof.g->sj_prof_alloc_on, 0, __ATOMIC_RELEASE);
     sj_store_rel(&sj_prof_vm_flag, 0);
     sj_store_rel(&sj_prof_active_flag, 0);
     sj_store_rel(&g_sjprof.active, 0);
@@ -4308,7 +4315,10 @@ static void sj_resume_after_snapshot(int was_active)
   sj_store_rel(&g_sjprof.active, 1);
   if (g_sjprof.opt_zones || g_sjprof.opt_frames) sj_store_rel(&sj_prof_active_flag, 1);
   if (g_sjprof.opt_vm) sj_store_rel(&sj_prof_vm_flag, 1);
-  if (g_sjprof.opt_alloc_bytes > 0) sj_store_rel(&sj_prof_alloc_flag, 1);
+  if (g_sjprof.opt_alloc_bytes > 0) {
+    if (g_sjprof.g) __atomic_store_n(&g_sjprof.g->sj_prof_alloc_on, 1, __ATOMIC_RELEASE);
+    sj_store_rel(&sj_prof_alloc_flag, 1);
+  }
 }
 
 /* ---- Summary Helpers for Lua API ---------------------------------------- */

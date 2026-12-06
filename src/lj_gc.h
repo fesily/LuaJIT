@@ -177,6 +177,9 @@ LJ_FUNC void *lj_mem_realloc_nosample(lua_State *L, void *p,
 #ifdef SJ_USE_SLAB
 LJ_DATA const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1];
 LJ_DATA const uint16_t sj_slab_cls2sz[SJ_SLAB_NCLASSES];
+#if LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+LJ_FUNC void *sj_slab_alloc_nothrow(global_State *g, GCSize sz);
+#endif
 LJ_FUNC void sj_slab_trim(global_State *g);
 LJ_FUNC void sj_slab_destroy(global_State *g);
 #endif

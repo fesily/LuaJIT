@@ -107,7 +107,7 @@
 /* Optimization parameters and their defaults. Length is a char in octal! */
 #ifdef STARVEJIT
 #if LJ_64
-#define SJ_DEFAULT_MAXMCODE	49152
+#define SJ_DEFAULT_MAXMCODE	131072
 #else
 #define SJ_DEFAULT_MAXMCODE	16384
 #endif

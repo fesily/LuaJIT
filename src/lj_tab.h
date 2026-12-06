@@ -65,9 +65,13 @@ LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
 LJ_FUNCA void LJ_FASTCALL lj_tab_new_arg(lua_State *L);
 #if LJ_GC64
 LJ_FUNCA GCtab *lj_tab_new_fb(lua_State *L, const BCIns *pc);
+LJ_FUNC GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl);
 #if LJ_HASJIT
-LJ_FUNC void lj_tab_tnew_fb_hint(global_State *g, GCfunc *fn, const BCIns *pc,
-				 uint32_t *asize, uint32_t *hbits);
+LJ_FUNC GCtab *lj_tab_tnew_fb_hint(global_State *g, GCfunc *fn, const BCIns *pc,
+				   uint32_t *asize, uint32_t *hbits);
+#if defined(SJ_USE_SLAB) && LJ_TARGET_X64
+LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t asize);
+#endif
 #endif
 #endif
 #endif
