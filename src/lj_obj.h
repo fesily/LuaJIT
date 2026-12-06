@@ -621,7 +621,7 @@ typedef struct GCState {
   GCSize threshold;	/* Memory threshold. */
   uint8_t currentwhite;	/* Current white color. */
   uint8_t state;	/* GC state. */
-  uint8_t unused0;
+  uint8_t genflags;	/* Generational GC flags. */
 #if LJ_64
   uint8_t lightudnum;	/* Number of lightuserdata segments - 1. */
 #else
@@ -642,6 +642,17 @@ typedef struct GCState {
   MRef lightudseg;	/* Upper bits of lightuserdata segments. */
 #endif
 } GCState;
+
+/* Cold generational GC state (placed at end of global_State to preserve hot offsets). */
+typedef struct GCGenState {
+  GCRef oldroot;	/* First old object in root list. */
+  GCRef oldudata;	/* First old userdata after mainthread->nextgc. */
+  GCRef oldweak;	/* Live old weak tables (gray, linked via gclist). */
+  GCRef oldthreads;	/* Live old threads (gray, linked via gclist). */
+  GCSize old_bytes;	/* Live heap size baseline after last major GC. */
+  uint32_t *strdirty;	/* Bitset of string hash buckets with young strings. */
+  MSize strdirty_words;	/* Allocated word count of strdirty bitset. */
+} GCGenState;
 
 /* String interning state. */
 typedef struct StrInternState {
@@ -687,6 +698,7 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+  GCGenState gcgen;	/* Generational GC state. */
 #ifdef STARVEJIT
   uint8_t sj_recording_ccall;     /* Currently recording C call via LJ_POST_CCALL. */
   uint8_t sj_ccall_reentered;     /* C call re-entered Lua/GC/hook during recording. */

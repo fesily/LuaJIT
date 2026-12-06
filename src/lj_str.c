@@ -130,14 +130,23 @@ void lj_str_resize(lua_State *L, MSize newmask)
 {
   global_State *g = G(L);
   GCRef *newtab, *oldtab = g->str.tab;
-  MSize i;
+  MSize i, newwords = (newmask >> 5) + 1;
 
   /* No resizing during GC traversal or if already too big. */
   if (g->gc.state == GCSsweepstring || newmask >= LJ_MAX_STRTAB-1)
     return;
 
+  if (newwords > g->gcgen.strdirty_words) {
+    MSize oldwords = g->gcgen.strdirty_words;
+    lj_mem_reallocvec(L, g->gcgen.strdirty, oldwords, newwords, uint32_t);
+    memset(g->gcgen.strdirty + oldwords, 0,
+	   (newwords - oldwords) * sizeof(uint32_t));
+    g->gcgen.strdirty_words = newwords;
+  }
+
   newtab = lj_mem_newvec(L, newmask+1, GCRef);
   memset(newtab, 0, (newmask+1)*sizeof(GCRef));
+  memset(g->gcgen.strdirty, 0, newwords * sizeof(uint32_t));
 
 #if LUAJIT_SECURITY_STRHASH
   /* Check which chains need secondary hashes. */
@@ -204,6 +213,8 @@ void lj_str_resize(lua_State *L, MSize newmask)
       setgcrefr(o->gch.nextgc, newtab[hash]);
       setgcref(newtab[hash], o);
 #endif
+      if (!isblack(o))
+	lj_gc_strdirty(g, hash);
       o = next;
     }
   }
@@ -212,6 +223,10 @@ void lj_str_resize(lua_State *L, MSize newmask)
   lj_str_freetab(g);
   g->str.tab = newtab;
   g->str.mask = newmask;
+  if (newwords < g->gcgen.strdirty_words) {
+    lj_mem_reallocvec(L, g->gcgen.strdirty, g->gcgen.strdirty_words, newwords, uint32_t);
+    g->gcgen.strdirty_words = newwords;
+  }
 }
 
 #if LUAJIT_SECURITY_STRHASH
@@ -235,7 +250,15 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
       if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* String alive? */
 	lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
 		   "sweep of undead string");
-	makewhite(g, o);
+	if (g->gc.genflags & LJ_GC_GEN_SWEEP2GEN) {
+	  if (!iswhite(o)) {
+	    o->gch.marked |= LJ_GC_BLACK;  /* Promote surviving old string. */
+	  } else if (o->gch.marked & LJ_GC_FIXED) {
+	    o->gch.marked = (o->gch.marked & (uint8_t)~LJ_GC_WHITES) | LJ_GC_BLACK;
+	  }
+	} else {
+	  makewhite(g, o);
+	}
       } else {  /* Free dead string. */
 	lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		   "sweep of unlive string");
@@ -255,6 +278,8 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
     u = gcrefu(strtab[hash]);
     setgcrefp(o->gch.nextgc, (u & ~(uintptr_t)1));
     setgcrefp(strtab[hash], ((uintptr_t)o | (u & 1)));
+    if (!isblack(o))
+      lj_gc_strdirty(g, hash);
     o = next;
   }
   /* Try to insert the pending string again. */
@@ -320,6 +345,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   setgcrefp(s->nextgc, (u & ~(uintptr_t)1));
   /* NOBARRIER: The string table is a GC root. */
   setgcrefp(g->str.tab[hash], ((uintptr_t)s | (u & 1)));
+  lj_gc_strdirty(g, hash);
   if (g->str.num++ > g->str.mask)  /* Allow a 100% load factor. */
     lj_str_resize(L, (g->str.mask<<1)+1);  /* Grow string table. */
   return s;  /* Return newly interned string. */
@@ -347,7 +373,10 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
       GCstr *sx = gco2str(o);
       if (sx->hash == hash && sx->len == len) {
 	if (memcmp(str, strdata(sx), len) == 0) {
-	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	  if (isdead(g, o)) {
+	    flipwhite(o);  /* Resurrect if dead. */
+	    lj_gc_strdirty(g, hash & g->str.mask);
+	  }
 	  return sx;  /* Return existing string. */
 	}
 	coll++;

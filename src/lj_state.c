@@ -224,6 +224,11 @@ static void close_state(lua_State *L)
   lj_ctype_freestate(g);
 #endif
   lj_str_freetab(g);
+  if (g->gcgen.strdirty) {
+    lj_mem_freevec(g, g->gcgen.strdirty, g->gcgen.strdirty_words, uint32_t);
+    g->gcgen.strdirty = NULL;
+    g->gcgen.strdirty_words = 0;
+  }
   lj_buf_free(g, &g->tmpbuf);
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #ifdef STARVEJIT
@@ -308,6 +313,7 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
 #endif
   lj_buf_init(NULL, &g->tmpbuf);
   g->gc.state = GCSpause;
+  g->gc.genflags = LJ_GC_GEN_MAJOR2GEN;
   setgcref(g->gc.root, obj2gco(L));
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.total = sizeof(GG_State);
