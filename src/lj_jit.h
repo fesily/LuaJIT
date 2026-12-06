@@ -229,6 +229,8 @@ typedef struct SnapShot {
   uint8_t topslot;	/* Maximum frame extent. */
   uint8_t nent;		/* Number of compressed entries. */
   uint8_t count;	/* Count of taken exits for this snapshot. */
+  uint8_t sj_pic_kind;	/* 0=none, 1=EQ(func,kfunc), 2=EQ(func_pc,kproto) */
+  uint8_t sj_pic_reg;	/* x64 GPR holding dispatch key (0xff=unset, 0xfe=bad) */
 #ifdef STARVEJIT
   uint8_t sj_tc_slot[2]; /* Relative baseslots with recorded tail calls. */
   uint8_t sj_tc_cnt[2];  /* Tail call count at each recorded baseslot. */
@@ -294,13 +296,36 @@ typedef enum {
   LJ_TRLINK_STITCH		/* Trace stitching. */
 } TraceLink;
 
+/* Polymorphic Inline Cache (PIC) hub table for O(1) method dispatch. */
+#define SJPIC_SIZE	64	/* Power of 2; <= 32 targets -> <= 50% load. */
+#define SJPIC_MAX	32	/* Max distinct targets per PIC hub. */
+#define SJPIC_MASK	(SJPIC_SIZE - 1)
+#define SJ_HETERO_SLOTS	64	/* Heterogeneous table lookup PC cache. */
+
+typedef struct SJPICEntry {
+  uintptr_t key;		/* GCfunc * (kind=1) or proto_bc (kind=2). */
+  MCode *target;		/* Target side trace mcode entry. */
+} SJPICEntry;
+
+typedef struct SJPIC {
+  struct SJPIC *next;		/* Next PIC hub owned by same trace. */
+  MCode *stub;			/* Emitted O(1) dispatch stub in MCode area. */
+  MCode *first_mcode;		/* First child mcode (bimorphic -> PIC repatch). */
+  uintptr_t first_key;		/* Dispatch key of first child trace. */
+  ExitNo exitno;		/* Exit number in owning hub trace. */
+  uint16_t count;		/* Number of installed entries in table. */
+  uint8_t kind;			/* 1=GCfunc *, 2=proto_bc. */
+  uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
+  SJPICEntry entries[SJPIC_SIZE];
+} SJPIC;
+
 /* Trace object. */
 typedef struct GCtrace {
   GCHeader;
   uint16_t nsnap;	/* Number of snapshots. */
   IRRef nins;		/* Next IR instruction. Biased with REF_BIAS. */
 #if LJ_GC64
-  uint32_t unused_gc64;
+  uint32_t sj_epoch;	/* Last-active epoch for selective cold eviction. */
 #endif
   GCRef gclist;
   IRIns *ir;		/* IR instructions/constants. Biased with REF_BIAS. */
@@ -328,6 +353,15 @@ typedef struct GCtrace {
   uint8_t topslot;	/* Top stack slot already checked to be allocated. */
   uint8_t linktype;	/* Type of link. */
   uint8_t unused1;
+#if !LJ_GC64
+  uint32_t sj_epoch;	/* Last-active epoch for selective cold eviction. */
+#endif
+  uint32_t sj_hits;	/* Execution/activity counter (decayed on eviction). */
+  SJPIC *sj_pic;	/* Linked list of PIC hubs owned by this trace. */
+  TraceNo1 sj_pic_hub;	/* Hub trace number if this is a PIC child trace. */
+  uint16_t sj_pic_exit;	/* Hub exit number if this is a PIC child trace. */
+  uintptr_t sj_pic_key_func;	/* Entry call GCfunc * for PIC registration. */
+  uintptr_t sj_pic_key_proto;	/* Entry call proto_bc for PIC registration. */
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
 #endif
@@ -528,6 +562,11 @@ typedef struct jit_State {
   TraceNo freetrace;	/* Start of scan for next free trace. */
   MSize sizetrace;	/* Size of trace array. */
   IRRef1 ktrace;	/* Reference to KGC with GCtrace. */
+  uint32_t sj_epoch;	/* Monotonic trace-activity epoch counter. */
+  uint8_t sj_evict_retry; /* Guard against repeated mcode eviction retries. */
+  uintptr_t sj_pic_tmp;	/* Scratch indirect jump target for O(1) PIC stub. */
+  const BCIns *sj_hetero_pc[SJ_HETERO_SLOTS]; /* Heterogeneous HREFK->HREF PCs. */
+  uint32_t sj_hetero_slot; /* Round-robin index into sj_hetero_pc. */
 
   IRRef1 chain[IR__MAX];  /* IR instruction skip-list chain anchors. */
   TRef slot[LJ_MAX_JSLOTS+LJ_STACK_EXTRA];  /* Stack slot map. */

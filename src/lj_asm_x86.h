@@ -76,6 +76,10 @@ static void asm_guardcc(ASMState *as, int cc)
 {
   MCode *target = exitstub_addr(as->J, as->snapno);
   MCode *p = as->mcp;
+#if LJ_64 && LJ_GC64
+  if (!as->sj_in_pic_eq || LJ_UNLIKELY(p == as->invmcp))
+    as->T->snap[as->snapno].sj_pic_reg = 0xfe;  /* Disqualify non-exclusive/inverted guard. */
+#endif
   if (LJ_UNLIKELY(p == as->invmcp)) {
     as->loopinv = 1;
     *(int32_t *)(p+1) = jmprel(as->J, p+5, target);
@@ -2501,6 +2505,30 @@ static void asm_comp(ASMState *as, IRIns *ir)
       else if ((cc & 0xa) == 0x2) cc ^= 0x55;  /* A <-> B, AE <-> BE */
       lref = ir->op2; rref = ir->op1;
     }
+#if LJ_64 && LJ_GC64
+    {
+      int is_pic_eq = 0;
+      if (ir->o == IR_EQ && as->T->snap[as->snapno].sj_pic_kind != 0 &&
+          as->T->snap[as->snapno].sj_pic_reg == 0xff && irref_isk(rref)) {
+        uint8_t pk = as->T->snap[as->snapno].sj_pic_kind;
+        if ((pk == 1 && irt_type(ir->t) == IRT_FUNC) ||
+            (pk == 2 && irt_type(ir->t) == IRT_PGC && !irref_isk(lref) &&
+             IR(lref)->o == IR_FLOAD && IR(lref)->op2 == IRFL_FUNC_PC)) {
+          is_pic_eq = 1;
+        }
+      }
+      if (is_pic_eq) {
+        Reg left = ra_alloc1(as, lref, RSET_GPR);
+        Reg right = asm_fuseloadm(as, rref, rset_exclude(RSET_GPR, left), r64);
+        as->T->snap[as->snapno].sj_pic_reg = (uint8_t)left;
+        as->sj_in_pic_eq = 1;
+        asm_guardcc(as, cc);
+        as->sj_in_pic_eq = 0;
+        emit_mrm(as, XO_CMP, r64 + left, right);
+        return;
+      }
+    }
+#endif
     if (asm_isk32(as, rref, &imm)) {
       IRIns *irl = IR(lref);
       /* Check wether we can use test ins. Not for unsigned, since CF=0. */
@@ -3171,13 +3199,14 @@ static uint32_t asm_x86_inslen(const uint8_t* p)
   }
 }
 
-/* Patch exit jumps of existing machine code to a new target. */
-void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
+/* Patch exit jumps of existing machine code from oldtarget to new target. */
+static void asm_patchexit_target(jit_State *J, GCtrace *T, MCode *oldtarget,
+                                 MCode *target)
 {
   MCode *p = T->mcode;
   MCode *mcarea = lj_mcode_patch(J, p, 0);
   MSize len = T->szmcode;
-  MCode *px = exitstub_addr(J, exitno) - 6;
+  MCode *px = oldtarget - 6;
   MCode *pe = p+len-6;
   MCode *pgc = NULL;
 #if LJ_GC64
@@ -3210,4 +3239,111 @@ void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
   lj_mcode_sync(T->mcode, T->mcode + T->szmcode);
   lj_mcode_patch(J, mcarea, 1);
 }
+
+void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
+{
+  asm_patchexit_target(J, T, exitstub_addr(J, exitno), target);
+}
+
+void lj_asm_repatchexit(jit_State *J, GCtrace *T, MCode *oldtarget,
+                        MCode *target)
+{
+  asm_patchexit_target(J, T, oldtarget, target);
+}
+
+#if LJ_64 && LJ_GC64
+LJ_STATIC_ASSERT(sizeof(SJPICEntry) == 16);
+
+/* Emit O(1) x86-64 Polymorphic Inline Cache (PIC) dispatch stub below `top`.
+** Preserves ALL registers and RSP identically to the hub exit snapshot.
+** Returns emitted stub address or NULL if insufficient space/range.
+*/
+MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
+                       MCode *top, MCode *bot)
+{
+  uint8_t buf[128];
+  uint8_t *p = buf;
+  uint8_t *l_probe, *p_je_hit, *p_je_miss, *l_hit, *l_miss;
+  uint8_t kreg = pic->reg;
+  uintptr_t tbl = (uintptr_t)pic->entries;
+  int32_t tmp_ofs = (int32_t)((intptr_t)&J->sj_pic_tmp -
+                              (intptr_t)J2GG(J)->dispatch);
+  MCode *stub;
+  size_t len;
+
+  if (kreg >= 16 || kreg == RID_ESP || kreg == RID_DISPATCH)
+    return NULL;
+
+  /* Save scratch GPRs (rax, rcx, rdx). */
+  *p++ = 0x50;  /* push rax */
+  *p++ = 0x51;  /* push rcx */
+  *p++ = 0x52;  /* push rdx */
+
+  /* rax = original kreg */
+  if (kreg != RID_EAX) {
+    *p++ = (uint8_t)(0x48 | ((kreg >> 3) << 2));  /* REX.W + REX.R */
+    *p++ = 0x89;                                   /* mov rax, r<kreg> */
+    *p++ = (uint8_t)(0xc0 | ((kreg & 7) << 3));
+  }
+
+  /* Fibonacci hash: slot_byte_ofs = ((eax * 0x9e3779b1u) >> 22) & (SJPIC_MASK << 4) */
+  *p++ = 0x69; *p++ = 0xc8;                        /* imul ecx, eax, imm32 */
+  *(uint32_t *)p = 0x9e3779b1u; p += 4;
+  *p++ = 0xc1; *p++ = 0xe9; *p++ = 22;             /* shr ecx, 22 */
+  *p++ = 0x81; *p++ = 0xe1;                        /* and ecx, SJPIC_MASK<<4 */
+  *(uint32_t *)p = (uint32_t)(SJPIC_MASK << 4); p += 4;
+
+  /* rdx = &pic->entries[0] */
+  *p++ = 0x48; *p++ = 0xba;                        /* movabs rdx, imm64 */
+  *(uint64_t *)p = (uint64_t)tbl; p += 8;
+
+  /* Linear probe loop (load <= 50% -> always terminates on empty key == 0). */
+  l_probe = p;
+  *p++ = 0x48; *p++ = 0x39; *p++ = 0x04; *p++ = 0x0a;              /* cmp [rdx+rcx], rax */
+  *p++ = 0x74; p_je_hit = p++;                                      /* je .hit */
+  *p++ = 0x48; *p++ = 0x83; *p++ = 0x3c; *p++ = 0x0a; *p++ = 0x00;  /* cmp qword [rdx+rcx], 0 */
+  *p++ = 0x74; p_je_miss = p++;                                     /* je .miss */
+  *p++ = 0x83; *p++ = 0xc1; *p++ = 16;                              /* add ecx, 16 */
+  *p++ = 0x81; *p++ = 0xe1;                                         /* and ecx, SJPIC_MASK<<4 */
+  *(uint32_t *)p = (uint32_t)(SJPIC_MASK << 4); p += 4;
+  *p++ = 0xeb;                                                      /* jmp .probe */
+  *p = (uint8_t)(int8_t)(l_probe - (p + 1));
+  p++;
+
+  /* .hit: store entry.target -> [r14+tmp_ofs], restore regs, indirect jmp. */
+  l_hit = p;
+  *p_je_hit = (uint8_t)(int8_t)(l_hit - (p_je_hit + 1));
+  *p++ = 0x48; *p++ = 0x8b; *p++ = 0x44; *p++ = 0x0a; *p++ = 0x08;  /* mov rax, [rdx+rcx+8] */
+  *p++ = 0x49; *p++ = 0x89; *p++ = 0x86;                            /* mov [r14+disp32], rax */
+  *(int32_t *)p = tmp_ofs; p += 4;
+  *p++ = 0x5a;                                                      /* pop rdx */
+  *p++ = 0x59;                                                      /* pop rcx */
+  *p++ = 0x58;                                                      /* pop rax */
+  *p++ = 0x41; *p++ = 0xff; *p++ = 0xa6;                            /* jmp qword [r14+disp32] */
+  *(int32_t *)p = tmp_ofs; p += 4;
+
+  /* .miss: restore regs, direct jmp to hub's exitstub. */
+  l_miss = p;
+  *p_je_miss = (uint8_t)(int8_t)(l_miss - (p_je_miss + 1));
+  *p++ = 0x5a;                                                      /* pop rdx */
+  *p++ = 0x59;                                                      /* pop rcx */
+  *p++ = 0x58;                                                      /* pop rax */
+  *p++ = 0xe9;                                                      /* jmp rel32 */
+  p += 4;
+
+  len = (size_t)(p - buf);
+  if ((size_t)(top - bot) < len + 32)
+    return NULL;
+  stub = (MCode *)(((uintptr_t)(top - len)) & ~(uintptr_t)15);
+  if (stub < bot + 16)
+    return NULL;
+  if (!jmprel_ok(stub + len, miss_target))
+    return NULL;
+
+  *(int32_t *)(buf + len - 4) = jmprel(J, stub + len, miss_target);
+  memcpy(stub, buf, len);
+  lj_mcode_sync(stub, stub + len);
+  return stub;
+}
+#endif
 

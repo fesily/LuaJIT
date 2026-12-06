@@ -397,6 +397,113 @@ void lj_mcode_free(jit_State *J)
   }
 }
 
+/* Reclaim MCode areas containing no live traces and no exitstub groups.
+** Also resets J->mctop on the current area if it contains no live traces.
+** Returns 1 if any MCode space was reclaimed.
+*/
+int lj_mcode_reclaim(jit_State *J)
+{
+  int reclaimed = 0;
+  MCode *prev, *mc;
+  if (!J->mcarea)
+    return 0;
+
+  /* Check if the current area holds any live trace. */
+  {
+    uintptr_t cbase = (uintptr_t)J->mcarea;
+    uintptr_t cend = cbase + J->szmcarea;
+    int has_trace = 0;
+    TraceNo i;
+    for (i = 1; i < J->sizetrace; i++) {
+      GCtrace *T = traceref(J, i);
+      if (T && T != &J->cur) {
+        if (T->mcode) {
+          uintptr_t addr = (uintptr_t)T->mcode;
+          if (addr >= cbase && addr < cend) {
+            has_trace = 1;
+            break;
+          }
+        }
+        {
+          SJPIC *pic;
+          for (pic = T->sj_pic; pic; pic = pic->next) {
+            uintptr_t saddr = (uintptr_t)pic->stub;
+            if (saddr >= cbase && saddr < cend) {
+              has_trace = 1;
+              break;
+            }
+          }
+          if (has_trace) break;
+        }
+      }
+    }
+    if (!has_trace && J->mctop < (MCode *)cend) {
+      J->mctop = (MCode *)cend;
+      reclaimed = 1;
+    }
+  }
+
+  /* Unlink and free older areas with no live traces and no exitstub groups. */
+  prev = J->mcarea;
+  mc = ((MCLink *)prev)->next;
+  while (mc) {
+    MCode *next = ((MCLink *)mc)->next;
+    size_t sz = ((MCLink *)mc)->size;
+    uintptr_t base = (uintptr_t)mc;
+    uintptr_t end = base + sz;
+    int in_use = 0;
+    uint32_t g;
+    TraceNo i;
+
+    for (g = 0; g < LJ_MAX_EXITSTUBGR; g++) {
+      uintptr_t eg = (uintptr_t)J->exitstubgroup[g];
+      if (eg >= base && eg < end) {
+        in_use = 1;
+        break;
+      }
+    }
+    if (!in_use) {
+      for (i = 1; i < J->sizetrace; i++) {
+        GCtrace *T = traceref(J, i);
+        if (T && T != &J->cur) {
+          if (T->mcode) {
+            uintptr_t addr = (uintptr_t)T->mcode;
+            if (addr >= base && addr < end) {
+              in_use = 1;
+              break;
+            }
+          }
+          {
+            SJPIC *pic;
+            for (pic = T->sj_pic; pic; pic = pic->next) {
+              uintptr_t saddr = (uintptr_t)pic->stub;
+              if (saddr >= base && saddr < end) {
+                in_use = 1;
+                break;
+              }
+            }
+            if (in_use) break;
+          }
+        }
+      }
+    }
+    if (!in_use) {
+      /* prev is mapped RX (W^X); temporarily make it writable to unlink mc. */
+      MCode *parea = lj_mcode_patch(J, prev, 0);
+      ((MCLink *)prev)->next = next;
+      lj_mcode_patch(J, parea, 1);
+      J->szallmcarea -= sz;
+      lj_err_deregister_mcode(mc, sz, (uint8_t *)mc + sizeof(MCLink));
+      mcode_free(mc, sz);
+      reclaimed = 1;
+    } else {
+      prev = mc;
+    }
+    mc = next;
+  }
+  return reclaimed;
+}
+
 /* -- MCode transactions -------------------------------------------------- */
 
 /* Reserve the remainder of the current MCode area. */
@@ -461,8 +568,24 @@ void lj_mcode_limiterr(jit_State *J, size_t need)
   maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
   if (need * sizeof(MCode) > sizemcode)
     lj_trace_err(J, LJ_TRERR_MCODEOV);  /* Too long for any area. */
-  if (J->szallmcarea + sizemcode > maxmcode)
+  if (J->szallmcarea + sizemcode > maxmcode) {
+    /* Try selective cold-trace eviction & dead mcode reclamation before
+    ** falling back to a global flush. Cap retries to prevent loops.
+    */
+    if (J->sj_evict_retry < 2 && lj_trace_evict_cold(J, 1)) {
+      J->sj_evict_retry++;
+      if (J->mcarea &&
+          (size_t)(J->mctop - J->mcbot) >= need + 256 &&
+          (size_t)(J->mctop - J->mcbot) >= (J->szmcarea >> 1)) {
+        lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry in reclaimed area. */
+      }
+      if (J->szallmcarea + sizemcode <= maxmcode) {
+        mcode_allocarea(J);
+        lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
+      }
+    }
     lj_trace_err(J, LJ_TRERR_MCODEAL);
+  }
   mcode_allocarea(J);
   lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
 }

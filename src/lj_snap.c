@@ -177,6 +177,8 @@ static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
   snap->mcofs = 0;
   snap->nslots = (uint8_t)nslots;
   snap->count = 0;
+  snap->sj_pic_kind = 0;
+  snap->sj_pic_reg = 0xff;
 #ifdef STARVEJIT
   snap->sj_tc_slot[0] = snap->sj_tc_slot[1] = 0;
   snap->sj_tc_cnt[0] = snap->sj_tc_cnt[1] = 0;

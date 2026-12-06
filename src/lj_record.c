@@ -794,11 +794,19 @@ static void rec_profile_ret(jit_State *J)
 /* -- Record calls and returns -------------------------------------------- */
 
 /* Specialize to the runtime value of the called function or its prototype. */
-static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
+static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr, int pic_call)
 {
   TRef kfunc;
   if (isluafunc(fn)) {
     GCproto *pt = funcproto(fn);
+    if (pic_call) {
+      if (J->parent != 0 && J->cur.sj_pic_key_func == 0 && J->cur.nsnap == 1) {
+        J->cur.sj_pic_key_func = (uintptr_t)fn;
+        J->cur.sj_pic_key_proto = (uintptr_t)proto_bc(pt);
+      }
+      J->cur.snap[J->cur.nsnap - 1].sj_pic_kind =
+        (pt->flags >= PROTO_CLC_POLY) ? 2 : 1;
+    }
     /* Too many closures created? Probably not a monomorphic function. */
 #ifdef STARVEJIT
     if (pt->flags >= PROTO_CLC_POLY ||
@@ -834,12 +842,14 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
 }
 
 /* Record call setup. */
-static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
+static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs,
+                              int *out_pic_call)
 {
   RecordIndex ix;
   TValue *functv = &J->L->base[func];
   TRef kfunc, *fbase = &J->base[func];
   ptrdiff_t i;
+  int pic_call = 0;
   (void)getslot(J, func); /* Ensure func has a reference. */
   for (i = 1; i <= nargs; i++)
     (void)getslot(J, func+LJ_FR2+i);  /* Ensure all args have a reference. */
@@ -855,8 +865,25 @@ static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 #endif
     fbase[0] = ix.mobj;  /* Replace function. */
     functv = &ix.mobjv;
+  } else if (!tref_isk(fbase[0]) && J->pt &&
+             (bc_op(*J->pc) == BC_CALL || bc_op(*J->pc) == BC_CALLM ||
+              bc_op(*J->pc) == BC_CALLT || bc_op(*J->pc) == BC_CALLMT)) {
+    /* Dedicated pre-call snapshot when prior guards (e.g., TGETS / metatable
+    ** lookup) were emitted since the last snapshot, so polymorphic misses
+    ** resume at BC_CALL with the looked-up function already in a register.
+    ** When no prior guards exist, keep the current snapshot intact (preserving
+    ** snap #0 for side-loop formation).
+    */
+    if (irt_isguard(J->guardemit) &&
+        !(J->parent != 0 && J->cur.nsnap == 1) &&
+        !(J->parent == 0 && J->cur.nsnap == 1 && J->cur.snap[0].nent == 0 &&
+          bc_op(J->cur.startins) == BC_FORL))
+      lj_snap_add(J);
+    pic_call = 1;
   }
-  kfunc = rec_call_specialize(J, funcV(functv), fbase[0]);
+  kfunc = rec_call_specialize(J, funcV(functv), fbase[0], pic_call);
+  if (out_pic_call)
+    *out_pic_call = pic_call && isluafunc(funcV(functv));
 #if LJ_FR2
   fbase[0] = kfunc;
   fbase[1] = TREF_FRAME;
@@ -870,13 +897,16 @@ static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 /* Record call. */
 void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
-  (void)rec_call_setup(J, func, nargs);
+  int pic_call = 0;
+  (void)rec_call_setup(J, func, nargs, &pic_call);
   /* Bump frame. */
   J->framedepth++;
   J->base += func+1+LJ_FR2;
   J->baseslot += func+1+LJ_FR2;
   if (J->baseslot + J->maxslot >= LJ_MAX_JSLOTS)
     lj_trace_err(J, LJ_TRERR_STACKOV);
+  if (pic_call)
+    J->needsnap = 1;  /* Isolate call-target guard from callee guards. */
 }
 
 #ifdef STARVEJIT
@@ -997,8 +1027,9 @@ nyi:
 /* Record tail call. */
 void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
+  int pic_call = 0;
 #ifdef STARVEJIT
-  GCfunc *fn = rec_call_setup(J, func, nargs);
+  GCfunc *fn = rec_call_setup(J, func, nargs, &pic_call);
   if (!isluafunc(fn)) {
     /* Lua 5.1 parity: tail-calling a C/fast function preserves the Lua caller
     ** frame and returns to the paired BC_RETM immediately after BC_CALLT.
@@ -1015,7 +1046,7 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
   }
   sj_clear_preclosed_from(J, J->baseslot);
 #else
-  (void)rec_call_setup(J, func, nargs);
+  (void)rec_call_setup(J, func, nargs, &pic_call);
 #endif
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
@@ -1029,6 +1060,8 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
   if (LJ_FR2 && J->baseslot == 2)
     J->base[func+1] = TREF_FRAME;
   memmove(&J->base[-1-LJ_FR2], &J->base[func], sizeof(TRef)*(J->maxslot+1+LJ_FR2));
+  if (pic_call)
+    J->needsnap = 1;  /* Isolate call-target guard from callee guards. */
   /* Note: the new TREF_FRAME is now at J->base[-1] (even for slot #0). */
 #ifdef STARVEJIT
   if (isluafunc(J->fn) && J->baseslot <= 255) {
@@ -1609,6 +1642,59 @@ static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
   emitir(IRTGI(IR_ABC), asizeref, ikey);  /* Emit regular bounds check. */
 }
 
+/* Detect heterogeneous table layouts at a constant string-key lookup site
+** so we emit layout-agnostic IR_HREF instead of cascading IR_HREFK misses.
+*/
+static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
+{
+  uint32_t i;
+  const BCIns *pc = J->pc;
+  for (i = 0; i < SJ_HETERO_SLOTS; i++) {
+    if (J->sj_hetero_pc[i] == pc)
+      return 1;
+  }
+  if (J->parent) {
+    GCtrace *P = traceref(J, J->parent);
+    if (P && J->exitno < P->nsnap) {
+      IRRef start = P->snap[J->exitno].ref;
+      IRRef end = (J->exitno + 1 < P->nsnap) ? P->snap[J->exitno + 1].ref : P->nins;
+      IRRef ref;
+      int hmask_diff = 0;
+      int key_match = 0;
+      for (ref = start; ref < end; ref++) {
+        IRIns *ir = &P->ir[ref];
+        if (ir->o == IR_EQ && ir->op1 >= REF_FIRST && irref_isk(ir->op2)) {
+          IRIns *irl = &P->ir[ir->op1];
+          if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_HMASK &&
+              P->ir[ir->op2].i != (int32_t)t->hmask) {
+            hmask_diff = 1;
+          }
+        } else if (ir->o == IR_HREFK && irref_isk(ir->op2)) {
+          IRIns *irk = &P->ir[ir->op2];
+          if (irk->o == IR_KSLOT && irref_isk(irk->op1)) {
+            IRIns *irs = &P->ir[irk->op1];
+            if (irs->o == IR_KGC && irt_isstr(irs->t) && ir_kstr(irs) == kstr) {
+              if ((GCSize)irk->op2 != hslot / sizeof(Node) || hmask_diff)
+                key_match = 1;
+            }
+          }
+        } else if (ir->o == IR_HREF && irref_isk(ir->op2)) {
+          IRIns *irs = &P->ir[ir->op2];
+          if (irs->o == IR_KGC && irt_isstr(irs->t) && ir_kstr(irs) == kstr) {
+            key_match = 1;
+          }
+        }
+      }
+      if (key_match) {
+        J->sj_hetero_pc[J->sj_hetero_slot] = pc;
+        J->sj_hetero_slot = (J->sj_hetero_slot + 1) & (SJ_HETERO_SLOTS - 1);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 /* Record indexed key lookup. */
 static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 			IRType1 *rbguard)
@@ -1689,7 +1775,8 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     /* Optimize lookup of constant hash keys. */
     GCSize hslot = (GCSize)((char *)ix->oldv-(char *)&noderef(t->node)[0].val);
     if (hslot <= t->hmask*(GCSize)sizeof(Node) &&
-	hslot <= 65535*(GCSize)sizeof(Node)) {
+	hslot <= 65535*(GCSize)sizeof(Node) &&
+	!(tref_isstr(key) && sj_is_hetero_hrefk(J, t, strV(&ix->keyv), hslot))) {
       TRef node, kslot, hm;
       *rbref = J->cur.nins;  /* Mark possible rollback point. */
       *rbguard = J->guardemit;

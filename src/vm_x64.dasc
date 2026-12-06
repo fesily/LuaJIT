@@ -4900,6 +4900,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_AD	// RA = base (ignored), RD = traceno
     |  mov RA, [DISPATCH+DISPATCH_J(trace)]
     |  mov TRACE:RD, [RA+RD*8]
+    |  mov RAd, [DISPATCH+DISPATCH_J(sj_epoch)]
+    |  mov dword TRACE:RD->sj_epoch, RAd
+    |  add dword TRACE:RD->sj_hits, 1
     |  mov RD, TRACE:RD->mcode
     |  mov L:RB, SAVE_L
     |  mov [DISPATCH+DISPATCH_GL(jit_base)], BASE
