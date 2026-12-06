@@ -1251,6 +1251,7 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
   switch (what) {
   case LUA_GCSTOP:
     g->gc.threshold = LJ_MAX_MEM;
+    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_MINORPEND;
     break;
   case LUA_GCRESTART:
     g->gc.threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;

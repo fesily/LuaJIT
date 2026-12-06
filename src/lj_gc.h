@@ -28,6 +28,18 @@ enum {
 #define LJ_GC_COLORS	(LJ_GC_WHITES | LJ_GC_BLACK)
 #define LJ_GC_WEAK	(LJ_GC_WEAKKEY | LJ_GC_WEAKVAL)
 
+/* Generational GC flags (stored in g->gc.genflags). */
+#define LJ_GC_GEN_ACTIVE	0x01	/* Generational mode active. */
+#define LJ_GC_GEN_SWEEP2GEN	0x02	/* Major sweep promoting into gen mode. */
+#define LJ_GC_GEN_MAJOR2GEN	0x04	/* Major mark will enter SWEEP2GEN. */
+#define LJ_GC_GEN_WHITENING	0x08	/* Incremental whitening before major mark. */
+#define LJ_GC_GEN_MINORPEND	0x10	/* Minor GC deferred from JIT trace exit. */
+#define LJ_GC_GEN_NEEDMAJOR	0x20	/* Major GC pending after finalizers. */
+
+/* Mark a string hash bucket as containing a young (non-black) string. */
+#define lj_gc_strdirty(g, h) \
+  ((g)->gcgen.strdirty[(h) >> 5] |= (1u << ((h) & 31)))
+
 /* Macros to test and set GCobj colors. */
 #define iswhite(x)	((x)->gch.marked & LJ_GC_WHITES)
 #define isblack(x)	((x)->gch.marked & LJ_GC_BLACK)
@@ -83,7 +95,8 @@ static LJ_AINLINE void lj_gc_barrierback(global_State *g, GCtab *t)
   GCobj *o = obj2gco(t);
   lj_assertG(isblack(o) && !isdead(g, o),
 	     "bad object states for backward barrier");
-  lj_assertG(g->gc.state != GCSfinalize && g->gc.state != GCSpause,
+  lj_assertG((g->gc.state != GCSfinalize && g->gc.state != GCSpause) ||
+	     (g->gc.genflags & LJ_GC_GEN_ACTIVE),
 	     "bad GC state");
   black2gray(o);
   setgcrefr(t->gclist, g->gc.grayagain);
