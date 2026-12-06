@@ -22,6 +22,8 @@
 #include "lj_jit.h"
 #ifdef STARVEJIT
 #include "lj_ffrecord.h"
+#include "lj_trace.h"
+#include "sj_profiler.h"
 #endif
 #endif
 
@@ -549,8 +551,66 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
     if (g->sj_in_jit_ccall) g->sj_ccall_force_exit = 1;
   }
 #endif
-  if (name)
+  if (name) {
     copyTV(L, o, L->top-1);
+#ifdef STARVEJIT
+    /* Mutating an active local via debug.setlocal breaks immutability and
+    ** pre-closing assumptions on child protos capturing that slot.
+    */
+    if (ar->i_ci != SJ_TAILCALL_CI && n > 0) {
+      TValue *frame = tvref(L->stack) + ((uint32_t)ar->i_ci & 0xffff);
+      GCfunc *fn = frame_func(frame);
+      if (isluafunc(fn)) {
+	GCproto *pt = funcproto(fn);
+	int invalidated = 0;
+	if ((pt->flags & PROTO_CHILD)) {
+	  BCReg slot = (BCReg)(n - 1);
+	  ptrdiff_t k;
+	  for (k = -(ptrdiff_t)pt->sizekgc; k < 0; k++) {
+	    GCobj *gco = proto_kgc(pt, k);
+	    if (gco->gch.gct == ~LJ_TPROTO) {
+	      GCproto *cpt = gco2pt(gco);
+	      uint16_t *uv = proto_uv(cpt);
+	      MSize ui, nuv = cpt->sizeuv;
+	      for (ui = 0; ui < nuv; ui++) {
+		if ((uv[ui] & PROTO_UV_LOCAL) &&
+		    (BCReg)(uv[ui] & 0xff) == slot &&
+		    (uv[ui] & (PROTO_UV_PRECLOSE | PROTO_UV_IMMUTABLE))) {
+		  uv[ui] &= (uint16_t)~(PROTO_UV_PRECLOSE | PROTO_UV_IMMUTABLE);
+		  invalidated = 1;
+		}
+	      }
+	    }
+	  }
+	}
+	{
+	  GCobj *ou = gcref(L->openupval);
+	  while (ou != NULL) {
+	    GCupval *uv = gco2uv(ou);
+	    if (uvval(uv) == o) {
+	      if (uv->immutable) {
+		uv->immutable = 0;
+		invalidated = 1;
+	      }
+	      break;
+	    }
+	    if (uvval(uv) < o) break;
+	    ou = gcref(uv->nextgc);
+	  }
+	}
+#if LJ_HASJIT
+	if (invalidated && G2J(G(L))->sizetrace > 0) {
+	  if (LJ_UNLIKELY(sj_prof_vm_flag))
+	    sj_prof_set_flush_reason(G2J(G(L)), SJ_PROF_FLUSH_SETUPVAL);
+	  lj_trace_flushall(L);
+	}
+#else
+	UNUSED(invalidated);
+#endif
+      }
+    }
+#endif
+  }
   L->top--;
   return name;
 }

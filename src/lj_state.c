@@ -38,7 +38,11 @@
 /* Stack sizes. */
 #define LJ_STACK_MIN	LUA_MINSTACK	/* Min. stack size. */
 #define LJ_STACK_MAX	LUAI_MAXSTACK	/* Max. stack size. */
+#ifdef STARVEJIT
+#define LJ_STACK_START	64			/* Starting stack size (coroutine C-call headroom). */
+#else
 #define LJ_STACK_START	(2*LJ_STACK_MIN)	/* Starting stack size. */
+#endif
 #define LJ_STACK_MAXEX	(LJ_STACK_MAX + 1 + LJ_STACK_EXTRA)
 #define LJ_STACK_ERREX	(1 + 2*LJ_STACK_MIN)	/* Extra for error handling. */
 
@@ -250,6 +254,11 @@ static void close_state(lua_State *L)
     lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
     L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
   }
+  if (g->sj_ccall_poly_ext) {
+    lj_mem_freevec(g, g->sj_ccall_poly_ext, g->sj_ccall_poly_ext_cap, TValue);
+    g->sj_ccall_poly_ext = NULL;
+    g->sj_ccall_poly_ext_cap = 0;
+  }
 #endif
 #if LJ_64
   if (mref(g->gc.lightudseg, uint32_t)) {
@@ -427,6 +436,11 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
   if (L->sj_tc) {
     lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
     L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
+  }
+  if (g->sj_ccall_poly_ext) {
+    lj_mem_freevec(g, g->sj_ccall_poly_ext, g->sj_ccall_poly_ext_cap, TValue);
+    g->sj_ccall_poly_ext = NULL;
+    g->sj_ccall_poly_ext_cap = 0;
   }
 #endif
   lj_mem_freet(g, L);

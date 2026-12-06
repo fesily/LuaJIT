@@ -101,6 +101,16 @@ static void gc_mark_gcroot(global_State *g)
   for (i = 0; i < GCROOT_MAX; i++)
     if (gcref(g->gcroot[i]) != NULL)
       gc_markobj(g, gcref(g->gcroot[i]));
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(g->sj_ccall_poly_flag)) {
+    uint32_t j, n = g->sj_ccall_poly_nwant;
+    TValue *src = (n <= SJ_CCALL_MAXRES) ? g->sj_ccall_poly : g->sj_ccall_poly_ext;
+    if (src) {
+      for (j = 0; j < n; j++)
+        gc_marktv(g, &src[j]);
+    }
+  }
+#endif
 }
 
 /* Start a GC cycle and mark the root set. */
@@ -279,6 +289,22 @@ static void gc_traverse_trace(global_State *g, GCtrace *T)
   if (T->nextroot) gc_marktrace(g, T->nextroot);
   if (T->nextside) gc_marktrace(g, T->nextside);
   gc_markobj(g, gcref(T->startpt));
+#ifdef STARVEJIT
+  {
+    SJPIC *pic;
+    for (pic = T->sj_pic; pic; pic = pic->next) {
+      if (gcref(pic->first_anchor))
+        gc_markobj(g, gcref(pic->first_anchor));
+      if (pic->stub) {
+        uint32_t i;
+        for (i = 0; i < SJPIC_SIZE; i++) {
+          if (gcref(pic->anchors[i]))
+            gc_markobj(g, gcref(pic->anchors[i]));
+        }
+      }
+    }
+  }
+#endif
 }
 
 /* The current trace is a GC root while not anchored in the prototype (yet). */

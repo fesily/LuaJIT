@@ -16,6 +16,7 @@
 #include "lj_dispatch.h"
 #include "lj_prng.h"
 #ifdef STARVEJIT
+#include <stdlib.h>
 #include "sj_profiler.h"
 #endif
 #endif
@@ -233,10 +234,12 @@ static void *mcode_alloc_at_TEST(jit_State *J, uintptr_t hint, size_t sz, int pr
 #define MCPROT_GEN	MCPROT_RWX
 #define MCPROT_RUN	MCPROT_RWX
 
+#ifndef STARVEJIT
 static void mcode_protect(jit_State *J, int prot)
 {
   UNUSED(J); UNUSED(prot);
 }
+#endif
 
 #else
 
@@ -251,6 +254,7 @@ static void mcode_protect(jit_State *J, int prot)
 #define MCPROT_GEN	MCPROT_RW
 #define MCPROT_RUN	MCPROT_RX
 
+#ifndef STARVEJIT
 /* Change protection of MCode area. */
 static void mcode_protect(jit_State *J, int prot)
 {
@@ -259,6 +263,7 @@ static void mcode_protect(jit_State *J, int prot)
     J->mcprot = prot;
   }
 }
+#endif
 
 #endif
 
@@ -378,6 +383,550 @@ static void *mcode_alloc(jit_State *J, size_t sz)
 #endif
 
 /* -- MCode area management ----------------------------------------------- */
+
+#ifdef STARVEJIT
+
+#define SJ_ESTUB_SLAB_SIZE	16384u
+
+typedef struct MCFreeBlock {
+  MCode *bot;
+  MCode *top;
+  struct MCFreeBlock *next;
+} MCFreeBlock;
+
+typedef struct MCSlab {
+  MCode *area;
+  MCode *usable_bot;
+  MCode *usable_top;
+  size_t size;
+  size_t free_bytes;
+  size_t max_free;
+  int prot;
+  MCFreeBlock *free_list;
+  struct MCSlab *next;
+} MCSlab;
+
+static void mcode_slab_protect(jit_State *J, MCSlab *slab, int prot)
+{
+  if (slab->prot != prot) {
+    mcode_setprot(J, slab->area, slab->size, prot);
+    slab->prot = prot;
+    if (slab->area == J->mcarea)
+      J->mcprot = prot;
+  }
+}
+
+static void mcode_slab_recalc_max(MCSlab *slab)
+{
+  size_t mx = 0;
+  MCFreeBlock *b;
+  for (b = slab->free_list; b; b = b->next) {
+    size_t sz = (size_t)((char *)b->top - (char *)b->bot);
+    if (sz > mx) mx = sz;
+  }
+  slab->max_free = mx;
+}
+
+static void mcode_slab_free_range(jit_State *J, MCSlab *slab,
+                                  MCode *bot, MCode *top)
+{
+  MCFreeBlock *prev = NULL, *cur = slab->free_list, *merged;
+  size_t add_sz, msz;
+  if (bot >= top) return;
+  lj_assertJ(bot >= slab->usable_bot && top <= slab->usable_top,
+             "MCode free range outside slab");
+  add_sz = (size_t)((char *)top - (char *)bot);
+  while (cur && cur->bot < bot) {
+    prev = cur;
+    cur = cur->next;
+  }
+  lj_assertJ(!prev || prev->top <= bot, "MCode free block overlaps prev");
+  lj_assertJ(!cur || top <= cur->bot, "MCode free block overlaps next");
+
+  if (prev && prev->top == bot && cur && top == cur->bot) {
+    prev->top = cur->top;
+    prev->next = cur->next;
+    free(cur);
+    merged = prev;
+  } else if (prev && prev->top == bot) {
+    prev->top = top;
+    merged = prev;
+  } else if (cur && top == cur->bot) {
+    cur->bot = bot;
+    merged = cur;
+  } else {
+    MCFreeBlock *n = (MCFreeBlock *)malloc(sizeof(MCFreeBlock));
+    if (!n) return;
+    n->bot = bot;
+    n->top = top;
+    n->next = cur;
+    if (prev) prev->next = n;
+    else slab->free_list = n;
+    merged = n;
+  }
+  slab->free_bytes += add_sz;
+  J->sj_mcfree_bytes += add_sz;
+  msz = (size_t)((char *)merged->top - (char *)merged->bot);
+  if (msz > slab->max_free)
+    slab->max_free = msz;
+}
+
+static MCSlab *mcode_allocarea_slab(jit_State *J)
+{
+  MCode *oldarea = J->mcarea;
+  size_t sz = (size_t)J->param[JIT_P_sizemcode] << 10;
+  MCode *area = (MCode *)mcode_alloc(J, sz);
+  MCode *ubot, *utop;
+  MCSlab *slab;
+  MCFreeBlock *blk;
+  size_t usz;
+
+  slab = (MCSlab *)malloc(sizeof(MCSlab));
+  blk = (MCFreeBlock *)malloc(sizeof(MCFreeBlock));
+  if (!slab || !blk) {
+    free(slab);
+    free(blk);
+    mcode_free(area, sz);
+    lj_trace_err(J, LJ_TRERR_MCODEAL);
+  }
+
+  ((MCLink *)area)->next = oldarea;
+  ((MCLink *)area)->size = sz;
+  ubot = (MCode *)lj_err_register_mcode(area, sz, (uint8_t *)area + sizeof(MCLink));
+  utop = (MCode *)((char *)area + sz);
+  usz = (size_t)((char *)utop - (char *)ubot);
+
+  J->mcarea = area;
+  J->szmcarea = sz;
+  J->mcprot = MCPROT_GEN;
+  J->mctop = utop;
+  J->mcbot = ubot;
+  J->szallmcarea += sz;
+
+  blk->bot = ubot;
+  blk->top = utop;
+  blk->next = NULL;
+
+  slab->area = area;
+  slab->usable_bot = ubot;
+  slab->usable_top = utop;
+  slab->size = sz;
+  slab->free_bytes = usz;
+  slab->max_free = usz;
+  slab->prot = MCPROT_GEN;
+  slab->free_list = blk;
+  slab->next = J->sj_mcslabs;
+  J->sj_mcslabs = slab;
+  J->sj_mcfree_bytes += usz;
+  return slab;
+}
+
+/* Dedicated 16 KB exit-stub slab helpers. */
+MCode *lj_mcode_estub_begin(jit_State *J)
+{
+  if (!J->sj_estub_area) {
+    MCode *p = (MCode *)mcode_alloc(J, SJ_ESTUB_SLAB_SIZE);
+    J->sj_estub_area = p;
+    J->sj_estub_cur = p;
+    J->sj_estub_end = (MCode *)((char *)p + SJ_ESTUB_SLAB_SIZE);
+    J->sj_estub_size = SJ_ESTUB_SLAB_SIZE;
+  } else {
+    mcode_setprot(J, J->sj_estub_area, J->sj_estub_size, MCPROT_GEN);
+  }
+  return J->sj_estub_cur;
+}
+
+void lj_mcode_estub_end(jit_State *J, MCode *start)
+{
+  lj_mcode_sync(start, J->sj_estub_cur);
+  mcode_setprot(J, J->sj_estub_area, J->sj_estub_size, MCPROT_RUN);
+}
+
+/* Return an exact MCode range [ptr, ptr + sz) to its slab's coalesced free list. */
+size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz)
+{
+  MCSlab *slab;
+  uintptr_t addr;
+  if (!ptr || sz == 0) return 0;
+  addr = (uintptr_t)ptr;
+  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+    if (addr >= (uintptr_t)slab->usable_bot &&
+        addr + sz <= (uintptr_t)slab->usable_top) {
+      mcode_slab_free_range(J, slab, ptr, (MCode *)((char *)ptr + sz));
+      return (size_t)sz;
+    }
+  }
+  lj_assertJ(0, "MCode block not found in any slab");
+  return 0;
+}
+
+int lj_mcode_has_block(jit_State *J, size_t need)
+{
+  MCSlab *slab;
+  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+    if (slab->max_free >= need)
+      return 1;
+  }
+  return 0;
+}
+
+static void mcode_find_best_block(jit_State *J, size_t min_sz,
+                                  MCSlab **out_slab,
+                                  MCFreeBlock **out_prev,
+                                  MCFreeBlock **out_blk)
+{
+  MCSlab *slab, *best_slab = NULL;
+  MCFreeBlock *best_prev = NULL, *best_blk = NULL;
+  size_t best_sz = ~(size_t)0;
+
+  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+    MCFreeBlock *prev = NULL, *b;
+    if (slab->max_free < min_sz) continue;
+    for (b = slab->free_list; b; prev = b, b = b->next) {
+      size_t sz = (size_t)((char *)b->top - (char *)b->bot);
+      if (sz >= min_sz && sz < best_sz) {
+        best_sz = sz;
+        best_slab = slab;
+        best_prev = prev;
+        best_blk = b;
+        if (sz == min_sz) goto found;
+      }
+    }
+  }
+found:
+  *out_slab = best_slab;
+  *out_prev = best_prev;
+  *out_blk = best_blk;
+}
+
+static void mcode_find_largest_block(jit_State *J, size_t min_sz,
+                                     MCSlab **out_slab,
+                                     MCFreeBlock **out_prev,
+                                     MCFreeBlock **out_blk)
+{
+  MCSlab *slab, *best_slab = NULL;
+  MCFreeBlock *best_prev = NULL, *best_blk = NULL;
+  size_t best_sz = 0;
+
+  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+    MCFreeBlock *prev = NULL, *b;
+    if (slab->max_free < min_sz || slab->max_free <= best_sz) continue;
+    for (b = slab->free_list; b; prev = b, b = b->next) {
+      size_t sz = (size_t)((char *)b->top - (char *)b->bot);
+      if (sz >= min_sz && sz > best_sz) {
+        best_sz = sz;
+        best_slab = slab;
+        best_prev = prev;
+        best_blk = b;
+      }
+    }
+  }
+  *out_slab = best_slab;
+  *out_prev = best_prev;
+  *out_blk = best_blk;
+}
+
+/* Free all MCode areas (regular slabs + dedicated exit-stub slab). */
+void lj_mcode_free(jit_State *J)
+{
+  MCSlab *slab = J->sj_mcslabs;
+  J->sj_mcslabs = NULL;
+  J->sj_mcres_slab = NULL;
+  J->sj_mcres_bot_orig = NULL;
+  J->sj_mcres_bot = NULL;
+  J->sj_mcres_top_orig = NULL;
+  J->sj_mcres_minneed = 0;
+  J->sj_mcfree_bytes = 0;
+  J->mcarea = NULL;
+  J->szmcarea = 0;
+  J->szallmcarea = 0;
+  while (slab) {
+    MCSlab *next = slab->next;
+    MCFreeBlock *blk = slab->free_list;
+    while (blk) {
+      MCFreeBlock *bnext = blk->next;
+      free(blk);
+      blk = bnext;
+    }
+    lj_err_deregister_mcode(slab->area, slab->size,
+                            (uint8_t *)slab->area + sizeof(MCLink));
+    mcode_free(slab->area, slab->size);
+    free(slab);
+    slab = next;
+  }
+  if (J->sj_estub_area) {
+    mcode_free(J->sj_estub_area, J->sj_estub_size);
+    J->sj_estub_area = NULL;
+    J->sj_estub_cur = NULL;
+    J->sj_estub_end = NULL;
+    J->sj_estub_size = 0;
+  }
+}
+
+/* Unmap any regular slab whose coalesced free block spans the full usable slab
+** (keeping at least one slab allocated to avoid mmap thrash).
+** Returns 1 if any full OS slab was unmapped.
+*/
+int lj_mcode_reclaim(jit_State *J)
+{
+  int reclaimed = 0;
+  MCSlab *prev = NULL, *slab = J->sj_mcslabs;
+
+  while (slab) {
+    MCSlab *next = slab->next;
+    size_t usable_sz = (size_t)((char *)slab->usable_top - (char *)slab->usable_bot);
+    int can_unmap = (slab != J->sj_mcres_slab) &&
+                    (slab->free_bytes == usable_sz) &&
+                    (J->sj_mcslabs->next != NULL);
+    if (can_unmap) {
+#ifdef LUA_USE_ASSERT
+      {
+        uint32_t g;
+        uintptr_t base = (uintptr_t)slab->area;
+        uintptr_t end = base + slab->size;
+        for (g = 0; g < LJ_MAX_EXITSTUBGR; g++) {
+          uintptr_t eg = (uintptr_t)J->exitstubgroup[g];
+          lj_assertJ(!(eg >= base && eg < end),
+                     "exitstubgroup inside regular MCode slab");
+        }
+      }
+#endif
+      MCode *area = slab->area;
+      MCode *next_area = ((MCLink *)area)->next;
+      size_t sz = slab->size;
+      MCFreeBlock *blk = slab->free_list;
+
+      if (prev) {
+        MCode *parea = lj_mcode_patch(J, prev->area, 0);
+        ((MCLink *)prev->area)->next = next_area;
+        lj_mcode_patch(J, parea, 1);
+        prev->next = next;
+      } else {
+        J->sj_mcslabs = next;
+        J->mcarea = next->area;
+        J->szmcarea = next->size;
+        J->mcprot = next->prot;
+      }
+      J->szallmcarea -= sz;
+      J->sj_mcfree_bytes -= slab->free_bytes;
+      while (blk) {
+        MCFreeBlock *bnext = blk->next;
+        free(blk);
+        blk = bnext;
+      }
+      lj_err_deregister_mcode(area, sz, (uint8_t *)area + sizeof(MCLink));
+      mcode_free(area, sz);
+      free(slab);
+      reclaimed = 1;
+    } else {
+      prev = slab;
+    }
+    slab = next;
+  }
+  return reclaimed;
+}
+
+/* -- MCode transactions -------------------------------------------------- */
+
+/* Reserve a contiguous free MCode block >= needed bytes (sub-slab aware). */
+MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
+{
+  size_t sizemcode = (size_t)J->param[JIT_P_sizemcode] << 10;
+  size_t maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
+  size_t req = J->sj_mcres_minneed;
+  MCSlab *best_slab = NULL;
+  MCFreeBlock *best_prev = NULL, *best_blk = NULL;
+  size_t bsz;
+
+  lj_assertJ(J->sj_mcres_slab == NULL, "nested mcode reserve");
+  if (req == 0) {
+    size_t nins = (J->cur.nins > REF_FIRST) ? (size_t)(J->cur.nins - REF_FIRST) : 16u;
+    req = nins * 20u + 512u;
+    if (sizemcode > 512u && req > sizemcode - 512u)
+      req = sizemcode - 512u;
+  }
+
+  mcode_find_best_block(J, req, &best_slab, &best_prev, &best_blk);
+  if (!best_blk) {
+    if (!J->sj_mcslabs || J->szallmcarea + sizemcode <= maxmcode) {
+      mcode_allocarea_slab(J);
+      mcode_find_best_block(J, req, &best_slab, &best_prev, &best_blk);
+    } else {
+      while (!best_blk && J->sj_evict_retry < 3 && lj_trace_evict_cold(J, 1)) {
+        J->sj_evict_retry++;
+        mcode_find_best_block(J, req, &best_slab, &best_prev, &best_blk);
+        if (!best_blk && J->szallmcarea + sizemcode <= maxmcode) {
+          mcode_allocarea_slab(J);
+          mcode_find_best_block(J, req, &best_slab, &best_prev, &best_blk);
+        }
+      }
+    }
+  }
+  if (!best_blk && J->sj_mcres_minneed == 0) {
+    /* Heuristic size estimate exceeded largest hole; try the largest available
+    ** hole (>= 384 B) before giving up.
+    */
+    mcode_find_largest_block(J, 384u, &best_slab, &best_prev, &best_blk);
+  }
+  if (!best_blk) {
+    J->sj_mcres_minneed = 0;
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_FULL);
+    lj_trace_err(J, LJ_TRERR_MCODEAL);
+  }
+
+  bsz = (size_t)((char *)best_blk->top - (char *)best_blk->bot);
+  if (best_prev) best_prev->next = best_blk->next;
+  else best_slab->free_list = best_blk->next;
+  best_slab->free_bytes -= bsz;
+  J->sj_mcfree_bytes -= bsz;
+  if (bsz == best_slab->max_free)
+    mcode_slab_recalc_max(best_slab);
+
+  J->sj_mcres_slab = best_slab;
+  J->sj_mcres_bot_orig = best_blk->bot;
+  J->sj_mcres_bot = best_blk->bot;
+  J->sj_mcres_top_orig = best_blk->top;
+  free(best_blk);
+
+  mcode_slab_protect(J, best_slab, MCPROT_GEN);
+  *lim = J->sj_mcres_bot;
+  return J->sj_mcres_top_orig;
+}
+
+/* Commit the top (and optional bottom k64 pool) of the reserved MCode block. */
+void lj_mcode_commit(jit_State *J, MCode *top)
+{
+  MCSlab *slab = J->sj_mcres_slab;
+  lj_assertJ(slab != NULL, "mcode commit without reservation");
+  lj_assertJ(top >= J->sj_mcres_bot && top <= J->sj_mcres_top_orig,
+             "bad mcode commit top");
+  if (J->sj_mcres_bot > J->sj_mcres_bot_orig) {
+    J->cur.sj_mcode_kbot = J->sj_mcres_bot_orig;
+    J->cur.sj_mcode_kbot_sz =
+      (MSize)((char *)J->sj_mcres_bot - (char *)J->sj_mcres_bot_orig);
+  } else {
+    J->cur.sj_mcode_kbot = NULL;
+    J->cur.sj_mcode_kbot_sz = 0;
+  }
+  mcode_slab_free_range(J, slab, J->sj_mcres_bot, top);
+  mcode_slab_protect(J, slab, MCPROT_RUN);
+  J->sj_mcres_slab = NULL;
+  J->sj_mcres_bot_orig = NULL;
+  J->sj_mcres_bot = NULL;
+  J->sj_mcres_top_orig = NULL;
+  J->sj_mcres_minneed = 0;
+}
+
+/* Abort the active MCode reservation and return the entire block to its slab. */
+void lj_mcode_abort(jit_State *J)
+{
+  MCSlab *slab = J->sj_mcres_slab;
+  if (slab) {
+    mcode_slab_free_range(J, slab, J->sj_mcres_bot_orig, J->sj_mcres_top_orig);
+    mcode_slab_protect(J, slab, MCPROT_RUN);
+    J->sj_mcres_slab = NULL;
+    J->sj_mcres_bot_orig = NULL;
+    J->sj_mcres_bot = NULL;
+    J->sj_mcres_top_orig = NULL;
+  }
+}
+
+/* Set/reset protection to allow patching of MCode areas. */
+MCode *lj_mcode_patch(jit_State *J, MCode *ptr, int finish)
+{
+  MCSlab *slab;
+  if (finish) {
+    if (J->sj_mcres_slab && J->sj_mcres_slab->area == ptr)
+      return NULL;  /* Keep active reservation writable until commit/abort. */
+    for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+      if (slab->area == ptr) {
+        mcode_slab_protect(J, slab, MCPROT_RUN);
+        return NULL;
+      }
+    }
+    mcode_setprot(J, ptr, ((MCLink *)ptr)->size, MCPROT_RUN);
+    return NULL;
+  } else {
+    uintptr_t addr = (uintptr_t)ptr;
+    if (J->sj_mcres_slab) {
+      uintptr_t base = (uintptr_t)J->sj_mcres_slab->area;
+      if (addr >= base && addr < base + J->sj_mcres_slab->size) {
+        mcode_slab_protect(J, J->sj_mcres_slab, MCPROT_GEN);
+        return J->sj_mcres_slab->area;
+      }
+    }
+    for (slab = J->sj_mcslabs; slab; slab = slab->next) {
+      uintptr_t base = (uintptr_t)slab->area;
+      if (addr >= base && addr < base + slab->size) {
+        mcode_slab_protect(J, slab, MCPROT_GEN);
+        return slab->area;
+      }
+    }
+    lj_assertJ(0, "broken MCode area chain");
+    return NULL;
+  }
+}
+
+/* Limit of MCode reservation reached. */
+void lj_mcode_limiterr(jit_State *J, size_t need)
+{
+  size_t sizemcode, maxmcode, failed_sz, req;
+  failed_sz = J->sj_mcres_slab
+    ? (size_t)((char *)J->sj_mcres_top_orig - (char *)J->sj_mcres_bot_orig) : 0;
+  lj_mcode_abort(J);
+  sizemcode = (size_t)J->param[JIT_P_sizemcode] << 10;
+  maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
+  req = need * sizeof(MCode);
+  if (req > sizemcode) {
+    J->sj_mcres_minneed = 0;
+    lj_trace_err(J, LJ_TRERR_MCODEOV);  /* Too long for any area. */
+  }
+  if (failed_sz > 0 && req <= failed_sz) {
+    size_t max_usable = (sizemcode > 512u) ? (sizemcode - 256u) : sizemcode;
+    if (failed_sz >= max_usable) {
+      J->sj_mcres_minneed = 0;
+      lj_trace_err(J, LJ_TRERR_MCODEOV);
+    }
+    req = failed_sz + 512u;
+    if (req > max_usable) req = max_usable;
+  }
+  if (req < J->sj_mcres_minneed)
+    req = J->sj_mcres_minneed;
+
+  /* 1. Retry immediately if any slab already holds a block >= req. */
+  if (lj_mcode_has_block(J, req)) {
+    J->sj_mcres_minneed = req;
+    lj_trace_err(J, LJ_TRERR_MCODELM);
+  }
+  /* 2. Allocate a fresh slab if under maxmcode budget. */
+  if (J->szallmcarea + sizemcode <= maxmcode) {
+    MCSlab *ns = mcode_allocarea_slab(J);
+    mcode_slab_protect(J, ns, MCPROT_RUN);
+    J->sj_mcres_minneed = req;
+    lj_trace_err(J, LJ_TRERR_MCODELM);
+  }
+  /* 3. Selective cold-trace eviction -> sub-slab reuse or full-slab reclaim. */
+  while (J->sj_evict_retry < 3 && lj_trace_evict_cold(J, 1)) {
+    J->sj_evict_retry++;
+    if (lj_mcode_has_block(J, req)) {
+      J->sj_mcres_minneed = req;
+      lj_trace_err(J, LJ_TRERR_MCODELM);
+    }
+    if (J->szallmcarea + sizemcode <= maxmcode) {
+      MCSlab *ns = mcode_allocarea_slab(J);
+      mcode_slab_protect(J, ns, MCPROT_RUN);
+      J->sj_mcres_minneed = req;
+      lj_trace_err(J, LJ_TRERR_MCODELM);
+    }
+  }
+  J->sj_mcres_minneed = 0;
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_FULL);
+  lj_trace_err(J, LJ_TRERR_MCODEAL);
+}
+
+#else /* !STARVEJIT */
 
 /* Allocate a new MCode area. */
 static void mcode_allocarea(jit_State *J)
@@ -597,14 +1146,12 @@ void lj_mcode_limiterr(jit_State *J, size_t need)
         lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
       }
     }
-#ifdef STARVEJIT
-    if (LJ_UNLIKELY(sj_prof_vm_flag))
-      sj_prof_set_flush_reason(J, SJ_PROF_FLUSH_MCODE_FULL);
-#endif
     lj_trace_err(J, LJ_TRERR_MCODEAL);
   }
   mcode_allocarea(J);
   lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
 }
+
+#endif /* STARVEJIT */
 
 #endif

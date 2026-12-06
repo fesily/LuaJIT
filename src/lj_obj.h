@@ -605,9 +605,6 @@ typedef enum {
 #if LJ_HASFFI
   GCROOT_FFI_FIN,	/* FFI finalizer table. */
 #endif
-#ifdef STARVEJIT
-  GCROOT_SJ_CCALL_TAB,	/* Preallocated table for direct JIT C-call arg/res bridge. */
-#endif
   GCROOT_MAX
 } GCRootID;
 
@@ -667,6 +664,11 @@ typedef struct StrInternState {
   LJ_ALIGN(8) uint64_t seed;	/* Random string seed. */
 } StrInternState;
 
+#ifdef STARVEJIT
+#define SJ_CCALL_MAXARGS	8
+#define SJ_CCALL_MAXRES		7
+#endif
+
 /* Global state, shared by all threads of a Lua universe. */
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
@@ -718,6 +720,10 @@ typedef struct global_State {
   ptrdiff_t sj_saved_base_ofs;    /* Saved (L->base - stack) offset. */
   ptrdiff_t sj_saved_top_ofs;     /* Saved (L->top - stack) offset. */
   ptrdiff_t sj_saved_jit_base_ofs;/* Saved (jit_base - stack) offset. */
+  uint64_t sj_ccall_raw[SJ_CCALL_MAXARGS]; /* Unboxed 64-bit arg/res bridge for sj_jit_ccall. */
+  TValue sj_ccall_poly[SJ_CCALL_MAXRES];   /* GC-rooted poly-exit results (active iff poly_flag). */
+  TValue *sj_ccall_poly_ext;      /* Overflow poly-exit buffer for MULTRES > SJ_CCALL_MAXRES. */
+  uint32_t sj_ccall_poly_ext_cap; /* Capacity of sj_ccall_poly_ext. */
 #endif
 } global_State;
 

@@ -70,6 +70,7 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
     J->flags &= ~JIT_F_ON;
+    lj_dispatch_update(g, 0);
   }
 }
 
@@ -85,6 +86,7 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
     setgcref(g->cur_L, obj2gco(st->saved_L));
     setmref(g->jit_base, tvref(st->saved_L->stack) + g->sj_saved_jit_base_ofs);
     J->flags = st->jit_flags;
+    lj_dispatch_update(g, 0);
     g->sj_in_jit_ccall = st->prev_in_ccall;
   }
 }

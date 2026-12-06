@@ -201,7 +201,8 @@ typedef struct CCallInfo {
   _(ANY,	lj_gc_step_jit,		2,  FS, NIL, CCI_L) \
   _(ANY,	lj_gc_barrieruv,	2,  FS, NIL, 0) \
   _(STARVEJIT,	sj_func_newL_imm,	3,   A, FUNC, CCI_L|CCI_T) \
-  _(STARVEJIT,	sj_jit_ccall,		4,   S, INT, CCI_L|CCI_T) \
+  _(STARVEJIT,	lj_func_closeuv,	2,  FS, NIL, CCI_L) \
+  _(STARVEJIT,	sj_jit_ccall,		5,   S, INT, CCI_L|CCI_T) \
   _(ANY,	lj_mem_newgco,		2,  FA, PGC, CCI_L|CCI_T) \
   _(ANY,	lj_prng_u64d,		1,  FS, NUM, CCI_CASTU64) \
   _(ANY,	lj_vm_modi,		2,  FN, INT, 0) \

@@ -96,6 +96,7 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
     J->flags &= ~JIT_F_ON;
+    lj_dispatch_update(g, 0);
   }
 #endif
   ls.rfunc = reader;
@@ -112,6 +113,7 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
     setgcref(g->cur_L, obj2gco(sj_saved_L));
     setmref(g->jit_base, tvref(sj_saved_L->stack) + g->sj_saved_jit_base_ofs);
     J->flags = sj_jflags;
+    lj_dispatch_update(g, 0);
     g->sj_in_jit_ccall = 1;
   }
 #endif
