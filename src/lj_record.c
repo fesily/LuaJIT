@@ -622,7 +622,7 @@ static int innerloopleft(jit_State *J, const BCIns *pc)
     if (mref(J->penalty[i].pc, const BCIns) == pc) {
       if ((J->penalty[i].reason == LJ_TRERR_LLEAVE ||
 	   J->penalty[i].reason == LJ_TRERR_LINNER) &&
-	  J->penalty[i].val >= 2*PENALTY_MIN)
+	  J->penalty[i].val >= PENALTY_MIN)
 	return 1;
       break;
     }
@@ -1250,6 +1250,17 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
        (!frame_islua(frame) ||
 	(J->parent == 0 && J->exitno == 0 &&
 	 !bc_isret(bc_op(J->cur.startins))))) {
+#ifdef STARVEJIT
+    /* A loop root trace (e.g. _is_a's while loop) that returns out of the
+    ** function must abort with LLEAVE rather than emitting a bogus
+    ** LJ_TRLINK_RETURN BC_JLOOP that blocks outer loops from inlining it.
+    */
+    if (J->parent == 0 && J->exitno == 0) {
+      BCOp sop = bc_op(J->cur.startins);
+      if (sop == BC_LOOP || sop == BC_FORL || sop == BC_ITERL || sop == BC_ITERN)
+        lj_trace_err(J, LJ_TRERR_LLEAVE);
+    }
+#endif
     /* NYI: specialize to frame type and return directly, not via RET*. */
     for (i = 0; i < (ptrdiff_t)rbase; i++)
       J->base[i] = 0;  /* Purge dead slots. */
@@ -1908,8 +1919,27 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
   if (tref_isk(key)) {
     /* Optimize lookup of constant hash keys. */
     GCSize hslot = (GCSize)((char *)ix->oldv-(char *)&noderef(t->node)[0].val);
+#ifdef STARVEJIT
+    /* Avoid specializing HREFK (hmask + fixed slot) on dynamic metatables or
+    ** __index class tables so polymorphic OOP hierarchies share a single trace
+    ** and dispatch overridden methods cleanly through SJPIC at BC_CALL.
+    */
+    int sj_poly_mm = 0;
+    if (tref_isstr(key) && !tref_isk(ix->tab)) {
+      if (ix->idxchain > 0 && ix->idxchain < LJ_MAX_IDXCHAIN) {
+        sj_poly_mm = 1;
+      } else if (ix->idxchain == 0) {
+        IRIns *tir = IR(tref_ref(ix->tab));
+        if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META)
+          sj_poly_mm = 1;
+      }
+    }
+#endif
     if (hslot <= t->hmask*(GCSize)sizeof(Node) &&
 	hslot <= 65535*(GCSize)sizeof(Node) &&
+#ifdef STARVEJIT
+	!sj_poly_mm &&
+#endif
 	!(tref_isstr(key) && sj_is_hetero_hrefk(J, t, strV(&ix->keyv), hslot))) {
       TRef node, kslot, hm;
       *rbref = J->cur.nins;  /* Mark possible rollback point. */
@@ -2127,6 +2157,69 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
 {
   IRType t, tkey, tval;
   TRef trvk;
+#ifdef STARVEJIT
+  /* Dense-array (hmask == 0) pure-IR fast-path for BC_ITERN (pairs() on arrays):
+  ** avoids calling lj_vm_next on every iteration and lets LICM hoist asize/array.
+  */
+  if (ix->mobj) {
+    GCtab *tab = tabV(&ix->tabv);
+    if (tab->hmask == 0) {
+      uint32_t idx = ix->keyv.u32.lo;
+      TRef keyidx = ix->key & ~TREF_KEYINDEX;
+      if (idx < tab->asize && !tvisnil(arrayslot(tab, idx))) {
+        TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+        TRef arrayref, aref, val;
+        IRType vt = itype2irt(arrayslot(tab, idx));
+        emitir(IRTGI(IR_ABC), asizeref, keyidx);
+        arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+        aref = emitir(IRT(IR_AREF, IRT_PGC), arrayref, keyidx);
+        val = emitir(IRTG(IR_ALOAD, vt), aref, 0);
+        ix->mobj = emitir(IRTI(IR_ADD), keyidx, lj_ir_kint(J, 1));
+        ix->key = LJ_DUALNUM ? keyidx : emitir(IRTN(IR_CONV), keyidx, IRCONV_NUM_INT);
+        if (ix->idxchain) {
+          ix->val = TREF_NIL;
+          return 1;
+        } else {
+          ix->val = irtype_ispri(vt) ? TREF_PRI(vt) : val;
+          return 2;
+        }
+      } else if (idx == 0 && tab->asize > 1 &&
+                 tvisnil(arrayslot(tab, 0)) && !tvisnil(arrayslot(tab, 1)) &&
+                 (tref_isk(keyidx) || J->parent != 0)) {
+        TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+        TRef k1 = lj_ir_kint(J, 1);
+        TRef arrayref, aref0, aref1, val;
+        IRType vt = itype2irt(arrayslot(tab, 1));
+        if (!tref_isk(keyidx))
+          emitir(IRTGI(IR_EQ), keyidx, lj_ir_kint(J, 0));
+        emitir(IRTGI(IR_ABC), asizeref, k1);
+        arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+        aref0 = emitir(IRT(IR_AREF, IRT_PGC), arrayref, lj_ir_kint(J, 0));
+        emitir(IRTG(IR_ALOAD, IRT_NIL), aref0, 0);
+        aref1 = emitir(IRT(IR_AREF, IRT_PGC), arrayref, k1);
+        val = emitir(IRTG(IR_ALOAD, vt), aref1, 0);
+        ix->mobj = lj_ir_kint(J, 2);
+        ix->key = LJ_DUALNUM ? k1 : emitir(IRTN(IR_CONV), k1, IRCONV_NUM_INT);
+        if (ix->idxchain) {
+          ix->val = TREF_NIL;
+          return 1;
+        } else {
+          ix->val = irtype_ispri(vt) ? TREF_PRI(vt) : val;
+          return 2;
+        }
+      } else if (idx >= tab->asize) {
+        TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+        TRef hm = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
+        emitir(IRTGI(IR_ULE), asizeref, keyidx);
+        emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, 0));
+        ix->mobj = keyidx;
+        ix->key = TREF_NIL;
+        ix->val = TREF_NIL;
+        return 1;
+      }
+    }
+  }
+#endif
   t = rec_next_types(tabV(&ix->tabv), ix->keyv.u32.lo);
   tkey = (t & 0xff); tval = (t >> 8);
   trvk = lj_ir_call(J, IRCALL_lj_vm_next, ix->tab, ix->key);
@@ -3372,9 +3465,17 @@ void lj_record_ins(jit_State *J)
 #undef rcv
 
   /* Limit the number of recorded IR instructions and constants. */
-  if (J->cur.nins > REF_FIRST+(IRRef)J->param[JIT_P_maxrecord] ||
-      J->cur.nk < REF_BIAS-(IRRef)J->param[JIT_P_maxirconst])
-    lj_trace_err(J, LJ_TRERR_TRACEOV);
+  {
+    IRRef maxrec = (IRRef)J->param[JIT_P_maxrecord];
+#ifdef STARVEJIT
+    /* Cap side-trace recording length so cold side traces cannot bloat to 40+ KB. */
+    if (J->parent != 0 && maxrec > 2000)
+      maxrec = 2000;
+#endif
+    if (J->cur.nins > REF_FIRST + maxrec ||
+	J->cur.nk < REF_BIAS-(IRRef)J->param[JIT_P_maxirconst])
+      lj_trace_err(J, LJ_TRERR_TRACEOV);
+  }
 }
 
 /* -- Recording setup ----------------------------------------------------- */
@@ -3517,9 +3618,32 @@ void lj_record_setup(jit_State *J)
     }
     lj_snap_replay(J, T);
   sidecheck:
+#ifdef STARVEJIT
+    {
+      int32_t side_lim = J->param[JIT_P_maxside];
+#if LJ_TARGET_X64 && LJ_GC64
+      {
+        SJPIC *pic;
+        for (pic = T->sj_pic; pic; pic = pic->next) {
+          if (pic->exitno == J->exitno) {
+            if (side_lim >= 64) side_lim += SJPIC_MAX;
+            break;
+          }
+        }
+      }
+#endif
+      if ((int32_t)traceref(J, J->cur.root)->nchild >= side_lim) {
+        T->snap[J->exitno].count = SNAPCOUNT_DONE;
+        lj_trace_err(J, LJ_TRERR_BLACKL);
+      }
+    }
+    if (T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +
+				    J->param[JIT_P_tryside]) {
+#else
     if ((traceref(J, J->cur.root)->nchild >= J->param[JIT_P_maxside] ||
 	 T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +
 				     J->param[JIT_P_tryside])) {
+#endif
       if (bc_op(*J->pc) == BC_JLOOP) {
 	BCIns startins = traceref(J, bc_d(*J->pc))->startins;
 	if (bc_op(startins) == BC_ITERN)

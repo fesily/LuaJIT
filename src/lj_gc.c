@@ -150,6 +150,9 @@ static void gc_mark_start(global_State *g)
   gc_markobj(g, vmthread(g));
   gc_marktv(g, &g->registrytv);
   gc_mark_gcroot(g);
+#if defined(STARVEJIT) && LJ_HASJIT
+  g->gc.genflags |= LJ_GC_GEN_DEFERTRACE;
+#endif
   g->gc.state = GCSpropagate;
 }
 
@@ -407,9 +410,9 @@ static void gc_traverse_trace(global_State *g, GCtrace *T)
     for (pic = T->sj_pic; pic; pic = pic->next) {
       if (gcref(pic->first_anchor))
         gc_markobj(g, gcref(pic->first_anchor));
-      if (pic->stub) {
-        uint32_t i;
-        for (i = 0; i < SJPIC_SIZE; i++) {
+      if (pic->anchors && pic->bits) {
+        uint32_t i, sz = 1u << pic->bits;
+        for (i = 0; i < sz; i++) {
           if (gcref(pic->anchors[i]))
             gc_markobj(g, gcref(pic->anchors[i]));
         }
@@ -440,7 +443,12 @@ static void gc_traverse_proto(global_State *g, GCproto *pt)
   }
 #endif
 #if LJ_HASJIT
+#ifdef STARVEJIT
+  if (pt->trace && !(g->gc.genflags & LJ_GC_GEN_DEFERTRACE))
+    gc_marktrace(g, pt->trace);
+#else
   if (pt->trace) gc_marktrace(g, pt->trace);
+#endif
 #endif
 }
 
@@ -1464,6 +1472,39 @@ static void atomic2(global_State *g, lua_State *L)
   udsize += gc_propagate_gray(g);
   gc_mark_mmudata_post(g);
 
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (g->gc.genflags & LJ_GC_GEN_DEFERTRACE) {
+    /* All non-trace Lua objects (including GCSseparate mutations and mmudata
+    ** finalizers) are now marked: evict traces pinning white closures/protos,
+    ** then mark every surviving trace on live protos (or all traces if
+    ** eviction was deferred due to active recording/ccall).
+    */
+    jit_State *J = G2J(g);
+    int skipped = (J->state != LJ_TRACE_IDLE || g->sj_ccall_depth > 0);
+    if (!skipped)
+      lj_trace_gc_evict_dead(g);
+    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_DEFERTRACE;
+    {
+      TraceNo i, N = J->sizetrace;
+      for (i = 1; i < N; i++) {
+        GCtrace *T = traceref(J, i);
+        if (T && T != &J->cur) {
+          if (skipped || (T->root == 0 && gcref(T->startpt) &&
+                          !iswhite(gcref(T->startpt)))) {
+            gc_marktrace(g, i);
+          }
+        }
+      }
+    }
+    gc_propagate_gray(g);
+    if (gcref(g->gc.grayagain) != NULL) {
+      setgcrefr(g->gc.gray, g->gc.grayagain);
+      setgcrefnull(g->gc.grayagain);
+      gc_propagate_gray(g);
+    }
+  }
+#endif
+
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
 
@@ -1738,7 +1779,11 @@ void lj_gc_fullgc(lua_State *L)
 #endif
   setvmstate(g, GC);
   g->gc.genflags &= (uint8_t)~(LJ_GC_GEN_MINORPEND | LJ_GC_GEN_WHITENING |
-			       LJ_GC_GEN_NEEDMAJOR | LJ_GC_GEN_SNAPOLD);
+			       LJ_GC_GEN_NEEDMAJOR | LJ_GC_GEN_SNAPOLD
+#if defined(STARVEJIT) && LJ_HASJIT
+			       | LJ_GC_GEN_DEFERTRACE
+#endif
+			       );
   setgcrefnull(g->gcgen.sep_head);
   setmref(g->gcgen.sep_p, NULL);
   g->gcgen.sep_udsize = 0;
@@ -2036,6 +2081,9 @@ void lj_gc_closeuv(global_State *g, GCupval *uv)
 void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 {
   if (g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) {
+#ifdef STARVEJIT
+    if (!(g->gc.genflags & LJ_GC_GEN_DEFERTRACE))
+#endif
     gc_marktrace(g, traceno);
   } else if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
     GCtrace *T = traceref(G2J(g), traceno);
@@ -2160,7 +2208,7 @@ void *sj_slab_alloc_nothrow(global_State *g, GCSize sz)
 }
 #endif
 
-#define SJ_SLAB_TRIM_MAX 512u
+#define SJ_SLAB_TRIM_STACK 512u
 
 typedef struct SJSlabTrimEnt {
   uintptr_t lo;
@@ -2193,12 +2241,16 @@ static int32_t sj_slab_trim_find(const SJSlabTrimEnt *ents, uint32_t n,
 /* Cold slab trim: return 100%-empty chunks back to g->allocf, keeping >= 1 warm chunk. */
 void sj_slab_trim(global_State *g)
 {
+  SJSlabTrimEnt stack_ents[SJ_SLAB_TRIM_STACK];
+  SJSlabTrimEnt *heap_ents = NULL;
+  uint32_t heap_cap = 0;
   uint32_t cls;
   for (cls = 0; cls < SJ_SLAB_NCLASSES; cls++) {
     SJSlabBin *bin = &g->sj_slab.bins[cls];
     uint32_t slot_sz = sj_slab_cls2sz[cls];
     uint32_t trig = (65504u / slot_sz) * 2u;
-    SJSlabTrimEnt ents[SJ_SLAB_TRIM_MAX];
+    SJSlabTrimEnt *ents;
+    uint32_t cap;
     SJSlabChunk *ch;
     uint32_t n = 0, i, j, gap, n_empty = 0;
     uintptr_t bump_addr = (bin->bump < bin->bump_end) ? (uintptr_t)bin->bump : 0;
@@ -2211,7 +2263,29 @@ void sj_slab_trim(global_State *g)
 #endif
     if (bin->nchunks <= 1u || bin->free_cnt < trig)
       continue;
-    for (ch = g->sj_slab.chunks[cls]; ch != NULL && n < SJ_SLAB_TRIM_MAX; ch = ch->next) {
+    if (bin->nchunks <= SJ_SLAB_TRIM_STACK) {
+      ents = stack_ents;
+      cap = SJ_SLAB_TRIM_STACK;
+    } else {
+      if (bin->nchunks > heap_cap) {
+        size_t old_bytes = (size_t)heap_cap * sizeof(SJSlabTrimEnt);
+        size_t new_bytes = (size_t)bin->nchunks * sizeof(SJSlabTrimEnt);
+        SJSlabTrimEnt *nb = (SJSlabTrimEnt *)g->allocf(g->allocd, heap_ents,
+                                                       old_bytes, new_bytes);
+        if (nb) {
+          heap_ents = nb;
+          heap_cap = bin->nchunks;
+        }
+      }
+      if (heap_ents && heap_cap >= bin->nchunks) {
+        ents = heap_ents;
+        cap = heap_cap;
+      } else {
+        ents = stack_ents;
+        cap = SJ_SLAB_TRIM_STACK;
+      }
+    }
+    for (ch = g->sj_slab.chunks[cls]; ch != NULL && n < cap; ch = ch->next) {
       uintptr_t lo = (uintptr_t)((char *)ch + sizeof(SJSlabChunk));
       uintptr_t hi = lo + (uintptr_t)ch->total_slots * slot_sz;
       ents[n].lo = lo;
@@ -2224,8 +2298,11 @@ void sj_slab_trim(global_State *g)
     }
     if (n <= 1u)
       continue;
-    /* Shell sort ents by lo address ascending (zero heap allocs). */
-    for (gap = n >> 1; gap > 0; gap >>= 1) {
+    /* Shell sort (Knuth 3h+1 gaps) by lo address ascending. */
+    gap = 1u;
+    while (gap < n / 3u)
+      gap = gap * 3u + 1u;
+    for (; gap > 0; gap /= 3u) {
       for (i = gap; i < n; i++) {
         SJSlabTrimEnt tmp = ents[i];
         for (j = i; j >= gap && ents[j - gap].lo > tmp.lo; j -= gap)
@@ -2304,6 +2381,8 @@ void sj_slab_trim(global_State *g)
       }
     }
   }
+  if (heap_ents)
+    g->allocf(g->allocd, heap_ents, (size_t)heap_cap * sizeof(SJSlabTrimEnt), 0);
 }
 
 /* Free all slab chunks on state close; verify exact slot accounting under assert. */

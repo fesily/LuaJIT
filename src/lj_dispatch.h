@@ -56,7 +56,8 @@ extern double __divdf3(double a, double b);
   _(lj_str_new) _(lj_tab_dup) _(lj_tab_get) _(lj_tab_getinth) _(lj_tab_len) \
   _(lj_tab_new) _(lj_tab_newkey) _(lj_tab_next) _(lj_tab_reasize) \
   _(lj_tab_setinth) _(lj_buf_putstr_reverse) _(lj_buf_putstr_lower) \
-  _(lj_buf_putstr_upper) _(lj_buf_tostr) \
+  _(lj_buf_putstr_upper) _(lj_str_lower_fast) _(lj_str_upper_fast) \
+  _(lj_buf_tostr) \
   JITGOTDEF(_) FFIGOTDEF(_) SFGOTDEF(_)
 
 enum {

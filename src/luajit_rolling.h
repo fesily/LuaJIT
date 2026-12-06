@@ -92,6 +92,20 @@ LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec);
 LUA_API void starvejit_set_tnew_presize(lua_State *L, int enabled);
 LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t size);
 
+/* StarveJIT generic table batch/probe C API helpers. */
+#define STARVEJIT_HAS_TABLE_HELPERS 1
+#define STARVEJIT_HAS_CHILD_FIELD_EX 1
+LUA_API void starvejit_table_gather_ints(lua_State *L, int src_idx,
+                                         const uint32_t *keys, int n);
+LUA_API int starvejit_has_child_field(lua_State *L, int map_idx,
+                                      uint32_t key, const char *field,
+                                      const char *child_table);
+LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
+                                         uint32_t key, const char *field,
+                                         const char *child_table,
+                                         int prop_index_fn_idx,
+                                         const char *prop_store_key);
+
 /* StarveJIT host-registered direct-to-native C++ JIT intrinsic bridge. */
 #define STARVEJIT_HAS_DIRECT_CFUNC 1
 

@@ -115,12 +115,12 @@
   _(\010, maxtrace,	10000)	/* Max. # of traces in cache. */ \
   _(\011, maxrecord,	4000)	/* Max. # of recorded IR instructions. */ \
   _(\012, maxirconst,	1000)	/* Max. # of IR constants of a trace. */ \
-  _(\007, maxside,	512)	/* Max. # of side traces of a root trace. */ \
+  _(\007, maxside,	640)	/* Max. # of side traces of a root trace. */ \
   _(\007, maxsnap,	480)	/* Max. # of snapshots for a trace (< 512). */ \
   _(\011, minstitch,	0)	/* Min. # of IR ins for a stitched trace. */ \
   \
   _(\007, hotloop,	56)	/* # of iter. to detect a hot loop/call. */ \
-  _(\007, hotexit,	10)	/* # of taken exits to start a side trace. */ \
+  _(\007, hotexit,	24)	/* # of taken exits to start a side trace. */ \
   _(\007, tryside,	4)	/* # of attempts to compile a side trace. */ \
   \
   _(\012, instunroll,	4)	/* Max. unroll for instable loops. */ \
@@ -304,10 +304,9 @@ typedef enum {
 } TraceLink;
 
 /* Polymorphic Inline Cache (PIC) hub table for O(1) method dispatch. */
-#define SJPIC_BITS	7	/* 128 slots; <= 64 targets -> <= 50% load. */
-#define SJPIC_SIZE	(1u << SJPIC_BITS)
-#define SJPIC_MAX	64	/* Max distinct targets per PIC hub. */
-#define SJPIC_MASK	(SJPIC_SIZE - 1)
+#define SJPIC_INIT_BITS	5	/* Initial table: 32 slots (<= 16 targets at <=50% load). */
+#define SJPIC_MAX_BITS	9	/* Max table: 512 slots (<= 256 targets at <=50% load). */
+#define SJPIC_MAX	256	/* Max distinct targets per PIC hub. */
 #ifdef STARVEJIT
 #define SJ_HETERO_SLOTS	256	/* Heterogeneous table lookup PC cache (64x4). */
 #define SJ_HETERO_WAYS	4
@@ -326,15 +325,18 @@ typedef struct SJPIC {
   MCode *first_mcode;		/* First child mcode (bimorphic -> PIC repatch). */
   uintptr_t first_key;		/* Dispatch key of first child trace. */
   GCRef first_anchor;		/* GC anchor (GCproto* or GCfunc*) for first child. */
+  SJPICEntry *entries;		/* Dynamic hash table (1<<bits slots; NULL until promoted). */
+  GCRef *anchors;		/* Parallel GC anchors (1<<bits slots; NULL until promoted). */
+  uint32_t mask_bytes;		/* ((1u << bits) - 1u) << 4: byte mask for x64 stub. */
   ExitNo exitno;		/* Exit number in owning hub trace. */
 #ifdef STARVEJIT
   MSize stub_alloc_sz;		/* Exact reserved MCode span for stub (incl. align pad). */
 #endif
   uint16_t count;		/* Number of installed entries in table. */
+  uint8_t bits;			/* Hash table log2(slots): 0, or 5..9 (32..512). */
+  uint8_t shift;		/* 32 - bits - 4: right shift for Fibonacci hash. */
   uint8_t kind;			/* 1=GCfunc* (Lua->proto_bc, C->GCfunc*), 2=proto_bc. */
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
-  SJPICEntry entries[SJPIC_SIZE];
-  GCRef anchors[SJPIC_SIZE];	/* Parallel GC anchors (GCproto* or GCfunc*). */
 } SJPIC;
 
 /* Trace object. */
@@ -654,6 +656,7 @@ typedef struct jit_State {
   MCode *sj_estub_cur;		/* Next write cursor in exit-stub slab. */
   MCode *sj_estub_end;		/* End of exit-stub slab. */
   size_t sj_estub_size;		/* Size of exit-stub slab in bytes. */
+  uint8_t sj_mc_has_empty;	/* Non-zero if at least one regular slab became 100% empty. */
 #endif
 
   TValue errinfo;	/* Additional info element for trace errors. */

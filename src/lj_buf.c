@@ -214,6 +214,100 @@ SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
   return sb;
 }
 
+/* Zero-alloc fast path for string.lower: returns s directly if no ASCII 'A'..'Z'. */
+GCstr * LJ_FASTCALL lj_str_lower_fast(lua_State *L, GCstr *s)
+{
+  MSize len = s->len;
+  const char *p = strdata(s);
+  MSize i = 0;
+  while (i + 8u <= len) {
+    uint64_t w, m;
+    memcpy(&w, p + i, 8);
+    m = w & 0x7f7f7f7f7f7f7f7fULL;
+    if (LJ_UNLIKELY(((m + 0x3f3f3f3f3f3f3f3fULL) &
+                     ~(m + 0x2525252525252525ULL) &
+                     ~w & 0x8080808080808080ULL) != 0))
+      goto slow;
+    i += 8u;
+  }
+  while (i < len) {
+    uint32_t c = (uint8_t)p[i];
+    if (LJ_UNLIKELY(c - 'A' < 26u))
+      goto slow;
+    i++;
+  }
+  return s;
+slow:
+  if (len <= 128u) {
+    char buf[128];
+    if (i > 0) memcpy(buf, p, i);
+    for (; i < len; i++) {
+      uint32_t c = (uint8_t)p[i];
+      if (c - 'A' < 26u) c += 0x20u;
+      buf[i] = (char)c;
+    }
+    return lj_str_new(L, buf, len);
+  } else {
+    SBuf *sb = lj_buf_tmp_(L);
+    char *w = lj_buf_more(sb, len);
+    if (i > 0) memcpy(w, p, i);
+    for (; i < len; i++) {
+      uint32_t c = (uint8_t)p[i];
+      if (c - 'A' < 26u) c += 0x20u;
+      w[i] = (char)c;
+    }
+    sb->w = w + len;
+    return lj_str_new(L, w, len);
+  }
+}
+
+/* Zero-alloc fast path for string.upper: returns s directly if no ASCII 'a'..'z'. */
+GCstr * LJ_FASTCALL lj_str_upper_fast(lua_State *L, GCstr *s)
+{
+  MSize len = s->len;
+  const char *p = strdata(s);
+  MSize i = 0;
+  while (i + 8u <= len) {
+    uint64_t w, m;
+    memcpy(&w, p + i, 8);
+    m = w & 0x7f7f7f7f7f7f7f7fULL;
+    if (LJ_UNLIKELY(((m + 0x1f1f1f1f1f1f1f1fULL) &
+                     ~(m + 0x0505050505050505ULL) &
+                     ~w & 0x8080808080808080ULL) != 0))
+      goto slow;
+    i += 8u;
+  }
+  while (i < len) {
+    uint32_t c = (uint8_t)p[i];
+    if (LJ_UNLIKELY(c - 'a' < 26u))
+      goto slow;
+    i++;
+  }
+  return s;
+slow:
+  if (len <= 128u) {
+    char buf[128];
+    if (i > 0) memcpy(buf, p, i);
+    for (; i < len; i++) {
+      uint32_t c = (uint8_t)p[i];
+      if (c - 'a' < 26u) c -= 0x20u;
+      buf[i] = (char)c;
+    }
+    return lj_str_new(L, buf, len);
+  } else {
+    SBuf *sb = lj_buf_tmp_(L);
+    char *w = lj_buf_more(sb, len);
+    if (i > 0) memcpy(w, p, i);
+    for (; i < len; i++) {
+      uint32_t c = (uint8_t)p[i];
+      if (c - 'a' < 26u) c -= 0x20u;
+      w[i] = (char)c;
+    }
+    sb->w = w + len;
+    return lj_str_new(L, w, len);
+  }
+}
+
 SBuf *lj_buf_putstr_rep(SBuf *sb, GCstr *s, int32_t rep)
 {
   MSize len = s->len;

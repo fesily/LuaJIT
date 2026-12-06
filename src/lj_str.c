@@ -58,6 +58,21 @@ const char *lj_str_find(const char *s, const char *p, MSize slen, MSize plen)
   return NULL;
 }
 
+/* Scan backwards in s[0..len-1] for the rightmost occurrence of byte ch.
+** Returns offset right after that ch (in 0..len), or 0 if ch is not found.
+*/
+int32_t lj_str_find_notchar_end(const char *s, MSize len, int32_t ch)
+{
+  const uint8_t *p = (const uint8_t *)s;
+  uint8_t c = (uint8_t)ch;
+  while (len > 0) {
+    if (p[len - 1u] == c)
+      return (int32_t)len;
+    len--;
+  }
+  return 0;
+}
+
 /* Check whether a string has a pattern matching character. */
 int lj_str_haspattern(GCstr *s)
 {

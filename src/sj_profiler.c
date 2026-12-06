@@ -2682,6 +2682,15 @@ void sj_prof_trace_exit(jit_State *J, TraceNo traceno, ExitNo exitno,
         }
       }
     }
+    if (!(T->linktype == LJ_TRLINK_STITCH && exitno == (ExitNo)(T->nsnap - 1))) {
+      TraceNo rootno = T->root ? T->root : traceno;
+      GCtrace *R = (rootno > 0 && rootno < J->sizetrace) ? traceref(J, rootno) : NULL;
+      if (R && R->nchild >= (uint16_t)J->param[JIT_P_maxside]) {
+        if (snap->sj_pic_kind != 0) te->pic_kind = snap->sj_pic_kind;
+        st = SJ_PROF_EXIT_MAXSIDE;
+        goto state_done;
+      }
+    }
     if (snap->sj_pic_kind != 0 && snap->sj_pic_reg >= 16) {
       te->pic_kind = snap->sj_pic_kind;
       st = SJ_PROF_EXIT_PIC_DISQUAL;
@@ -2692,12 +2701,12 @@ void sj_prof_trace_exit(jit_State *J, TraceNo traceno, ExitNo exitno,
     if (T->linktype == LJ_TRLINK_STITCH && exitno == (ExitNo)(T->nsnap - 1)) {
       st = SJ_PROF_EXIT_STITCH;
     } else if (snap->count == SNAPCOUNT_DONE) {
-      if (T->root != 0 && T->linktype == LJ_TRLINK_INTERP) {
-        GCtrace *R = (T->root < J->sizetrace) ? traceref(J, T->root) : NULL;
-        if (R && R->nchild >= (uint16_t)J->param[JIT_P_maxside])
-          st = SJ_PROF_EXIT_MAXSIDE;
-        else
-          st = SJ_PROF_EXIT_SNAP_DONE_ABORT;
+      TraceNo rootno = T->root ? T->root : traceno;
+      GCtrace *R = (rootno > 0 && rootno < J->sizetrace) ? traceref(J, rootno) : NULL;
+      if (R && R->nchild >= (uint16_t)J->param[JIT_P_maxside]) {
+        st = SJ_PROF_EXIT_MAXSIDE;
+      } else if (T->root != 0 && T->linktype == LJ_TRLINK_INTERP) {
+        st = SJ_PROF_EXIT_SNAP_DONE_ABORT;
         if (te->last_abort_reason_id == 0 && g_sjprof.trace_meta &&
             (uint32_t)traceno < SJ_PROF_MAX_TRACES &&
             g_sjprof.trace_meta[traceno].last_abort_reason_id != 0) {

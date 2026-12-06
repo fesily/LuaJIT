@@ -2088,9 +2088,30 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp ->fff_resstr
   |.endmacro
   |
+  |.macro ffstring_case, name
+  |  .ffunc_1 string_ .. name
+  |  ffgccheck
+  |.if X64WIN
+  |  mov STR:TMPR, [BASE]
+  |  checkstr STR:TMPR, ->fff_fallback
+  |.else
+  |  mov STR:CARG2, [BASE]
+  |  checkstr STR:CARG2, ->fff_fallback
+  |.endif
+  |  mov L:RB, SAVE_L
+  |  mov L:RB->base, BASE
+  |.if X64WIN
+  |  mov STR:CARG2, STR:TMPR		// Caveat: CARG2 == BASE
+  |.endif
+  |  mov L:CARG1, L:RB
+  |  mov SAVE_PC, PC
+  |  call extern lj_str_ .. name .. _fast
+  |  jmp ->fff_resstr
+  |.endmacro
+  |
   |ffstring_op reverse
-  |ffstring_op lower
-  |ffstring_op upper
+  |ffstring_case lower
+  |ffstring_case upper
   |
   |//-- Bit library --------------------------------------------------------
   |

@@ -1778,6 +1778,221 @@ LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t siz
   g->sj_ro_size = size;
 }
 
+/* -- Generic table gather & child-field probe helpers -------------------- */
+
+static LJ_AINLINE cTValue *sj_tab_rawget_u32(lua_State *L, GCtab *t, uint32_t k)
+{
+  if (k < t->asize)
+    return arrayslot(t, k);
+  if (k <= (uint32_t)INT32_MAX)
+    return lj_tab_getinth(t, (int32_t)k);
+  {
+    TValue kv;
+    setnumV(&kv, (lua_Number)k);
+    return lj_tab_get(L, t, &kv);
+  }
+}
+
+LUA_API void starvejit_table_gather_ints(lua_State *L, int src_idx,
+                                         const uint32_t *keys, int n)
+{
+  cTValue *src_tv;
+  GCtab *src, *out;
+  int i;
+  lj_gc_check(L);
+  src_tv = index2adr(L, src_idx);
+  lj_checkapi(tvistab(src_tv), "stack slot %d is not a table", src_idx);
+  if (n <= 0 || !keys || !tvistab(src_tv)) {
+    out = lj_tab_new_ah(L, 0, 0);
+    settabV(L, L->top, out);
+    incr_top(L);
+    return;
+  }
+  src = tabV(src_tv);
+  {
+    uint32_t asz = (uint32_t)n;
+    if (asz >= LJ_MAX_ASIZE) asz = LJ_MAX_ASIZE - 1u;
+    out = lj_tab_new_ah(L, asz, 0);
+  }
+  for (i = 0; i < n; i++) {
+    cTValue *v = sj_tab_rawget_u32(L, src, keys[i]);
+    if (v && !tvisnil(v)) {
+      uint32_t dst_idx = (uint32_t)i + 1u;
+      if (dst_idx < out->asize)
+        copyTV(L, arrayslot(out, dst_idx), v);
+      else
+        copyTV(L, lj_tab_setint(L, out, i + 1), v);
+    }
+  }
+  lj_gc_anybarriert(L, out);
+  settabV(L, L->top, out);
+  incr_top(L);
+}
+
+/* Probe t[key] through raw table + __index table chain (max depth 16).
+** Optionally supports property-class metatables where mt.__index equals
+** prop_index_fn: checks rawget(t, key), rawget(t, prop_store_key)[key]
+** (if table, slot [1]), and rawget(mt, key).
+** Returns: 0 = proven nil, 1 = found non-nil (*out_val set), 2 = indeterminate.
+*/
+static int sj_probe_table_str_field_ex(GCtab *t, GCstr *key, GCstr *mm_idx,
+                                       GCfunc *prop_index_fn,
+                                       GCstr *prop_store_key,
+                                       cTValue **out_val)
+{
+  int depth;
+  for (depth = 0; depth < 16; depth++) {
+    cTValue *v = lj_tab_getstr(t, key);
+    if (v && !tvisnil(v)) {
+      if (out_val) *out_val = v;
+      return 1;
+    }
+    {
+      GCtab *mt = tabref(t->metatable);
+      cTValue *idx;
+      if (!mt || (mt->nomm & (1u << MM_index)))
+        return 0;
+      idx = lj_tab_getstr(mt, mm_idx);
+      if (!idx || tvisnil(idx))
+        return 0;
+      if (tvistab(idx)) {
+        t = tabV(idx);
+        continue;
+      }
+      if (prop_index_fn && prop_store_key && !out_val &&
+          tvisfunc(idx) && funcV(idx) == prop_index_fn) {
+        cTValue *pstore = lj_tab_getstr(t, prop_store_key);
+        cTValue *mtval;
+        GCtab *mtmt;
+        if (!pstore || !tvistab(pstore))
+          return 2;  /* Conservative: missing or non-table property store. */
+        {
+          GCtab *ps = tabV(pstore);
+          cTValue *entry;
+          if (tabref(ps->metatable))
+            return 2;  /* Conservative: property store has metatable. */
+          entry = lj_tab_getstr(ps, key);
+          if (entry && !tvisnil(entry)) {
+            if (!tvistab(entry))
+              return 2;  /* Conservative: non-table property entry. */
+            {
+              GCtab *etab = tabV(entry);
+              cTValue *v1;
+              if (tabref(etab->metatable))
+                return 2;
+              v1 = lj_tab_getint(etab, 1);
+              if (v1 && !tvisnil(v1))
+                return 1;
+            }
+          }
+        }
+        mtval = lj_tab_getstr(mt, key);
+        if (mtval && !tvisnil(mtval))
+          return 1;
+        mtmt = tabref(mt->metatable);
+        if (mtmt && !(mtmt->nomm & (1u << MM_index))) {
+          cTValue *midx = lj_tab_getstr(mtmt, mm_idx);
+          if (midx && !tvisnil(midx))
+            return 2;  /* Conservative: metatable itself has __index. */
+        }
+        return 0;  /* Mathematically proven nil. */
+      }
+      return 2;  /* Non-table __index (e.g. function): indeterminate. */
+    }
+  }
+  return 2;  /* Chain too deep or cyclic: indeterminate. */
+}
+
+/* Conservatively probe whether map[key][field] or any child[field] in
+** map[key][child_table] exists, with optional property-class __index support.
+** Returns:
+**   -1 : map[key] is proven nil
+**    0 : proven absent (neither inst[field] nor any child[field] exists)
+**    1 : present OR indeterminate (metamethod function / non-table / deep chain)
+*/
+LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
+                                         uint32_t key, const char *field,
+                                         const char *child_table,
+                                         int prop_index_fn_idx,
+                                         const char *prop_store_key)
+{
+  global_State *g;
+  GCstr *mm_idx, *s_field, *s_child, *s_pstore = NULL;
+  GCfunc *prop_fn = NULL;
+  cTValue *map_tv, *inst_tv;
+  GCtab *map, *inst;
+
+  if (!L || !field) return 1;
+  g = G(L);
+  mm_idx = mmname_str(g, MM_index);
+  s_field = lj_str_newz(L, field);
+  s_child = child_table ? lj_str_newz(L, child_table) : NULL;
+
+  if (prop_index_fn_idx != 0 && prop_store_key != NULL) {
+    cTValue *pfn_tv = index2adr(L, prop_index_fn_idx);
+    if (tvisfunc(pfn_tv) && isluafunc(funcV(pfn_tv))) {
+      prop_fn = funcV(pfn_tv);
+      s_pstore = lj_str_newz(L, prop_store_key);
+    }
+  }
+
+  map_tv = index2adr(L, map_idx);
+  if (!tvistab(map_tv)) return 1;
+  map = tabV(map_tv);
+  inst_tv = sj_tab_rawget_u32(L, map, key);
+  if (!inst_tv || tvisnil(inst_tv)) {
+    GCtab *mt = tabref(map->metatable);
+    if (mt && !(mt->nomm & (1u << MM_index))) {
+      cTValue *idx = lj_tab_getstr(mt, mm_idx);
+      if (idx && !tvisnil(idx)) return 1;
+    }
+    return -1;
+  }
+  if (!tvistab(inst_tv)) return 1;
+  inst = tabV(inst_tv);
+
+  if (sj_probe_table_str_field_ex(inst, s_field, mm_idx, prop_fn, s_pstore, NULL) != 0)
+    return 1;
+
+  if (s_child) {
+    cTValue *sub_tv = NULL;
+    int rc = sj_probe_table_str_field_ex(inst, s_child, mm_idx, NULL, NULL, &sub_tv);
+    if (rc == 0) return 0;
+    if (rc != 1 || !sub_tv || !tvistab(sub_tv)) return 1;
+    {
+      GCtab *sub = tabV(sub_tv);
+      uint32_t i, asize = sub->asize, hmask = sub->hmask;
+      Node *node = noderef(sub->node);
+      for (i = 0; i < asize; i++) {
+        cTValue *elem = arrayslot(sub, i);
+        if (!tvisnil(elem)) {
+          if (!tvistab(elem)) return 1;
+          if (sj_probe_table_str_field_ex(tabV(elem), s_field, mm_idx,
+                                          prop_fn, s_pstore, NULL) != 0)
+            return 1;
+        }
+      }
+      for (i = 0; i <= hmask; i++) {
+        cTValue *elem = &node[i].val;
+        if (!tvisnil(elem)) {
+          if (!tvistab(elem)) return 1;
+          if (sj_probe_table_str_field_ex(tabV(elem), s_field, mm_idx,
+                                          prop_fn, s_pstore, NULL) != 0)
+            return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+LUA_API int starvejit_has_child_field(lua_State *L, int map_idx,
+                                      uint32_t key, const char *field,
+                                      const char *child_table)
+{
+  return starvejit_has_child_field_ex(L, map_idx, key, field, child_table, 0, NULL);
+}
+
 /* -- Host-registered direct-to-native C++ intrinsic table ---------------- */
 
 LJ_STATIC_ASSERT(SJ_DIRECT_MAX_NATIVE_ARGS == 4);

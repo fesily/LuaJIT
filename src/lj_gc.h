@@ -39,6 +39,9 @@ enum {
 #define LJ_GC_GEN_MINORPEND	0x10	/* Minor GC deferred from JIT trace exit. */
 #define LJ_GC_GEN_NEEDMAJOR	0x20	/* Major GC pending after finalizers. */
 #define LJ_GC_GEN_SNAPOLD	0x40	/* Snapshot old_bytes after GCSfinalize finishes. */
+#ifdef STARVEJIT
+#define LJ_GC_GEN_DEFERTRACE	0x80	/* Defer GCtrace marking until atomic1 dead-ref check. */
+#endif
 
 /* Mark a string hash bucket as containing a young (non-black) string. */
 #define lj_gc_strdirty(g, h) \

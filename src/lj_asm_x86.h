@@ -3507,8 +3507,14 @@ void lj_asm_repatchexit(jit_State *J, GCtrace *T, MCode *oldtarget,
 
 #if LJ_64 && LJ_GC64
 LJ_STATIC_ASSERT(sizeof(SJPICEntry) == 16);
+LJ_STATIC_ASSERT(offsetof(SJPIC, entries) < 128);
+LJ_STATIC_ASSERT(offsetof(SJPIC, mask_bytes) < 128);
+LJ_STATIC_ASSERT(offsetof(SJPIC, shift) < 128);
 
 /* Emit O(1) x86-64 Polymorphic Inline Cache (PIC) dispatch stub below `top`.
+** Reads dynamic `entries`, `shift`, and `mask_bytes` from fixed `SJPIC *pic`
+** so the table can grow lazily (32 -> 64 -> 128 -> 256 -> 512 slots) without
+** re-emitting the stub.
 ** Preserves ALL registers and RSP identically to the hub exit snapshot.
 ** Returns emitted stub address or NULL if insufficient space/range.
 */
@@ -3519,7 +3525,6 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   uint8_t *p = buf;
   uint8_t *l_probe, *p_je_hit, *p_je_miss, *l_hit, *l_miss;
   uint8_t kreg = pic->reg;
-  uintptr_t tbl = (uintptr_t)pic->entries;
   int32_t tmp_ofs = (int32_t)((intptr_t)&J->sj_pic_tmp -
                               (intptr_t)J2GG(J)->dispatch);
   MCode *stub;
@@ -3528,10 +3533,11 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   if (kreg >= 16 || kreg == RID_ESP || kreg == RID_DISPATCH)
     return NULL;
 
-  /* Save scratch GPRs (rax, rcx, rdx). */
+  /* Save scratch GPRs (rax, rcx, rdx, rsi). */
   *p++ = 0x50;  /* push rax */
   *p++ = 0x51;  /* push rcx */
   *p++ = 0x52;  /* push rdx */
+  *p++ = 0x56;  /* push rsi */
 
   /* rax = original kreg */
   if (kreg != RID_EAX) {
@@ -3553,18 +3559,30 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
     *p++ = 0x48; *p++ = 0x8b; *p++ = 0x40; *p++ = (uint8_t)offsetof(GCfunc, l.pc);
   }
 
-  /* Fibonacci hash:
-  ** slot_byte_ofs = ((eax * 0x9e3779b1u) >> (32 - SJPIC_BITS - 4)) & (SJPIC_MASK << 4)
-  */
-  *p++ = 0x69; *p++ = 0xc8;                        /* imul ecx, eax, imm32 */
-  *(uint32_t *)p = 0x9e3779b1u; p += 4;
-  *p++ = 0xc1; *p++ = 0xe9; *p++ = (uint8_t)(32 - SJPIC_BITS - 4);  /* shr ecx, imm8 */
-  *p++ = 0x81; *p++ = 0xe1;                        /* and ecx, SJPIC_MASK<<4 */
-  *(uint32_t *)p = (uint32_t)(SJPIC_MASK << 4); p += 4;
-
-  /* rdx = &pic->entries[0] */
+  /* rdx = pic (fixed SJPIC* header) */
   *p++ = 0x48; *p++ = 0xba;                        /* movabs rdx, imm64 */
-  *(uint64_t *)p = (uint64_t)tbl; p += 8;
+  *(uint64_t *)p = (uint64_t)(uintptr_t)pic; p += 8;
+
+  /* Dynamic Fibonacci hash:
+  **   esi = eax * 0x9e3779b1u
+  **   cl  = pic->shift  (32 - bits - 4)
+  **   esi >>= cl
+  **   ecx = esi
+  **   esi = pic->mask_bytes  (((1<<bits) - 1) << 4)
+  **   rdx = pic->entries
+  **   ecx &= esi
+  */
+  *p++ = 0x69; *p++ = 0xf0;                        /* imul esi, eax, imm32 */
+  *(uint32_t *)p = 0x9e3779b1u; p += 4;
+  *p++ = 0x0f; *p++ = 0xb6; *p++ = 0x4a;           /* movzx ecx, byte [rdx+disp8] */
+  *p++ = (uint8_t)offsetof(SJPIC, shift);
+  *p++ = 0xd3; *p++ = 0xee;                        /* shr esi, cl */
+  *p++ = 0x89; *p++ = 0xf1;                        /* mov ecx, esi */
+  *p++ = 0x8b; *p++ = 0x72;                        /* mov esi, [rdx+disp8] */
+  *p++ = (uint8_t)offsetof(SJPIC, mask_bytes);
+  *p++ = 0x48; *p++ = 0x8b; *p++ = 0x52;           /* mov rdx, [rdx+disp8] */
+  *p++ = (uint8_t)offsetof(SJPIC, entries);
+  *p++ = 0x21; *p++ = 0xf1;                        /* and ecx, esi */
 
   /* Linear probe loop (load <= 50% -> always terminates on empty key == 0). */
   l_probe = p;
@@ -3573,8 +3591,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   *p++ = 0x48; *p++ = 0x83; *p++ = 0x3c; *p++ = 0x0a; *p++ = 0x00;  /* cmp qword [rdx+rcx], 0 */
   *p++ = 0x74; p_je_miss = p++;                                     /* je .miss */
   *p++ = 0x83; *p++ = 0xc1; *p++ = 16;                              /* add ecx, 16 */
-  *p++ = 0x81; *p++ = 0xe1;                                         /* and ecx, SJPIC_MASK<<4 */
-  *(uint32_t *)p = (uint32_t)(SJPIC_MASK << 4); p += 4;
+  *p++ = 0x21; *p++ = 0xf1;                                         /* and ecx, esi */
   *p++ = 0xeb;                                                      /* jmp .probe */
   *p = (uint8_t)(int8_t)(l_probe - (p + 1));
   p++;
@@ -3587,6 +3604,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   LJ_STATIC_ASSERT(RID_DISPATCH == RID_EBX);
   *p++ = 0x48; *p++ = 0x89; *p++ = 0x83;                            /* mov [rbx+disp32], rax */
   *(int32_t *)p = tmp_ofs; p += 4;
+  *p++ = 0x5e;                                                      /* pop rsi */
   *p++ = 0x5a;                                                      /* pop rdx */
   *p++ = 0x59;                                                      /* pop rcx */
   *p++ = 0x58;                                                      /* pop rax */
@@ -3596,6 +3614,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   LJ_STATIC_ASSERT(RID_DISPATCH == RID_R14D);
   *p++ = 0x49; *p++ = 0x89; *p++ = 0x86;                            /* mov [r14+disp32], rax */
   *(int32_t *)p = tmp_ofs; p += 4;
+  *p++ = 0x5e;                                                      /* pop rsi */
   *p++ = 0x5a;                                                      /* pop rdx */
   *p++ = 0x59;                                                      /* pop rcx */
   *p++ = 0x58;                                                      /* pop rax */
@@ -3606,6 +3625,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   /* .miss: restore regs, direct jmp to hub's exitstub. */
   l_miss = p;
   *p_je_miss = (uint8_t)(int8_t)(l_miss - (p_je_miss + 1));
+  *p++ = 0x5e;                                                      /* pop rsi */
   *p++ = 0x5a;                                                      /* pop rdx */
   *p++ = 0x59;                                                      /* pop rcx */
   *p++ = 0x58;                                                      /* pop rax */

@@ -552,7 +552,10 @@ size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz)
   for (slab = J->sj_mcslabs; slab; slab = slab->next) {
     if (addr >= (uintptr_t)slab->usable_bot &&
         addr + sz <= (uintptr_t)slab->usable_top) {
+      size_t usable_sz = (size_t)((char *)slab->usable_top - (char *)slab->usable_bot);
       mcode_slab_free_range(J, slab, ptr, (MCode *)((char *)ptr + sz));
+      if (slab->free_bytes == usable_sz)
+        J->sj_mc_has_empty = 1;
       return (size_t)sz;
     }
   }
@@ -637,6 +640,7 @@ void lj_mcode_free(jit_State *J)
   J->sj_mcres_top_orig = NULL;
   J->sj_mcres_minneed = 0;
   J->sj_mcfree_bytes = 0;
+  J->sj_mc_has_empty = 0;
   J->mcarea = NULL;
   J->szmcarea = 0;
   J->szallmcarea = 0;
@@ -663,11 +667,12 @@ void lj_mcode_free(jit_State *J)
   }
 }
 
-/* Unmap any regular slab whose coalesced free block spans the full usable slab
-** (keeping at least one slab allocated to avoid mmap thrash).
+/* Unmap regular slabs whose coalesced free block spans the full usable slab
+** (keeping at least one slab allocated and optionally `keep_empty` empty slabs
+** warm to avoid mmap/munmap thrash).
 ** Returns 1 if any full OS slab was unmapped.
 */
-int lj_mcode_reclaim(jit_State *J)
+static int mcode_reclaim_impl(jit_State *J, int keep_empty)
 {
   int reclaimed = 0;
   MCSlab *prev = NULL, *slab = J->sj_mcslabs;
@@ -675,9 +680,14 @@ int lj_mcode_reclaim(jit_State *J)
   while (slab) {
     MCSlab *next = slab->next;
     size_t usable_sz = (size_t)((char *)slab->usable_top - (char *)slab->usable_bot);
-    int can_unmap = (slab != J->sj_mcres_slab) &&
-                    (slab->free_bytes == usable_sz) &&
-                    (J->sj_mcslabs->next != NULL);
+    int is_empty = (slab != J->sj_mcres_slab) &&
+                   (slab->free_bytes == usable_sz) &&
+                   (J->sj_mcslabs->next != NULL);
+    int can_unmap = is_empty;
+    if (is_empty && keep_empty > 0) {
+      keep_empty--;
+      can_unmap = 0;
+    }
     if (can_unmap) {
 #ifdef LUA_USE_ASSERT
       {
@@ -726,6 +736,12 @@ int lj_mcode_reclaim(jit_State *J)
   return reclaimed;
 }
 
+int lj_mcode_reclaim(jit_State *J)
+{
+  J->sj_mc_has_empty = 0;
+  return mcode_reclaim_impl(J, 0);
+}
+
 /* -- MCode transactions -------------------------------------------------- */
 
 /* Reserve a contiguous free MCode block >= needed bytes (sub-slab aware). */
@@ -739,6 +755,10 @@ MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
   size_t bsz;
 
   lj_assertJ(J->sj_mcres_slab == NULL, "nested mcode reserve");
+  if (LJ_UNLIKELY(J->sj_mc_has_empty)) {
+    J->sj_mc_has_empty = 0;
+    mcode_reclaim_impl(J, 1);
+  }
   if (req == 0) {
     size_t nins = (J->cur.nins > REF_FIRST) ? (size_t)(J->cur.nins - REF_FIRST) : 16u;
     req = nins * 20u + 512u;

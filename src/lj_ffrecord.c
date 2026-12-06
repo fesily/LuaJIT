@@ -2019,9 +2019,29 @@ static void LJ_FASTCALL recff_string_rep(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_string_op(jit_State *J, RecordFFData *rd)
 {
   TRef str = lj_ir_tostr(J, J->base[0]);
-  TRef hdr = recff_bufhdr(J);
-  TRef tr = lj_ir_call(J, rd->data, hdr, str);
-  J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
+#ifdef STARVEJIT
+  if (rd->data == IRCALL_lj_buf_putstr_lower ||
+      rd->data == IRCALL_lj_buf_putstr_upper) {
+    if (tref_isk(str)) {
+      GCstr *ks = ir_kstr(IR(tref_ref(str)));
+      GCstr *res = (rd->data == IRCALL_lj_buf_putstr_lower)
+                     ? lj_str_lower_fast(J->L, ks)
+                     : lj_str_upper_fast(J->L, ks);
+      J->base[0] = lj_ir_kstr(J, res);
+      return;
+    }
+    J->base[0] = lj_ir_call(J,
+      (rd->data == IRCALL_lj_buf_putstr_lower)
+        ? IRCALL_lj_str_lower_fast : IRCALL_lj_str_upper_fast,
+      str);
+    return;
+  }
+#endif
+  {
+    TRef hdr = recff_bufhdr(J);
+    TRef tr = lj_ir_call(J, rd->data, hdr, str);
+    J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
+  }
 }
 
 static void LJ_FASTCALL recff_string_find(jit_State *J, RecordFFData *rd)
@@ -2079,6 +2099,44 @@ static void LJ_FASTCALL recff_string_find(jit_State *J, RecordFFData *rd)
       J->base[0] = TREF_NIL;
     }
   } else {  /* Search for pattern. */
+#ifdef STARVEJIT
+    /* Fast-path zero-capture end-anchored negated single-char patterns:
+    **   "[^X]*$"  and  "[^X]+$"  (e.g. "[^/]*$" in SpawnPrefab)
+    ** where X is any literal non-NUL, non-'%', non-']' byte.
+    */
+    if (pat->len == 6) {
+      const char *pd = strdata(pat);
+      if (pd[0] == '[' && pd[1] == '^' && pd[3] == ']' &&
+          (pd[4] == '*' || pd[4] == '+') && pd[5] == '$' &&
+          pd[2] != '\0' && pd[2] != '%' && pd[2] != ']') {
+        int32_t ch = (int32_t)(uint8_t)pd[2];
+        TRef trsptr = emitir(IRT(IR_STRREF, IRT_PGC), trstr, trstart);
+        TRef trslen = emitir(IRTI(IR_SUB), trlen, trstart);
+        TRef trofs = lj_ir_call(J, IRCALL_lj_str_find_notchar_end,
+                                trsptr, trslen, lj_ir_kint(J, ch));
+        if (pd[4] == '*') {
+          TRef pos = emitir(IRTI(IR_ADD), trstart, trofs);
+          J->base[0] = emitir(IRTI(IR_ADD), pos, lj_ir_kint(J, 1));
+          J->base[1] = trlen;
+          rd->nres = 2;
+        } else {
+          int32_t ofs = lj_str_find_notchar_end(strdata(str)+(MSize)start,
+                                                str->len-(MSize)start, ch);
+          if ((MSize)ofs < str->len - (MSize)start) {
+            TRef pos = emitir(IRTI(IR_ADD), trstart, trofs);
+            emitir(IRTGI(IR_ULT), trofs, trslen);
+            J->base[0] = emitir(IRTI(IR_ADD), pos, lj_ir_kint(J, 1));
+            J->base[1] = trlen;
+            rd->nres = 2;
+          } else {
+            emitir(IRTGI(IR_UGE), trofs, trslen);
+            J->base[0] = TREF_NIL;
+          }
+        }
+        return;
+      }
+    }
+#endif
     recff_nyiu(J, rd);
     return;
   }
