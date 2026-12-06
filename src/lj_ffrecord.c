@@ -2587,6 +2587,93 @@ static void LJ_FASTCALL recff_table_insert(jit_State *J, RecordFFData *rd)
   }  /* else: Interpreter will throw. */
 }
 
+#ifdef STARVEJIT
+static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
+{
+  TRef trtab = J->base[0];
+  GCtab *t;
+  int32_t len, pos;
+  TRef trlen, trpos;
+  int has_pos;
+  if (!tref_istab(trtab))
+    return;  /* Interpreter will throw bad arg #1. */
+  t = tabV(&rd->argv[0]);
+  len = (int32_t)lj_tab_len(t);
+  has_pos = (J->base[1] && !tref_isnil(J->base[1]));
+  trlen = emitir(IRTI(IR_ALEN), trtab, TREF_NIL);
+  if (has_pos) {
+    pos = argv2int(J, &rd->argv[1]);
+    trpos = lj_opt_narrow_toint(J, J->base[1]);
+  } else {
+    pos = len;
+    trpos = trlen;
+  }
+  if (pos < 1 || pos > len) {
+    if (!has_pos)
+      emitir(IRTGI(IR_EQ), trlen, lj_ir_kint(J, 0));
+    else if (pos < 1)
+      emitir(IRTGI(IR_LT), trpos, lj_ir_kint(J, 1));
+    else
+      emitir(IRTGI(IR_GT), trpos, trlen);
+    rd->nres = 0;
+    return;
+  }
+  if ((uint32_t)len >= t->asize) {
+    /* Rare hash-part element removal: fall back to native C implementation. */
+    recff_nyiu(J, rd);
+    return;
+  }
+  {
+    TRef asize, array;
+    int need_res = (results_wanted(J) != 0);
+    if (!has_pos) {
+      emitir(IRTGI(IR_GT), trlen, lj_ir_kint(J, 0));
+    } else {
+      emitir(IRTGI(IR_GE), trpos, lj_ir_kint(J, 1));
+      if (pos == len)
+        emitir(IRTGI(IR_EQ), trpos, trlen);
+      else
+        emitir(IRTGI(IR_LT), trpos, trlen);
+    }
+    asize = emitir(IRTI(IR_FLOAD), trtab, IRFL_TAB_ASIZE);
+    emitir(IRTGI(IR_ABC), asize, trlen);
+    if (pos == len) {
+      /* O(1) pure-IR pop from end: zero loops, zero C calls! */
+      TRef aref;
+      array = emitir(IRT(IR_FLOAD, IRT_PGC), trtab, IRFL_TAB_ARRAY);
+      aref = emitir(IRT(IR_AREF, IRT_PGC), array, trlen);
+      if (need_res) {
+        IRType vt = itype2irt(arrayslot(t, len));
+        TRef val = emitir(IRTG(IR_ALOAD, vt), aref, 0);
+        J->base[0] = irtype_ispri(vt) ? TREF_PRI(vt) : val;
+        rd->nres = 1;
+      } else {
+        rd->nres = 0;
+      }
+      emitir(IRT(IR_ASTORE, IRT_NIL), aref, TREF_NIL);
+      J->needsnap = 1;
+    } else {
+      /* Middle array removal: optional ALOAD before shift, then memmove C helper. */
+      if (need_res) {
+        TRef aref;
+        IRType vt = itype2irt(arrayslot(t, pos));
+        array = emitir(IRT(IR_FLOAD, IRT_PGC), trtab, IRFL_TAB_ARRAY);
+        aref = emitir(IRT(IR_AREF, IRT_PGC), array, trpos);
+        {
+          TRef val = emitir(IRTG(IR_ALOAD, vt), aref, 0);
+          J->base[0] = irtype_ispri(vt) ? TREF_PRI(vt) : val;
+        }
+        rd->nres = 1;
+      } else {
+        rd->nres = 0;
+      }
+      lj_ir_call(J, IRCALL_lj_tab_remove_shift, trtab, trpos, trlen);
+      J->needsnap = 1;
+    }
+  }
+}
+#endif
+
 static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
 {
   TRef tab = J->base[0];

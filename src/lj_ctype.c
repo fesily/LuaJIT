@@ -654,7 +654,7 @@ void lj_ctype_initfin(lua_State *L)
   setgcref(t->metatable, obj2gco(t));
   setstrV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "__mode")),
 	  lj_str_newlit(L, "k"));
-  t->nomm = (uint8_t)(~(1u<<MM_mode));
+  t->nomm = (uint8_t)(SJ_TAB_NOMM_INIT & ~(1u<<MM_mode));
   setgcref(G(L)->gcroot[GCROOT_FFI_FIN], obj2gco(t));
 }
 

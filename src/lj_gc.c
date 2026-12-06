@@ -121,12 +121,17 @@ static void gc_mark_gcroot(global_State *g)
     }
   }
 #if LJ_GC64
-  if (g->sj_tpl_probe_tab)
-    gc_markobj(g, g->sj_tpl_probe_tab);
-  if (g->sj_tpl_k1_cnt) {
-    uint32_t j;
-    for (j = 0; j < g->sj_tpl_k1_cnt; j++)
-      gc_markobj(g, g->sj_tpl_k1[j]);
+  if (LJ_UNLIKELY(g->sj_tpl_active_probes && g->sj_tpl_probes)) {
+    uint32_t pi;
+    for (pi = 0; pi < SJ_PROTO_TPL_MAX_PROBES; pi++) {
+      SJTplProbe *pr = &g->sj_tpl_probes[pi];
+      if (pr->tab) {
+        uint32_t j;
+        gc_markobj(g, pr->tab);
+        for (j = 0; j < pr->k1_cnt; j++)
+          gc_markobj(g, pr->k1[j]);
+      }
+    }
   }
   if (g->sj_tpl_pool) {
     uint32_t j, n = g->sj_tpl_count;
@@ -379,7 +384,11 @@ static void gc_traverse_func(global_State *g, GCfunc *fn)
 /* Mark a trace. */
 static void gc_marktrace(global_State *g, TraceNo traceno)
 {
-  GCobj *o = obj2gco(traceref(G2J(g), traceno));
+  GCtrace *T = traceref(G2J(g), traceno);
+  GCobj *o;
+  lj_assertG(T != NULL, "dangling traceno %u", traceno);
+  if (!T) return;
+  o = obj2gco(T);
   lj_assertG(traceno != G2J(g)->cur.traceno, "active trace escaped");
   if (iswhite(o)) {
     white2gray(o);
@@ -1416,6 +1425,37 @@ static void atomic1(global_State *g, lua_State *L)
   setgcrefnull(g->gc.grayagain);
   gc_propagate_gray(g);  /* Propagate it. */
 
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (g->gc.genflags & LJ_GC_GEN_DEFERTRACE) {
+    /* All non-trace Lua objects are now marked: evict traces pinning white
+    ** closures/protos, then mark every surviving trace on live protos (or all
+    ** traces if eviction was deferred due to active recording/ccall) BEFORE
+    ** gc_clearweak_presep() and GCSseparate so IR_KGC-pinned weak values and
+    ** __gc userdata are marked and never prematurely cleared or finalized.
+    */
+    jit_State *J = G2J(g);
+    int skipped = (J->state != LJ_TRACE_IDLE || g->sj_ccall_depth > 0 ||
+                   tvref(g->jit_base) != NULL);
+    if (!skipped)
+      lj_trace_gc_evict_dead(g);
+    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_DEFERTRACE;
+    {
+      TraceNo i, N = J->sizetrace;
+      for (i = 1; i < N; i++) {
+        GCtrace *T = traceref(J, i);
+        if (T && T != &J->cur)
+          gc_marktrace(g, i);
+      }
+    }
+    gc_propagate_gray(g);
+    if (gcref(g->gc.grayagain) != NULL) {
+      setgcrefr(g->gc.gray, g->gc.grayagain);
+      setgcrefnull(g->gc.grayagain);
+      gc_propagate_gray(g);
+    }
+  }
+#endif
+
   /* Clear dead weak values and dead non-__gc weak keys BEFORE resuming the
   ** mutator during GCSseparate, preventing resurrection of dead white objects. */
   gc_clearweak_presep(g, gcref(g->gc.weak));
@@ -1471,39 +1511,6 @@ static void atomic2(global_State *g, lua_State *L)
   gc_mark_mmudata_pre(g);
   udsize += gc_propagate_gray(g);
   gc_mark_mmudata_post(g);
-
-#if defined(STARVEJIT) && LJ_HASJIT
-  if (g->gc.genflags & LJ_GC_GEN_DEFERTRACE) {
-    /* All non-trace Lua objects (including GCSseparate mutations and mmudata
-    ** finalizers) are now marked: evict traces pinning white closures/protos,
-    ** then mark every surviving trace on live protos (or all traces if
-    ** eviction was deferred due to active recording/ccall).
-    */
-    jit_State *J = G2J(g);
-    int skipped = (J->state != LJ_TRACE_IDLE || g->sj_ccall_depth > 0);
-    if (!skipped)
-      lj_trace_gc_evict_dead(g);
-    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_DEFERTRACE;
-    {
-      TraceNo i, N = J->sizetrace;
-      for (i = 1; i < N; i++) {
-        GCtrace *T = traceref(J, i);
-        if (T && T != &J->cur) {
-          if (skipped || (T->root == 0 && gcref(T->startpt) &&
-                          !iswhite(gcref(T->startpt)))) {
-            gc_marktrace(g, i);
-          }
-        }
-      }
-    }
-    gc_propagate_gray(g);
-    if (gcref(g->gc.grayagain) != NULL) {
-      setgcrefr(g->gc.gray, g->gc.grayagain);
-      setgcrefnull(g->gc.grayagain);
-      gc_propagate_gray(g);
-    }
-  }
-#endif
 
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
@@ -1860,6 +1867,30 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
   if (tvref(g->jit_base))
     return 0;
 
+#if LJ_HASJIT
+  /* Adaptive heavy-frame GC deferral: when frame-paced and the current frame
+  ** has already exceeded the deferral threshold (default 10ms), defer GC to
+  ** the next idle frame (capped at 12 consecutive frames so GC never starves).
+  */
+  {
+    jit_State *J = G2J(g);
+    if (J->sj_frame_start_ns != 0 && g->sj_gc_defer_frame_us > 0) {
+      uint64_t now_ns = sj_prof_wall_ns();
+      uint64_t elapsed_ns = (now_ns > J->sj_frame_start_ns)
+                              ? (now_ns - J->sj_frame_start_ns) : 0ULL;
+      uint64_t thresh_ns = (uint64_t)g->sj_gc_defer_frame_us * 1000ULL;
+      if (elapsed_ns > thresh_ns &&
+          g->sj_gc_defer_streak < 12u) {
+        g->sj_gc_defer_streak++;
+        return 0;
+      }
+      g->sj_gc_defer_streak = 0;
+    } else {
+      g->sj_gc_defer_streak = 0;
+    }
+  }
+#endif
+
   if (!(budget_sec > 0.0f)) budget_sec = 0.001f;
   if (budget_sec < 0.00025f) budget_sec = 0.00025f;
   if (budget_sec > 0.010f) budget_sec = 0.010f;
@@ -1950,14 +1981,19 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
     size_t sj_b0 = 0;
 
     ratio_pct = (old > 0) ? ((uint64_t)g->gc.total * 100u) / (uint64_t)old : 100u;
-    if (ratio_pct <= 120u) {
-      budget_ns = (base_ns * 3u) / 2u;  /* ~1.5ms/frame baseline finishes major in ~3.5-4.5s */
-    } else if (ratio_pct < 130u) {
-      budget_ns = (base_ns * 3u) / 2u + (base_ns * (ratio_pct - 120u)) / 10u;
-    } else if (ratio_pct < 142u) {
-      budget_ns = (base_ns * 5u) / 2u + (base_ns * (ratio_pct - 130u)) / 12u;
-    } else {
-      budget_ns = (base_ns * 7u) / 2u;
+    {
+      uint64_t low_ns = (base_ns < 750000ULL) ? base_ns : 750000ULL;
+      if (ratio_pct <= 125u) {
+	/* Moderate heap pressure (< 1.25x old): smoothly cap at 0.75ms to keep
+	** non-idle tick latency low while still finishing major GC steadily. */
+	budget_ns = low_ns;
+      } else if (ratio_pct < 140u) {
+	uint64_t hi_ns = base_ns * 2u;
+	if (hi_ns < low_ns) hi_ns = low_ns;
+	budget_ns = low_ns + ((hi_ns - low_ns) * (ratio_pct - 125u)) / 15u;
+      } else {
+	budget_ns = (base_ns * 7u) / 2u;
+      }
     }
     if (budget_ns > 4000000ULL && base_ns <= 1500000ULL)
       budget_ns = 4000000ULL;
@@ -2086,13 +2122,7 @@ void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 #endif
     gc_marktrace(g, traceno);
   } else if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
-    GCtrace *T = traceref(G2J(g), traceno);
-    if (T) {
-      GCobj *pt = gcref(T->startpt);
-      GCtrace *rt = T->root ? traceref(G2J(g), T->root) : NULL;
-      if ((pt && isblack(pt)) || (rt && isblack(obj2gco(rt))))
-	gc_marktrace(g, traceno);
-    }
+    gc_marktrace(g, traceno);
   }
 }
 #endif
@@ -2138,7 +2168,7 @@ LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
   21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21
 };
 
-static LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
+LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
 {
   SJSlabBin *bin = &g->sj_slab.bins[cls];
   uint32_t slot_sz = sj_slab_cls2sz[cls];
@@ -2179,26 +2209,6 @@ static LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
   bin->bump = slots + slot_sz;
   bin->bump_end = slots + (size_t)nslots * slot_sz;
   return (void *)slots;
-}
-
-static LJ_AINLINE void *sj_slab_alloc_fast(global_State *g, GCSize sz)
-{
-  uint32_t cls = sj_slab_sz2cls[(sz + 7u) >> 3];
-  SJSlabBin *bin = &g->sj_slab.bins[cls];
-  void *p = bin->freelist;
-  lj_assertG(sz > 0 && sz <= SJ_SLAB_MAX_SIZE && sj_slab_cls2sz[cls] >= sz,
-             "bad slab size class");
-  if (LJ_LIKELY(p != NULL)) {
-    bin->freelist = *(void **)p;
-    bin->free_cnt--;
-    return p;
-  }
-  if (LJ_LIKELY(bin->bump < bin->bump_end)) {
-    p = (void *)bin->bump;
-    bin->bump += sj_slab_cls2sz[cls];
-    return p;
-  }
-  return sj_slab_refill(g, cls);
 }
 
 #if LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT

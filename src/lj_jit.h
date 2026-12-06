@@ -107,7 +107,7 @@
 /* Optimization parameters and their defaults. Length is a char in octal! */
 #ifdef STARVEJIT
 #if LJ_64
-#define SJ_DEFAULT_MAXMCODE	131072
+#define SJ_DEFAULT_MAXMCODE	65536
 #else
 #define SJ_DEFAULT_MAXMCODE	16384
 #endif
@@ -310,6 +310,14 @@ typedef enum {
 #ifdef STARVEJIT
 #define SJ_HETERO_SLOTS	256	/* Heterogeneous table lookup PC cache (64x4). */
 #define SJ_HETERO_WAYS	4
+#define SJ_HREFK_SEEN_SLOTS 256	/* Per-PC last-seen (hmask, slot) layout cache. */
+typedef struct SJHrefkSeen {
+  const BCIns *pc;
+  uint32_t hmask1;
+  uint32_t slot1;
+  uint32_t hmask2;
+  uint32_t slot2;
+} SJHrefkSeen;
 #else
 #define SJ_HETERO_SLOTS	64	/* Heterogeneous table lookup PC cache. */
 #endif
@@ -327,13 +335,15 @@ typedef struct SJPIC {
   GCRef first_anchor;		/* GC anchor (GCproto* or GCfunc*) for first child. */
   SJPICEntry *entries;		/* Dynamic hash table (1<<bits slots; NULL until promoted). */
   GCRef *anchors;		/* Parallel GC anchors (1<<bits slots; NULL until promoted). */
+  TraceNo1 *entry_tr;		/* Parallel exact TraceNo1 for entries[i].target. */
   uint32_t mask_bytes;		/* ((1u << bits) - 1u) << 4: byte mask for x64 stub. */
   ExitNo exitno;		/* Exit number in owning hub trace. */
 #ifdef STARVEJIT
   MSize stub_alloc_sz;		/* Exact reserved MCode span for stub (incl. align pad). */
 #endif
   uint16_t count;		/* Number of installed entries in table. */
-  uint8_t bits;			/* Hash table log2(slots): 0, or 5..9 (32..512). */
+  TraceNo1 first_tr;		/* Exact TraceNo1 of first_mcode (0 once promoted). */
+  uint8_t bits;			/* Hash table log2(slots): 0, or 5..8 (32..256). */
   uint8_t shift;		/* 32 - bits - 4: right shift for Fibonacci hash. */
   uint8_t kind;			/* 1=GCfunc* (Lua->proto_bc, C->GCfunc*), 2=proto_bc. */
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
@@ -679,6 +689,11 @@ typedef struct jit_State {
   uint8_t sj_ccall_cbase;
   GCproto *sj_ret_pt;                 /* Lowest active returned-to proto (IR_RETF). */
   const void *sj_direct_match;        /* Matched SJDirectEntry for LJ_POST_CCALL. */
+  uint64_t sj_frame_start_ns;         /* Frame start monotonic ns (0 = not frame-paced). */
+  uint64_t sj_frame_compile_ns;       /* Accumulated JIT compile/record ns this frame. */
+  uint64_t sj_frame_budget_ns;        /* Per-frame JIT budget ns (0 = disabled). */
+  uint32_t sj_frame_compiles;         /* Completed trace compiles this frame. */
+  SJHrefkSeen sj_hrefk_seen[SJ_HREFK_SEEN_SLOTS]; /* Last-seen HREFK layout per PC. */
 #endif
 } jit_State;
 

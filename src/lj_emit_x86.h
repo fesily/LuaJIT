@@ -408,7 +408,7 @@ static void emit_loadk64(ASMState *as, Reg r, IRIns *ir)
     emit_rma(as, xo, r64, k);
   } else {
     if (ir->i) {
-      lj_assertA(*k == *(uint64_t*)(as->mctop - ir->i),
+      lj_assertA(*k == *(uint64_t*)(as->mctoporig - ir->i),
 		 "bad interned 64 bit constant");
     } else if (as->curins <= as->stopins && rset_test(RSET_GPR, r)) {
       emit_loadu64(as, r, *k);
@@ -417,12 +417,12 @@ static void emit_loadk64(ASMState *as, Reg r, IRIns *ir)
       /* If all else fails, add the FP constant at the MCode area bottom. */
       while ((uintptr_t)as->mcbot & 7) *as->mcbot++ = XI_INT3;
       *(uint64_t *)as->mcbot = *k;
-      ir->i = (int32_t)(as->mctop - as->mcbot);
+      ir->i = (int32_t)(as->mctoporig - as->mcbot);
       as->mcbot += 8;
       as->mclim = as->mcbot + MCLIM_REDZONE;
       lj_mcode_commitbot(as->J, as->mcbot);
     }
-    emit_rmro(as, xo, r64, RID_RIP, (int32_t)mcpofs(as, as->mctop - ir->i));
+    emit_rmro(as, xo, r64, RID_RIP, (int32_t)mcpofs(as, as->mctoporig - ir->i));
 #else
   } else {
     emit_rma(as, xo, r64, k);

@@ -57,6 +57,10 @@ cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name)
     mt->nomm |= (uint8_t)(1u<<mm);  /* Set negative cache flag. */
     return NULL;
   }
+#ifdef STARVEJIT
+  if (mm == MM_index && tvistab(mo) && tabV(mo) == mt)
+    mt->nomm |= SJ_TAB_SELFIDX_BIT;
+#endif
   return mo;
 }
 

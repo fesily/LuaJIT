@@ -116,6 +116,11 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
       if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO)
 	return 0;  /* Conflict. */
     }
+    if (calls->op2 == IRCALL_lj_tab_remove_shift) {
+      IRRef ctab = IR(IR(calls->op1)->op1)->op1;
+      if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO)
+	return 0;  /* Conflict. */
+    }
 #endif
     ref = calls->prev;
   }
@@ -204,6 +209,21 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
   /* Search for conflicting stores. */
 #ifdef STARVEJIT
   lim = sj_last_ccall(J, lim);
+  if (fins->o == IR_ALOAD) {
+    IRRef ta = IR(xr->op1)->op1;
+    IRRef cref = J->chain[IR_CALLS];
+    while (cref > lim) {
+      IRIns *calls = IR(cref);
+      if (calls->op2 == IRCALL_lj_tab_remove_shift) {
+        IRRef ctab = IR(IR(calls->op1)->op1)->op1;
+        if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO) {
+          lim = cref;
+          break;
+        }
+      }
+      cref = calls->prev;
+    }
+  }
 #endif
   ref = J->chain[fins->o+IRDELTA_L2S];
   while (ref > lim) {
@@ -404,6 +424,21 @@ TRef LJ_FASTCALL lj_opt_dse_ahstore(jit_State *J)
   IRRef ref = *refp;
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, xref);
+  if (fins->o == IR_ASTORE) {
+    IRRef ta = IR(xr->op1)->op1;
+    IRRef cref = J->chain[IR_CALLS];
+    while (cref > lim) {
+      IRIns *calls = IR(cref);
+      if (calls->op2 == IRCALL_lj_tab_remove_shift) {
+        IRRef ctab = IR(IR(calls->op1)->op1)->op1;
+        if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO) {
+          lim = cref;
+          break;
+        }
+      }
+      cref = calls->prev;
+    }
+  }
   while (ref > lim) {  /* Search for redundant or conflicting stores. */
 #else
   while (ref > xref) {  /* Search for redundant or conflicting stores. */
@@ -427,7 +462,7 @@ TRef LJ_FASTCALL lj_opt_dse_ahstore(jit_State *J)
 	** since they are followed by at least one guarded VLOAD.
 	*/
 	for (ir = IR(J->cur.nins-1); ir > store; ir--)
-	  if (irt_isguard(ir->t) || ir->o == IR_ALEN)
+	  if (irt_isguard(ir->t) || ir->o == IR_ALEN || ir->o == IR_CALLS)
 	    goto doemit;  /* No elimination possible. */
 	/* Remove redundant store from chain and replace with NOP. */
 	*refp = store->prev;
@@ -687,6 +722,18 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
     lim = sj_last_uv_barrier(J, lim);
   else
     lim = sj_last_ccall(J, lim);
+  if (fid == IRFL_TAB_NOMM) {
+    IRRef cref = J->chain[IR_CALLS];
+    while (cref > lim) {
+      IRIns *calls = IR(cref);
+      if (calls->op2 == IRCALL_lj_tab_clear &&
+	  (oref == calls->op1 || aa_table(J, oref, calls->op1) != ALIAS_NO)) {
+	lim = cref;
+	break;
+      }
+      cref = calls->prev;
+    }
+  }
 #endif
   ref = J->chain[IR_FSTORE];
   while (ref > lim) {
@@ -721,6 +768,18 @@ TRef LJ_FASTCALL lj_opt_dse_fstore(jit_State *J)
   IRRef ref = *refp;
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, fref);
+  if (xr->op2 == IRFL_TAB_NOMM) {
+    IRRef cref = J->chain[IR_CALLS];
+    while (cref > lim) {
+      IRIns *calls = IR(cref);
+      if (calls->op2 == IRCALL_lj_tab_clear &&
+	  (xr->op1 == calls->op1 || aa_table(J, xr->op1, calls->op1) != ALIAS_NO)) {
+	lim = cref;
+	break;
+      }
+      cref = calls->prev;
+    }
+  }
   while (ref > lim) {  /* Search for redundant or conflicting stores. */
 #else
   while (ref > fref) {  /* Search for redundant or conflicting stores. */
@@ -1060,6 +1119,21 @@ int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
   IRRef ref = J->chain[loadop+IRDELTA_L2S];
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, xref);
+  if (loadop == IR_ALOAD) {
+    IRRef ta = IR(IR(xref)->op1)->op1;
+    IRRef cref = J->chain[IR_CALLS];
+    while (cref > lim) {
+      IRIns *calls = IR(cref);
+      if (calls->op2 == IRCALL_lj_tab_remove_shift) {
+        IRRef ctab = IR(IR(calls->op1)->op1)->op1;
+        if (ta == ctab || aa_table(J, ta, ctab) != ALIAS_NO) {
+          lim = cref;
+          break;
+        }
+      }
+      cref = calls->prev;
+    }
+  }
   while (ref > lim) {
 #else
   while (ref > xref) {

@@ -92,6 +92,11 @@ LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec);
 LUA_API void starvejit_set_tnew_presize(lua_State *L, int enabled);
 LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t size);
 
+/* StarveJIT per-frame JIT compile budget & frame-elapsed clock. */
+#define STARVEJIT_HAS_JIT_FRAME_BUDGET 1
+LUA_API void starvejit_jit_frame_reset(lua_State *L);
+LUA_API uint64_t starvejit_frame_elapsed_ns(lua_State *L);
+
 /* StarveJIT generic table batch/probe C API helpers. */
 #define STARVEJIT_HAS_TABLE_HELPERS 1
 #define STARVEJIT_HAS_CHILD_FIELD_EX 1
@@ -105,6 +110,19 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
                                          const char *child_table,
                                          int prop_index_fn_idx,
                                          const char *prop_store_key);
+
+#define STARVEJIT_HAS_ENTITY_SKIP_PROBES 1
+LUA_API int starvejit_table_has_any_nonzero_field(lua_State *L, int map_idx,
+                                                  uint32_t key,
+                                                  const char *const *fields,
+                                                  int nfields);
+LUA_API int starvejit_table_subtable_empty(lua_State *L, int map_idx,
+                                           uint32_t key,
+                                           const char *subtable_field);
+LUA_API int starvejit_table_nested_has_key(lua_State *L, int map_idx,
+                                           uint32_t key,
+                                           const char *subtable_field,
+                                           const char *nested_key);
 
 /* StarveJIT host-registered direct-to-native C++ JIT intrinsic bridge. */
 #define STARVEJIT_HAS_DIRECT_CFUNC 1

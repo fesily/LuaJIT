@@ -1778,6 +1778,37 @@ LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t siz
   g->sj_ro_size = size;
 }
 
+LUA_API void starvejit_jit_frame_reset(lua_State *L)
+{
+#if LJ_HASJIT
+  if (L) {
+    jit_State *J = L2J(L);
+    uint64_t now = sj_prof_wall_ns();
+    J->sj_frame_start_ns = now ? now : 1ULL;
+    J->sj_frame_compile_ns = 0;
+    J->sj_frame_compiles = 0;
+  }
+#else
+  UNUSED(L);
+#endif
+}
+
+LUA_API uint64_t starvejit_frame_elapsed_ns(lua_State *L)
+{
+#if LJ_HASJIT
+  if (L) {
+    jit_State *J = L2J(L);
+    if (J->sj_frame_start_ns != 0) {
+      uint64_t now = sj_prof_wall_ns();
+      return (now > J->sj_frame_start_ns) ? (now - J->sj_frame_start_ns) : 0ULL;
+    }
+  }
+#else
+  UNUSED(L);
+#endif
+  return 0ULL;
+}
+
 /* -- Generic table gather & child-field probe helpers -------------------- */
 
 static LJ_AINLINE cTValue *sj_tab_rawget_u32(lua_State *L, GCtab *t, uint32_t k)
@@ -1991,6 +2022,107 @@ LUA_API int starvejit_has_child_field(lua_State *L, int map_idx,
                                       const char *child_table)
 {
   return starvejit_has_child_field_ex(L, map_idx, key, field, child_table, 0, NULL);
+}
+
+/* Generic raw table-inspection probes for fast O(1) no-op proof. */
+
+/* Look up t = rawget_int(map, key).
+** Returns: -1 if map or t is not a table;
+**           1 if any rawget(t, fields[i]) is non-nil;
+**           0 if all checked fields are nil.
+*/
+LUA_API int starvejit_table_has_any_nonzero_field(lua_State *L, int map_idx,
+                                                  uint32_t key,
+                                                  const char *const *fields,
+                                                  int nfields)
+{
+  cTValue *map_tv, *t_tv;
+  GCtab *t;
+  int i;
+  if (!L) return -1;
+  map_tv = index2adr(L, map_idx);
+  if (!tvistab(map_tv)) return -1;
+  t_tv = sj_tab_rawget_u32(L, tabV(map_tv), key);
+  if (!t_tv || !tvistab(t_tv)) return -1;
+  t = tabV(t_tv);
+  if (!fields || nfields <= 0) return 0;
+  for (i = 0; i < nfields; i++) {
+    if (fields[i]) {
+      cTValue *v = lj_tab_getstr(t, lj_str_newz(L, fields[i]));
+      if (v && !tvisnil(v))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/* Look up t = rawget_int(map, key), sub = rawget(t, subtable_field).
+** Returns: -1 if map or t is not a table;
+**           1 if sub is nil or an empty table (array + hash parts all nil);
+**           0 if sub is a non-empty table or a non-table value.
+*/
+LUA_API int starvejit_table_subtable_empty(lua_State *L, int map_idx,
+                                           uint32_t key,
+                                           const char *subtable_field)
+{
+  cTValue *map_tv, *t_tv, *sub_tv;
+  GCtab *t, *sub;
+  uint32_t i, asize, hmask;
+  if (!L || !subtable_field) return -1;
+  map_tv = index2adr(L, map_idx);
+  if (!tvistab(map_tv)) return -1;
+  t_tv = sj_tab_rawget_u32(L, tabV(map_tv), key);
+  if (!t_tv || !tvistab(t_tv)) return -1;
+  t = tabV(t_tv);
+  sub_tv = lj_tab_getstr(t, lj_str_newz(L, subtable_field));
+  if (!sub_tv || tvisnil(sub_tv)) return 1;
+  if (!tvistab(sub_tv)) return 0;
+  sub = tabV(sub_tv);
+  asize = sub->asize;
+  if (asize > 0) {
+    const TValue *array = tvref(sub->array);
+    for (i = 0; i < asize; i++) {
+      if (!tvisnil(&array[i]))
+        return 0;
+    }
+  }
+  hmask = sub->hmask;
+  {
+    const Node *node = noderef(sub->node);
+    for (i = 0; i <= hmask; i++) {
+      if (!tvisnil(&node[i].val))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+/* Look up t = rawget_int(map, key), sub = rawget(t, subtable_field).
+** Returns: 0 if t is nil/not-table OR sub is nil OR
+**            (sub is a plain table with no metatable and
+**             rawget(sub, nested_key) is nil);
+**          1 otherwise (present or conservative indeterminate).
+*/
+LUA_API int starvejit_table_nested_has_key(lua_State *L, int map_idx,
+                                           uint32_t key,
+                                           const char *subtable_field,
+                                           const char *nested_key)
+{
+  cTValue *map_tv, *t_tv, *sub_tv, *val_tv;
+  GCtab *t, *sub;
+  if (!L || !subtable_field || !nested_key) return 1;
+  map_tv = index2adr(L, map_idx);
+  if (!tvistab(map_tv)) return 1;
+  t_tv = sj_tab_rawget_u32(L, tabV(map_tv), key);
+  if (!t_tv || !tvistab(t_tv)) return 0;
+  t = tabV(t_tv);
+  sub_tv = lj_tab_getstr(t, lj_str_newz(L, subtable_field));
+  if (!sub_tv || tvisnil(sub_tv)) return 0;
+  if (!tvistab(sub_tv)) return 1;
+  sub = tabV(sub_tv);
+  if (tabref(sub->metatable) != NULL) return 1;
+  val_tv = lj_tab_getstr(sub, lj_str_newz(L, nested_key));
+  return (val_tv && !tvisnil(val_tv)) ? 1 : 0;
 }
 
 /* -- Host-registered direct-to-native C++ intrinsic table ---------------- */

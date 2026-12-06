@@ -553,6 +553,17 @@ size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz)
     if (addr >= (uintptr_t)slab->usable_bot &&
         addr + sz <= (uintptr_t)slab->usable_top) {
       size_t usable_sz = (size_t)((char *)slab->usable_top - (char *)slab->usable_bot);
+#if defined(LUA_USE_ASSERT) && LJ_TARGET_X86ORX64
+      {
+        int oldprot = slab->prot;
+        if (oldprot != MCPROT_GEN)
+          mcode_slab_protect(J, slab, MCPROT_GEN);
+        memset(ptr, 0xCC, sz);
+        lj_mcode_sync(ptr, (MCode *)((char *)ptr + sz));
+        if (oldprot != MCPROT_GEN)
+          mcode_slab_protect(J, slab, oldprot);
+      }
+#endif
       mcode_slab_free_range(J, slab, ptr, (MCode *)((char *)ptr + sz));
       if (slab->free_bytes == usable_sz)
         J->sj_mc_has_empty = 1;
@@ -761,7 +772,7 @@ MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
   }
   if (req == 0) {
     size_t nins = (J->cur.nins > REF_FIRST) ? (size_t)(J->cur.nins - REF_FIRST) : 16u;
-    req = nins * 20u + 512u;
+    req = nins * 10u + 512u;
     if (sizemcode > 512u && req > sizemcode - 512u)
       req = sizemcode - 512u;
   }

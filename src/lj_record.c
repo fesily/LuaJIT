@@ -1481,6 +1481,21 @@ nocheck:
     if (mo && !tvisnil(mo))
       copyTV(J->L, &ix->mobjv, mo);
     ix->mtv = mt;
+#ifdef STARVEJIT
+    if (mm == MM_index && mo && tvistab(mo) && tabV(mo) == mt &&
+	!tref_isk(mix.tab)) {
+      TRef nomm = emitir(IRT(IR_FLOAD, IRT_U8), mix.tab, IRFL_TAB_NOMM);
+      if (!tref_isk(nomm) || (IR(tref_ref(nomm))->i & SJ_TAB_SELFIDX_BIT)) {
+	mt->nomm |= SJ_TAB_SELFIDX_BIT;
+	if (!tref_isk(nomm)) {
+	  TRef bit = emitir(IRTI(IR_BAND), nomm, lj_ir_kint(J, SJ_TAB_SELFIDX_BIT));
+	  emitir(IRTGI(IR_NE), bit, lj_ir_kint(J, 0));
+	}
+	ix->mobj = mix.tab;
+	return 1;
+      }
+    }
+#endif
     settabV(J->L, &mix.tabv, mt);
     setstrV(J->L, &mix.keyv, mmstr);
     mix.key = lj_ir_kstr(J, mmstr);
@@ -1776,9 +1791,11 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
 {
   uint32_t i;
   const BCIns *pc = J->pc;
+  int key_match = 0;
 #ifdef STARVEJIT
   uint32_t base = sj_pc_setbase(pc, SJ_HETERO_SLOTS / SJ_HETERO_WAYS, SJ_HETERO_WAYS);
   uint32_t empty = SJ_HETERO_SLOTS;
+  uint32_t cur_slot = (uint32_t)(hslot / sizeof(Node));
   for (i = base; i < base + SJ_HETERO_WAYS; i++) {
     if (J->sj_hetero_pc[i] == pc)
       return 1;
@@ -1798,7 +1815,6 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
       IRRef end = (J->exitno + 1 < P->nsnap) ? P->snap[J->exitno + 1].ref : P->nins;
       IRRef ref;
       int hmask_diff = 0;
-      int key_match = 0;
       for (ref = start; ref < end; ref++) {
         IRIns *ir = &P->ir[ref];
         if (ir->o == IR_EQ && ir->op1 >= REF_FIRST && irref_isk(ir->op2)) {
@@ -1806,6 +1822,10 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
           if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_HMASK &&
               P->ir[ir->op2].i != (int32_t)t->hmask) {
             hmask_diff = 1;
+#ifdef STARVEJIT
+            if (P->ir[ir->op2].i == 0 && J->cur.nsnap == 1)
+              key_match = 1;  /* Parent guarded empty hash part at this exit PC. */
+#endif
           }
         } else if (ir->o == IR_HREFK && irref_isk(ir->op2)) {
           IRIns *irk = &P->ir[ir->op2];
@@ -1823,19 +1843,43 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
           }
         }
       }
-      if (key_match) {
-#ifdef STARVEJIT
-        uint32_t dst = (empty < SJ_HETERO_SLOTS)
-                         ? empty
-                         : base + (J->sj_hetero_slot++ & (SJ_HETERO_WAYS - 1));
-        J->sj_hetero_pc[dst] = pc;
-#else
-        J->sj_hetero_pc[J->sj_hetero_slot] = pc;
-        J->sj_hetero_slot = (J->sj_hetero_slot + 1) & (SJ_HETERO_SLOTS - 1);
-#endif
-        return 1;
-      }
     }
+  }
+#ifdef STARVEJIT
+  if (!key_match) {
+    uint32_t sidx = sj_pc_setbase(pc, SJ_HREFK_SEEN_SLOTS, 1);
+    SJHrefkSeen *seen = &J->sj_hrefk_seen[sidx];
+    if (seen->pc == pc) {
+      if (seen->hmask1 == t->hmask && seen->slot1 == cur_slot) {
+        /* Matches 1st observed layout (monomorphic/bimorphic stays on IR_HREFK). */
+      } else if (seen->slot2 == ~0u) {
+        seen->hmask2 = t->hmask;
+        seen->slot2 = cur_slot;
+      } else if (seen->hmask2 == t->hmask && seen->slot2 == cur_slot) {
+        /* Matches 2nd observed layout (bimorphic stays on IR_HREFK). */
+      } else {
+        key_match = 1;  /* 3rd distinct (hmask, slot) layout -> promote to IR_HREF. */
+      }
+    } else {
+      seen->pc = pc;
+      seen->hmask1 = t->hmask;
+      seen->slot1 = cur_slot;
+      seen->hmask2 = 0;
+      seen->slot2 = ~0u;
+    }
+  }
+#endif
+  if (key_match) {
+#ifdef STARVEJIT
+    uint32_t dst = (empty < SJ_HETERO_SLOTS)
+                     ? empty
+                     : base + (J->sj_hetero_slot++ & (SJ_HETERO_WAYS - 1));
+    J->sj_hetero_pc[dst] = pc;
+#else
+    J->sj_hetero_pc[J->sj_hetero_slot] = pc;
+    J->sj_hetero_slot = (J->sj_hetero_slot + 1) & (SJ_HETERO_SLOTS - 1);
+#endif
+    return 1;
   }
   return 0;
 }
@@ -1928,7 +1972,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     if (tref_isstr(key) && !tref_isk(ix->tab)) {
       if (ix->idxchain > 0 && ix->idxchain < LJ_MAX_IDXCHAIN) {
         sj_poly_mm = 1;
-      } else if (ix->idxchain == 0) {
+      } else {
         IRIns *tir = IR(tref_ref(ix->tab));
         if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META)
           sj_poly_mm = 1;
@@ -2083,6 +2127,17 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
       lj_assertJ(!hasmm, "inconsistent metamethod handling");
       if (oldv == niltvg(J2G(J))) {  /* Need to insert a new key. */
 	TRef key = ix->key;
+#ifdef STARVEJIT
+	if (tref_isnil(ix->val)) {
+	  /* Storing nil to a missing key (with __newindex already guarded absent)
+	  ** is a semantic no-op: elide IR_NEWREF + IR_HSTORE(nil) to avoid dead
+	  ** hash tombstones and rehashtab() churn, while still guarding !NaN.
+	  */
+	  if (tref_isnum(key) && !tref_isk(key))
+	    emitir(IRTG(IR_EQ, IRT_NUM), key, key);  /* Check for !NaN. */
+	  return 0;
+	}
+#endif
 	if (tref_isinteger(key)) {  /* NEWREF needs a TValue as a key. */
 	  key = emitir(IRTN(IR_CONV), key, IRCONV_NUM_INT);
 	} else if (tref_isnum(key)) {
@@ -2163,7 +2218,7 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
   */
   if (ix->mobj) {
     GCtab *tab = tabV(&ix->tabv);
-    if (tab->hmask == 0) {
+    if (tab->hmask == 0 && noderef(tab->node) == &J2G(J)->nilnode) {
       uint32_t idx = ix->keyv.u32.lo;
       TRef keyidx = ix->key & ~TREF_KEYINDEX;
       if (idx < tab->asize && !tvisnil(arrayslot(tab, idx))) {
@@ -2210,8 +2265,10 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
       } else if (idx >= tab->asize) {
         TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
         TRef hm = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
+        TRef noderef_tr = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
         emitir(IRTGI(IR_ULE), asizeref, keyidx);
         emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, 0));
+        emitir(IRTG(IR_EQ, IRT_PGC), noderef_tr, lj_ir_kkptr(J, &J2G(J)->nilnode));
         ix->mobj = keyidx;
         ix->key = TREF_NIL;
         ix->val = TREF_NIL;
@@ -3468,7 +3525,7 @@ void lj_record_ins(jit_State *J)
   {
     IRRef maxrec = (IRRef)J->param[JIT_P_maxrecord];
 #ifdef STARVEJIT
-    /* Cap side-trace recording length so cold side traces cannot bloat to 40+ KB. */
+    /* Cap side-trace recording length so cold side traces cannot bloat to 30+ KB. */
     if (J->parent != 0 && maxrec > 2000)
       maxrec = 2000;
 #endif

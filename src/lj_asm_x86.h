@@ -1249,6 +1249,13 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   else if (sj_numhash) {
     tmp = ra_scratch(as, rset_exclude(allow, tab));
   }
+#if LJ_GC64
+  else if (irt_isaddr(kt)) {
+    RegSet avail = rset_exclude(allow, tab) & as->freeset;
+    if (avail)
+      tmp = ra_scratch(as, avail);
+  }
+#endif
 #endif
 
   /* Key not found in chain: jump to exit (if merged) or load niltv. */
@@ -1298,13 +1305,20 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #if LJ_GC64
   } else if (irt_isaddr(kt)) {
     if (isk) {
-      TValue k;
-      k.u64 = ((uint64_t)irt_toitype(irkey->t) << 47) | irkey[1].tv.u64;
-      emit_gmroi(as, XG_ARITHi(XOg_CMP), dest, offsetof(Node, key.u32.lo),
-		 k.u32.lo);
-      emit_sjcc(as, CC_NE, l_next);
-      emit_gmroi(as, XG_ARITHi(XOg_CMP), dest, offsetof(Node, key.u32.hi),
-		 k.u32.hi);
+#ifdef STARVEJIT
+      if (ra_hasreg(tmp)) {
+	emit_rmro(as, XO_CMP, tmp|REX_64, dest, offsetof(Node, key.u64));
+      } else
+#endif
+      {
+	TValue k;
+	k.u64 = ((uint64_t)irt_toitype(irkey->t) << 47) | irkey[1].tv.u64;
+	emit_gmroi(as, XG_ARITHi(XOg_CMP), dest, offsetof(Node, key.u32.lo),
+		   k.u32.lo);
+	emit_sjcc(as, CC_NE, l_next);
+	emit_gmroi(as, XG_ARITHi(XOg_CMP), dest, offsetof(Node, key.u32.hi),
+		   k.u32.hi);
+      }
     } else {
       emit_rmro(as, XO_CMP, tmp|REX_64, dest, offsetof(Node, key.u64));
     }
@@ -1334,6 +1348,12 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     emit_rr(as, XO_OR, tmp|REX_64, key);
     emit_loadu64(as, tmp, (uint64_t)irt_toitype(kt) << 47);
   }
+#ifdef STARVEJIT
+  else if (isk && irt_isaddr(kt) && ra_hasreg(tmp)) {
+    checkmclim(as);
+    emit_loadu64(as, tmp, ((uint64_t)irt_toitype(irkey->t) << 47) | irkey[1].tv.u64);
+  }
+#endif
 #endif
 
   /* Load main position relative to tab->node into dest. */
@@ -3084,9 +3104,9 @@ static void asm_tnew_inline(ASMState *as, IRIns *ir)
 
   /* sj_fb_slot = 0, sj_fb_gen = 0, sj_fb_voted = 0 */
   emit_movmroi(as, dest, (int32_t)offsetof(GCtab, sj_fb_slot), 0);
-  /* marked = currentwhite & 3, gct = ~LJ_TTAB, nomm = 0xff, colo = asize */
+  /* marked = currentwhite & 3, gct = ~LJ_TTAB, nomm = SJ_TAB_NOMM_INIT, colo = asize */
   hdr = ((uint32_t)(uint8_t)(~LJ_TTAB) << 8) |
-        (0xffu << 16) |
+        ((uint32_t)SJ_TAB_NOMM_INIT << 16) |
         ((uint32_t)asize << 24);
   emit_movtomro(as, tmp, dest, (int32_t)offsetof(GCtab, marked));
   emit_gri(as, XG_ARITHi(XOg_OR), tmp, (int32_t)hdr);

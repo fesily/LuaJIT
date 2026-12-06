@@ -180,6 +180,35 @@ LJ_FUNC void *lj_mem_realloc_nosample(lua_State *L, void *p,
 #ifdef SJ_USE_SLAB
 LJ_DATA const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1];
 LJ_DATA const uint16_t sj_slab_cls2sz[SJ_SLAB_NCLASSES];
+LJ_FUNC void *sj_slab_refill(global_State *g, uint32_t cls);
+static LJ_AINLINE void *sj_slab_alloc_fast(global_State *g, GCSize sz)
+{
+  uint32_t cls = sj_slab_sz2cls[(sz + 7u) >> 3];
+  SJSlabBin *bin = &g->sj_slab.bins[cls];
+  void *p = bin->freelist;
+  lj_assertG(sz > 0 && sz <= SJ_SLAB_MAX_SIZE && sj_slab_cls2sz[cls] >= sz,
+             "bad slab size class");
+  if (LJ_LIKELY(p != NULL)) {
+    bin->freelist = *(void **)p;
+    bin->free_cnt--;
+    return p;
+  }
+  if (LJ_LIKELY(bin->bump < bin->bump_end)) {
+    p = (void *)bin->bump;
+    bin->bump += sj_slab_cls2sz[cls];
+    return p;
+  }
+  return sj_slab_refill(g, cls);
+}
+static LJ_AINLINE void sj_slab_free_raw(global_State *g, void *p, GCSize sz)
+{
+  uint32_t cls = sj_slab_sz2cls[(sz + 7u) >> 3];
+  SJSlabBin *bin = &g->sj_slab.bins[cls];
+  lj_assertG(p != NULL && sz > 0 && sz <= SJ_SLAB_MAX_SIZE, "bad slab raw free");
+  *(void **)p = bin->freelist;
+  bin->freelist = p;
+  bin->free_cnt++;
+}
 #if LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
 LJ_FUNC void *sj_slab_alloc_nothrow(global_State *g, GCSize sz);
 #endif

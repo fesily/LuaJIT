@@ -718,7 +718,7 @@ static void newproxy_weaktable(lua_State *L)
   setgcref(t->metatable, obj2gco(t));
   setstrV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "__mode")),
 	    lj_str_newlit(L, "kv"));
-  t->nomm = (uint8_t)(~(1u<<MM_mode));
+  t->nomm = (uint8_t)(SJ_TAB_NOMM_INIT & ~(1u<<MM_mode));
 }
 
 LUALIB_API int luaopen_base(lua_State *L)

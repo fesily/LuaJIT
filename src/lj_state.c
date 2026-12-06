@@ -284,12 +284,17 @@ static void close_state(lua_State *L)
       ptpl->gc_tpl = NULL;
     }
     g->allocf(g->allocd, g->sj_tpl_pool,
-              SJ_PROTO_TPL_MAX * sizeof(SJProtoTpl), 0);
+              (size_t)g->sj_tpl_cap * sizeof(SJProtoTpl), 0);
     g->sj_tpl_pool = NULL;
     g->sj_tpl_count = 0;
+    g->sj_tpl_cap = 0;
   }
-  g->sj_tpl_probe_tab = NULL;
-  g->sj_tpl_k1_cnt = 0;
+  if (g->sj_tpl_probes) {
+    g->allocf(g->allocd, g->sj_tpl_probes,
+              SJ_PROTO_TPL_MAX_PROBES * sizeof(SJTplProbe), 0);
+    g->sj_tpl_probes = NULL;
+  }
+  g->sj_tpl_active_probes = 0;
   if (g->sj_tnew_fb) {
     g->allocf(g->allocd, g->sj_tnew_fb, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB), 0);
     g->sj_tnew_fb = NULL;
@@ -384,6 +389,25 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
       g->sj_tnew_presize = 0;
     g->sj_tnew_presize_locked = (env && env[0] == '0' && env[1] == '\0') ? 1 : 0;
     g->sj_tnew_tpl_disabled = (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
+  }
+#endif
+#ifdef STARVEJIT
+  {
+    const char *genv = getenv("STARVEJIT_GC_DEFER_FRAME_US");
+    g->sj_gc_defer_frame_us = 10000u;  /* Default: 10 ms (10000 us). */
+    g->sj_gc_defer_streak = 0;
+    if (genv && genv[0] != '\0') {
+      char *endp = NULL;
+      unsigned long long us = strtoull(genv, &endp, 10);
+      if (endp && endp != genv) {
+        if (us == 0ULL)
+          g->sj_gc_defer_frame_us = 0u;
+        else if (us > 60000000ULL)
+          g->sj_gc_defer_frame_us = 60000000u;
+        else
+          g->sj_gc_defer_frame_us = (uint32_t)us;
+      }
+    }
   }
 #endif
   lj_dispatch_init((GG_State *)L);
