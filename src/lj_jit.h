@@ -675,6 +675,7 @@ typedef struct jit_State {
   int8_t sj_ccall_nwant;              /* -1 for MULTRES, 0..7 for fixed. */
   uint8_t sj_ccall_cbase;
   GCproto *sj_ret_pt;                 /* Lowest active returned-to proto (IR_RETF). */
+  const void *sj_direct_match;        /* Matched SJDirectEntry for LJ_POST_CCALL. */
 #endif
 } jit_State;
 

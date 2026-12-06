@@ -817,6 +817,8 @@ typedef struct global_State {
   uintptr_t sj_ro_start;          /* Host .rodata/.rdata base for ptr-identity MT cache. */
   size_t sj_ro_size;              /* Host .rodata/.rdata size (0 = disabled). */
   SJUdMtCache sj_udmt_cache[SJ_UDMT_CACHE_SIZE]; /* Direct-slot registry MT cache. */
+  void *sj_direct_tab;            /* Lazily allocated direct C-call intrinsic table. */
+  uint32_t sj_direct_count;       /* Number of registered direct C-call intrinsics. */
 #ifdef SJ_USE_SLAB
   SJSlabState sj_slab;            /* 22-class segregated slab allocator (MUST be last). */
 #endif

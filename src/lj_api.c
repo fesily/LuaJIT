@@ -22,9 +22,11 @@
 #include "lj_bc.h"
 #include "lj_frame.h"
 #include "lj_trace.h"
+#ifdef STARVEJIT
+#include "lj_ffrecord.h"
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
 #include "lj_dispatch.h"
-#include "lj_ffrecord.h"
 #include "sj_profiler.h"
 #endif
 #include "lj_vm.h"
@@ -1774,6 +1776,187 @@ LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t siz
   global_State *g = G(L);
   g->sj_ro_start = base;
   g->sj_ro_size = size;
+}
+
+/* -- Host-registered direct-to-native C++ intrinsic table ---------------- */
+
+LJ_STATIC_ASSERT(SJ_DIRECT_MAX_NATIVE_ARGS == 4);
+
+static uint32_t sj_direct_hash(lua_CFunction f, uint8_t match_uv0, void *uv0)
+{
+  uint64_t k1 = (uint64_t)(uintptr_t)f;
+  uint64_t k2 = match_uv0
+    ? ((uint64_t)(uintptr_t)uv0 ^ 0x9e3779b97f4a7c15ULL) : 0ULL;
+  uint64_t h = (k1 >> 4) ^ (k1 * 0xbf58476d1ce4e5b9ULL) ^
+               (k2 >> 3) ^ (k2 * 0x94d049bb133111ebULL);
+  return (uint32_t)((h ^ (h >> 32)) & (SJ_DIRECT_HTSIZE - 1u));
+}
+
+static const SJDirectEntry *sj_direct_probe(const SJDirectEntry *tab,
+                                            lua_CFunction f,
+                                            uint8_t match_uv0, void *uv0)
+{
+  uint32_t mask = SJ_DIRECT_HTSIZE - 1u;
+  uint32_t idx = sj_direct_hash(f, match_uv0, uv0);
+  uint32_t step;
+  for (step = 0; step < SJ_DIRECT_HTSIZE; step++) {
+    const SJDirectEntry *e = &tab[(idx + step) & mask];
+    if (e->lua_cfunc == NULL)
+      return NULL;
+    if (e->lua_cfunc == f && e->match_uv0_lud == match_uv0 &&
+        (!match_uv0 || e->expected_uv0_lud == uv0))
+      return e;
+  }
+  return NULL;
+}
+
+const SJDirectEntry *sj_direct_lookup(global_State *g, GCfunc *fn)
+{
+  const SJDirectEntry *tab;
+  const SJDirectEntry *e;
+  if (!g->sj_direct_tab || g->sj_direct_count == 0 || !fn || !iscfunc(fn))
+    return NULL;
+  tab = (const SJDirectEntry *)g->sj_direct_tab;
+  if (fn->c.nupvalues >= 1 && tvislightud(&fn->c.upvalue[0])) {
+    void *uv0 = lightudV(g, &fn->c.upvalue[0]);
+    e = sj_direct_probe(tab, fn->c.f, 1, uv0);
+    if (e) return e;
+  }
+  return sj_direct_probe(tab, fn->c.f, 0, NULL);
+}
+
+void sj_direct_free(global_State *g)
+{
+  if (g->sj_direct_tab) {
+    g->allocf(g->allocd, g->sj_direct_tab,
+              SJ_DIRECT_HTSIZE * sizeof(SJDirectEntry), 0);
+    g->sj_direct_tab = NULL;
+    g->sj_direct_count = 0;
+  }
+}
+
+LUA_API int starvejit_register_direct_cfunc(lua_State *L,
+                                            const SJDirectCFuncDesc *desc)
+{
+  global_State *g;
+  SJDirectEntry entry;
+  SJDirectEntry *tab;
+  uint32_t i, idx, mask, step;
+  uint8_t next_lua = 0, last_str_lua = 0xff;
+  int has_self = 0, has_out3 = 0;
+
+  if (!L || !desc || !desc->lua_cfunc || !desc->native_fn)
+    return -1;
+  if (desc->nlua_args > SJ_DIRECT_MAX_NATIVE_ARGS ||
+      desc->nnative_args > SJ_DIRECT_MAX_NATIVE_ARGS)
+    return -1;
+  if (desc->ret_kind > SJ_DRET_NUM3)
+    return -1;
+
+  memset(&entry, 0, sizeof(entry));
+  entry.lua_cfunc = desc->lua_cfunc;
+  entry.match_uv0_lud = desc->match_uv0_lud ? 1 : 0;
+  entry.expected_uv0_lud = entry.match_uv0_lud ? desc->expected_uv0_lud : NULL;
+  entry.native_fn = desc->native_fn;
+  entry.nlua_args = desc->nlua_args;
+  entry.nnative_args = desc->nnative_args;
+  entry.ret_kind = desc->ret_kind;
+  entry.flags = desc->flags & (SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ);
+  entry.str_hash_fn = desc->str_hash_fn;
+
+  for (i = 0; i < desc->nnative_args; i++) {
+    uint8_t kind = desc->arg_kinds[i];
+    uint8_t pos = desc->arg_lua_pos[i];
+    uint8_t lidx;
+    if (kind == SJ_DARG_NONE || kind > SJ_DARG_OUT3_PTR)
+      return -1;
+    entry.arg_kinds[i] = kind;
+    if (kind == SJ_DARG_OUT3_PTR) {
+      entry.arg_lua_idx[i] = 0xff;
+      has_out3 = 1;
+      last_str_lua = 0xff;
+      continue;
+    }
+    if (pos != 0) {
+      if (pos > desc->nlua_args)
+        return -1;
+      lidx = (uint8_t)(pos - 1);
+    } else if (kind == SJ_DARG_STR_LEN && last_str_lua != 0xff) {
+      lidx = last_str_lua;
+    } else {
+      if (next_lua >= desc->nlua_args)
+        return -1;
+      lidx = next_lua++;
+    }
+    entry.arg_lua_idx[i] = lidx;
+    last_str_lua = (kind == SJ_DARG_STR_PTR) ? lidx : 0xff;
+
+    if (kind == SJ_DARG_SELF_THIS) {
+      has_self = 1;
+    } else if (kind == SJ_DARG_STR_HASH || kind == SJ_DARG_NUM_OR_STRHASH) {
+      if (!desc->str_hash_fn)
+        return -1;
+    }
+  }
+
+  if ((desc->ret_kind == SJ_DRET_OPT_NUM || desc->ret_kind == SJ_DRET_NUM3) &&
+      !has_out3)
+    return -1;
+
+  if (has_self) {
+    size_t mtlen;
+    uint32_t need_len;
+    if (!desc->ud_mt_name || desc->ud_mt_name[0] == '\0')
+      return -1;
+    mtlen = strlen(desc->ud_mt_name);
+    if (mtlen >= SJ_DIRECT_MT_MAX)
+      return -1;
+    memcpy(entry.ud_mt_name, desc->ud_mt_name, mtlen + 1);
+    entry.ud_mt_len = (uint8_t)mtlen;
+    entry.tag_ofs = desc->tag_ofs;
+    entry.this_ofs = desc->this_ofs;
+    entry.expected_tag = desc->expected_tag;
+    need_len = (uint32_t)desc->this_ofs + (uint32_t)sizeof(void *);
+    if (desc->expected_tag) {
+      uint32_t tag_end = (uint32_t)desc->tag_ofs + (uint32_t)sizeof(void *);
+      if (tag_end > need_len) need_len = tag_end;
+    }
+    entry.min_ud_len = (desc->min_ud_len > need_len) ? desc->min_ud_len : need_len;
+  }
+
+  g = G(L);
+  if (!g->sj_direct_tab) {
+    size_t bytes = SJ_DIRECT_HTSIZE * sizeof(SJDirectEntry);
+    tab = (SJDirectEntry *)g->allocf(g->allocd, NULL, 0, bytes);
+    if (!tab) return -1;
+    memset(tab, 0, bytes);
+    g->sj_direct_tab = tab;
+    g->sj_direct_count = 0;
+  } else {
+    tab = (SJDirectEntry *)g->sj_direct_tab;
+  }
+
+  mask = SJ_DIRECT_HTSIZE - 1u;
+  idx = sj_direct_hash(entry.lua_cfunc, entry.match_uv0_lud,
+                       entry.expected_uv0_lud);
+  for (step = 0; step < SJ_DIRECT_HTSIZE; step++) {
+    SJDirectEntry *slot = &tab[(idx + step) & mask];
+    if (slot->lua_cfunc == NULL) {
+      if (g->sj_direct_count >= (SJ_DIRECT_HTSIZE * 3u) / 4u)
+        return -1;
+      *slot = entry;
+      g->sj_direct_count++;
+      return 0;
+    }
+    if (slot->lua_cfunc == entry.lua_cfunc &&
+        slot->match_uv0_lud == entry.match_uv0_lud &&
+        (!entry.match_uv0_lud ||
+         slot->expected_uv0_lud == entry.expected_uv0_lud)) {
+      *slot = entry;
+      return 0;
+    }
+  }
+  return -1;
 }
 #endif
 

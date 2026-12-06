@@ -1435,6 +1435,10 @@ static uint32_t asm_callx_flags(ASMState *as, IRIns *ir)
     nargs |= (ctype_cconv(ct->info) << CCI_CC_SHIFT);
 #endif
   }
+#elif defined(STARVEJIT)
+  if (IR(ir->op2)->o == IR_CARG) {
+    nargs |= ((uint32_t)IR(IR(ir->op2)->op2)->i & CCI_NOFPRCLOBBER);
+  }
 #endif
   return (nargs | (ir->t.irt << CCI_OTSHIFT));
 }
@@ -2294,7 +2298,12 @@ static void asm_setup_regsp(ASMState *as)
       ci.flags = asm_callx_flags(as, ir);
       ir->prev = asm_setup_call_slots(as, ir, &ci);
       if (inloop)
+#ifdef STARVEJIT
+	as->modset |= (ci.flags & CCI_NOFPRCLOBBER) ?
+		      (RSET_SCRATCH & ~RSET_FPR) : RSET_SCRATCH;
+#else
 	as->modset |= RSET_SCRATCH;
+#endif
       continue;
       }
     case IR_CALLL:

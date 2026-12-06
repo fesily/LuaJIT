@@ -92,6 +92,58 @@ LUA_API int starvejit_gc_update_collect_guard(lua_State *L, float budget_sec);
 LUA_API void starvejit_set_tnew_presize(lua_State *L, int enabled);
 LUA_API void starvejit_set_rodata_range(lua_State *L, uintptr_t base, size_t size);
 
+/* StarveJIT host-registered direct-to-native C++ JIT intrinsic bridge. */
+#define STARVEJIT_HAS_DIRECT_CFUNC 1
+
+typedef enum SJDirectArgKind {
+  SJ_DARG_NONE = 0,
+  SJ_DARG_SELF_THIS,      /* Guard ud MT/len/optional tag, load non-NULL C++ this. */
+  SJ_DARG_NUM,            /* Lua number -> double. */
+  SJ_DARG_INT32,          /* Lua number -> int32_t (truncating). */
+  SJ_DARG_BOOL,           /* Lua truthiness (nil/false -> 0, else 1) -> int32_t. */
+  SJ_DARG_STRICT_BOOL,    /* Strict Lua boolean only (false->0, true->1). */
+  SJ_DARG_STR_PTR,        /* Lua string -> NUL-terminated const char *. */
+  SJ_DARG_STR_LEN,        /* Lua string -> uint32_t length. */
+  SJ_DARG_STR_HASH,       /* Const Lua string -> record-time uint32_t hash. */
+  SJ_DARG_NUM_OR_STRHASH, /* Const Lua string -> hash, OR number -> uint32_t. */
+  SJ_DARG_OUT3_PTR        /* Implicit double * scratch buffer (no Lua arg). */
+} SJDirectArgKind;
+
+typedef enum SJDirectRetKind {
+  SJ_DRET_VOID = 0,       /* Native int32_t: 0=ok (0 Lua res), <0=deopt pre-call. */
+  SJ_DRET_NUM,            /* Native double (infallible, 1 Lua number res). */
+  SJ_DRET_OPT_NUM,        /* Native int32_t: 1=num in out[0], 0=nil, <0=deopt. */
+  SJ_DRET_BOOL,           /* Native int32_t: 1=true, 0=false, <0=deopt. */
+  SJ_DRET_OPT_BOOL,       /* Native int32_t: 1=true, 0=false, 2=nil, <0=deopt. */
+  SJ_DRET_NUM3            /* Native int32_t: 0=ok (out[0..2]), <0=deopt. */
+} SJDirectRetKind;
+
+#define SJ_DCALL_NOFPRCLOBBER 0x01u  /* Leaf uses GPRs only (zero XMM clobber). */
+#define SJ_DCALL_PURE_READ    0x02u  /* No visible C state mutation. */
+
+#define SJ_DIRECT_MAX_NATIVE_ARGS 4
+
+typedef struct SJDirectCFuncDesc {
+  lua_CFunction lua_cfunc;        /* Required: GCfuncC::f to match. */
+  uint8_t match_uv0_lud;          /* 1: also require upvalue[0] == expected_uv0_lud. */
+  void *expected_uv0_lud;         /* Expected lightuserdata in upvalue[0]. */
+  void *native_fn;                /* Bare C function pointer (<= 4 native args). */
+  uint8_t nlua_args;              /* Exact Lua arg count required (0..4). */
+  uint8_t nnative_args;           /* Native arg count (0..4). */
+  uint8_t arg_kinds[SJ_DIRECT_MAX_NATIVE_ARGS];   /* SJDirectArgKind per native arg. */
+  uint8_t arg_lua_pos[SJ_DIRECT_MAX_NATIVE_ARGS]; /* 0=auto, else 1-based Lua arg idx. */
+  uint8_t ret_kind;               /* SJDirectRetKind. */
+  uint32_t flags;                 /* SJ_DCALL_* bitmask. */
+  const char *ud_mt_name;         /* Registry metatable key (required if SELF_THIS). */
+  uint32_t min_ud_len;            /* Minimum GCudata::len in bytes. */
+  uint16_t tag_ofs;               /* Optional immutable tag offset inside ud payload. */
+  uint16_t this_ofs;              /* C++ this pointer offset inside ud payload. */
+  void *expected_tag;             /* If non-NULL, guard *(void**)(payload+tag_ofs). */
+  uint32_t (*str_hash_fn)(const char *s, size_t len); /* Record-time string hash. */
+} SJDirectCFuncDesc;
+
+LUA_API int starvejit_register_direct_cfunc(lua_State *L, const SJDirectCFuncDesc *desc);
+
 /* StarveJIT Advanced Profiler (SJProf) C API for engine integration. */
 LUA_API void starvejit_profiler_set_static_range(uintptr_t base, size_t size);
 LUA_API void starvejit_profiler_set_host_info(const char *proc_name,

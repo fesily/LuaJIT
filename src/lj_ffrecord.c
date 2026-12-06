@@ -32,6 +32,9 @@
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
 #include "lj_serialize.h"
+#ifdef STARVEJIT
+#include "luajit.h"
+#endif
 
 /* Some local macros to save typing. Undef'd at the end. */
 #define IR(ref)			(&J->cur.ir[(ref)])
@@ -515,6 +518,411 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   return 1;
 }
 
+/* -- Host-registered direct-to-native C++ intrinsic recorder ------------- */
+
+/* Zero-allocation registry lookup for userdata metatable by C string key. */
+static GCtab *sj_registry_find_mt(GCtab *reg, const char *name, uint8_t len)
+{
+  Node *node = noderef(reg->node);
+  uint32_t i, hmask = reg->hmask;
+  for (i = 0; i <= hmask; i++) {
+    Node *n = &node[i];
+    if (tvisstr(&n->key) && tvistab(&n->val)) {
+      GCstr *s = strV(&n->key);
+      if (s->len == (MSize)len && memcmp(strdata(s), name, len) == 0)
+        return tabV(&n->val);
+    }
+  }
+  return NULL;
+}
+
+/* Verify all compile-time and runtime pre-call preconditions on rd->argv. */
+static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
+                               const SJDirectEntry *de,
+                               uint32_t nargs, int nwant)
+{
+  global_State *g = J2G(J);
+  GCtab *exp_mt = NULL;
+  uint32_t i;
+
+  if (nwant < 0 || nwant > 3)
+    return 0;
+  if (nargs != de->nlua_args)
+    return 0;
+
+  if (de->ud_mt_len > 0) {
+    exp_mt = sj_registry_find_mt(tabV(&g->registrytv),
+                                 de->ud_mt_name, de->ud_mt_len);
+    if (!exp_mt)
+      return 0;
+  }
+
+  for (i = 0; i < de->nnative_args; i++) {
+    uint8_t kind = de->arg_kinds[i];
+    uint8_t lidx = de->arg_lua_idx[i];
+    TRef arg;
+    TValue *av;
+    if (kind == SJ_DARG_OUT3_PTR)
+      continue;
+    arg = J->base[lidx];
+    av = &rd->argv[lidx];
+    if (!arg)
+      return 0;
+    switch (kind) {
+    case SJ_DARG_SELF_THIS: {
+      GCudata *ud;
+      const char *pay;
+      if (!tref_isudata(arg) || !tvisudata(av))
+        return 0;
+      ud = udataV(av);
+      if (tabref(ud->metatable) != exp_mt)
+        return 0;
+      if (ud->len < de->min_ud_len)
+        return 0;
+      pay = (const char *)uddata(ud);
+      if (de->expected_tag &&
+          *(void *const *)(pay + de->tag_ofs) != de->expected_tag)
+        return 0;
+      if (*(void *const *)(pay + de->this_ofs) == NULL)
+        return 0;
+      break;
+    }
+    case SJ_DARG_NUM:
+    case SJ_DARG_INT32:
+      if (!tref_isnumber(arg))
+        return 0;
+      break;
+    case SJ_DARG_BOOL:
+      break;
+    case SJ_DARG_STRICT_BOOL:
+      if (!tref_isbool(arg))
+        return 0;
+      break;
+    case SJ_DARG_STR_PTR:
+    case SJ_DARG_STR_LEN:
+      if (!tref_isstr(arg))
+        return 0;
+      break;
+    case SJ_DARG_STR_HASH:
+      if (!tref_isstr(arg) || !tref_isk(arg) || !de->str_hash_fn)
+        return 0;
+      break;
+    case SJ_DARG_NUM_OR_STRHASH:
+      if (tref_isstr(arg)) {
+        if (!tref_isk(arg) || !de->str_hash_fn)
+          return 0;
+      } else if (!tref_isnumber(arg)) {
+        return 0;
+      }
+      break;
+    default:
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Emit direct IR_CALLXS inside LJ_POST_CCALL. Returns 1 if emitted, 0 to fall back. */
+static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
+{
+  global_State *g = J2G(J);
+  BCReg cbase = J->sj_ccall_cbase;
+  uint32_t nwant = (uint32_t)J->sj_ccall_nwant;
+  GCtab *exp_mt = NULL;
+  TRef nargs_tr[4];
+  TRef args_tr, fn_tr, res;
+  IRType ret_irt;
+  int got_code = 0;
+  uint32_t i;
+
+  /* 1. Validate return values & registry MT BEFORE emitting any IR. */
+  if (J->sj_ccall_nwant < 0 || nwant > 3)
+    return 0;
+  if (de->ud_mt_len > 0) {
+    exp_mt = sj_registry_find_mt(tabV(&g->registrytv),
+                                 de->ud_mt_name, de->ud_mt_len);
+    if (!exp_mt)
+      return 0;
+  }
+
+  switch (de->ret_kind) {
+  case SJ_DRET_VOID:
+    for (i = 0; i < nwant; i++) {
+      if (!tvisnil(&J->L->base[cbase + i]))
+        return 0;
+    }
+    break;
+  case SJ_DRET_NUM:
+    if (nwant >= 1) {
+      if (!tvisnumber(&J->L->base[cbase]))
+        return 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
+  case SJ_DRET_OPT_NUM:
+    if (nwant >= 1) {
+      TValue *r0 = &J->L->base[cbase];
+      if (tvisnumber(r0)) got_code = 1;
+      else if (tvisnil(r0)) got_code = 0;
+      else return 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
+  case SJ_DRET_BOOL:
+    if (nwant >= 1) {
+      TValue *r0 = &J->L->base[cbase];
+      if (!tvisbool(r0))
+        return 0;
+      got_code = tvistrue(r0) ? 1 : 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
+  case SJ_DRET_OPT_BOOL:
+    if (nwant >= 1) {
+      TValue *r0 = &J->L->base[cbase];
+      if (tvistrue(r0)) got_code = 1;
+      else if (tvisfalse(r0)) got_code = 0;
+      else if (tvisnil(r0)) got_code = 2;
+      else return 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
+  case SJ_DRET_NUM3:
+    for (i = 0; i < nwant; i++) {
+      if (!tvisnumber(&J->L->base[cbase + i]))
+        return 0;
+    }
+    break;
+  default:
+    return 0;
+  }
+
+  /* 2. Emit pre-call argument guards & unbox native arguments (pre-call snap active). */
+  for (i = 0; i < de->nnative_args; i++) {
+    uint8_t kind = de->arg_kinds[i];
+    uint8_t lidx = de->arg_lua_idx[i];
+    TRef tr = (kind == SJ_DARG_OUT3_PTR) ? 0 : J->sj_ccall_args[lidx];
+
+    switch (kind) {
+    case SJ_DARG_SELF_THIS: {
+      TRef mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), tr, IRFL_UDATA_META);
+      TRef this_addr, this_tr;
+      emitir(IRTG(IR_EQ, IRT_TAB), mt_tr,
+             lj_ir_kgc(J, obj2gco(exp_mt), IRT_TAB));
+      if (de->min_ud_len > 0) {
+        TRef len_tr = emitir(IRT(IR_FLOAD, IRT_U32), tr, IRFL_UDATA_LEN);
+        emitir(IRTG(IR_UGE, IRT_U32), len_tr,
+               lj_ir_kint(J, (int32_t)de->min_ud_len));
+      }
+      if (de->expected_tag != NULL) {
+        TRef tag_addr = emitir(IRT(IR_ADD, IRT_PTR), tr,
+                               lj_ir_kintp(J, (intptr_t)(sizeof(GCudata) + de->tag_ofs)));
+        TRef tag_tr = emitir(IRT(IR_XLOAD, IRT_PTR), tag_addr, IRXLOAD_READONLY);
+        emitir(IRTG(IR_EQ, IRT_PTR), tag_tr,
+               lj_ir_kintp(J, (intptr_t)de->expected_tag));
+      }
+      this_addr = emitir(IRT(IR_ADD, IRT_PTR), tr,
+                         lj_ir_kintp(J, (intptr_t)(sizeof(GCudata) + de->this_ofs)));
+      this_tr = emitir(IRT(IR_XLOAD, IRT_PTR), this_addr, 0);
+      emitir(IRTG(IR_NE, IRT_PTR), this_tr, lj_ir_kintp(J, 0));
+      nargs_tr[i] = this_tr;
+      break;
+    }
+    case SJ_DARG_NUM:
+      if (tref_isinteger(tr))
+        tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
+      nargs_tr[i] = tr;
+      break;
+    case SJ_DARG_INT32:
+      if (!tref_isinteger(tr))
+        tr = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM);
+      nargs_tr[i] = tr;
+      break;
+    case SJ_DARG_BOOL:
+      nargs_tr[i] = lj_ir_kint(J, (tref_isnil(tr) || tref_isfalse(tr)) ? 0 : 1);
+      break;
+    case SJ_DARG_STRICT_BOOL:
+      nargs_tr[i] = lj_ir_kint(J, tref_istrue(tr) ? 1 : 0);
+      break;
+    case SJ_DARG_STR_PTR:
+      /* Use IR_ADD instead of IR_STRREF so SNEW substrings preserve NUL-termination. */
+      nargs_tr[i] = emitir(IRT(IR_ADD, IRT_PTR), tr,
+                           lj_ir_kintp(J, (intptr_t)sizeof(GCstr)));
+      break;
+    case SJ_DARG_STR_LEN:
+      nargs_tr[i] = emitir(IRTI(IR_FLOAD), tr, IRFL_STR_LEN);
+      break;
+    case SJ_DARG_STR_HASH: {
+      GCstr *s = ir_kstr(IR(tref_ref(tr)));
+      uint32_t h = de->str_hash_fn(strdata(s), s->len);
+      nargs_tr[i] = lj_ir_kint(J, (int32_t)h);
+      break;
+    }
+    case SJ_DARG_NUM_OR_STRHASH:
+      if (tref_isstr(tr)) {
+        GCstr *s = ir_kstr(IR(tref_ref(tr)));
+        uint32_t h = de->str_hash_fn(strdata(s), s->len);
+        nargs_tr[i] = lj_ir_kint(J, (int32_t)h);
+      } else if (tref_isinteger(tr)) {
+        nargs_tr[i] = tr;
+      } else {
+#if LJ_64
+        nargs_tr[i] = emitir(IRT(IR_CONV, IRT_I64), tr,
+                             (IRT_I64 << IRCONV_DSH) | IRT_NUM);
+#else
+        nargs_tr[i] = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM);
+#endif
+      }
+      break;
+    case SJ_DARG_OUT3_PTR:
+      nargs_tr[i] = lj_ir_kptr(J, &g->sj_ccall_raw[0]);
+      break;
+    default:
+      return 0;
+    }
+  }
+
+  /* 3. Build IR_CARG arg tree and emit IR_CALLXS. */
+  args_tr = TREF_NIL;
+  if (de->nnative_args > 0) {
+    args_tr = nargs_tr[0];
+    for (i = 1; i < de->nnative_args; i++)
+      args_tr = emitir(IRT(IR_CARG, IRT_NIL), args_tr, nargs_tr[i]);
+  }
+
+#if LJ_64
+  fn_tr = lj_ir_kint64(J, u64ptr(de->native_fn));
+#else
+  fn_tr = lj_ir_kptr(J, de->native_fn);
+#endif
+  ret_irt = (de->ret_kind == SJ_DRET_NUM) ? IRT_NUM : IRT_INT;
+
+#if !LJ_HASFFI
+  if ((de->flags & SJ_DCALL_NOFPRCLOBBER) &&
+      ret_irt != IRT_NUM && ret_irt != IRT_FLOAT) {
+    int gpr_only = 1;
+    for (i = 0; i < de->nnative_args; i++) {
+      IRType at = tref_type(nargs_tr[i]);
+      if (at == IRT_NUM || at == IRT_FLOAT) {
+        gpr_only = 0;
+        break;
+      }
+    }
+    if (gpr_only)
+      fn_tr = emitir(IRT(IR_CARG, IRT_NIL), fn_tr,
+                     lj_ir_kint(J, CCI_NOFPRCLOBBER));
+  }
+#endif
+
+  res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
+
+  /* 4. Pre-pop fallibility guard (< 0 deopts cleanly to BC_FUNCC, zero double-exec). */
+  if (de->ret_kind != SJ_DRET_NUM)
+    emitir(IRTGI(IR_GE), res, lj_ir_kint(J, 0));
+
+  /* 5. Pop C frame back to Lua caller at retpc. */
+  J->framedepth--;
+  while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] >= J->baseslot)
+    J->sj_tc_rec_len--;
+  J->baseslot -= cbase + 1 + LJ_FR2;
+  J->base -= cbase + 1 + LJ_FR2;
+  for (i = 0; i < nwant; i++)
+    J->base[cbase + i] = TREF_NIL;
+  if (nwant == 0)
+    J->base[cbase] = 0;
+#if LJ_FR2
+  if (nwant <= 1)
+    J->base[cbase + 1] = 0;
+#endif
+  J->maxslot = cbase + (BCReg)nwant;
+
+  /* 6. Post-pop hot side-traceable result guards & result TRefs. */
+  switch (de->ret_kind) {
+  case SJ_DRET_VOID:
+    break;
+  case SJ_DRET_NUM:
+    if (nwant >= 1)
+      J->base[cbase] = res;
+    break;
+  case SJ_DRET_OPT_NUM:
+    if (nwant >= 1) {
+      if (got_code == 1) {
+        /* Expected number: alternate runtime res==0 exits hot with nil. */
+        J->base[cbase] = TREF_NIL;
+        J->mergesnap = 0;
+        lj_snap_add(J);
+        emitir(IRTGI(IR_NE), res, lj_ir_kint(J, 0));
+        J->base[cbase] = emitir(IRT(IR_XLOAD, IRT_NUM),
+                                lj_ir_kptr(J, &g->sj_ccall_raw[0]), 0);
+      } else {
+        /* Expected nil: alternate runtime res!=0 exits hot with loaded double. */
+        TRef num_tr = emitir(IRT(IR_XLOAD, IRT_NUM),
+                             lj_ir_kptr(J, &g->sj_ccall_raw[0]), 0);
+        J->base[cbase] = num_tr;
+        J->mergesnap = 0;
+        lj_snap_add(J);
+        emitir(IRTGI(IR_EQ), res, lj_ir_kint(J, 0));
+        J->base[cbase] = TREF_NIL;
+      }
+    }
+    break;
+  case SJ_DRET_BOOL:
+    if (nwant >= 1) {
+      J->base[cbase] = got_code ? TREF_FALSE : TREF_TRUE;
+      J->mergesnap = 0;
+      lj_snap_add(J);
+      emitir(IRTGI(got_code ? IR_NE : IR_EQ), res, lj_ir_kint(J, 0));
+      J->base[cbase] = got_code ? TREF_TRUE : TREF_FALSE;
+    }
+    break;
+  case SJ_DRET_OPT_BOOL:
+    if (nwant >= 1) {
+      int alt1, alt2;
+      TRef alt1_tr, alt2_tr, got_tr;
+      if (got_code == 1) {
+        got_tr = TREF_TRUE;  alt1 = 0; alt1_tr = TREF_FALSE; alt2 = 2; alt2_tr = TREF_NIL;
+      } else if (got_code == 0) {
+        got_tr = TREF_FALSE; alt1 = 1; alt1_tr = TREF_TRUE;  alt2 = 2; alt2_tr = TREF_NIL;
+      } else {
+        got_tr = TREF_NIL;   alt1 = 0; alt1_tr = TREF_FALSE; alt2 = 1; alt2_tr = TREF_TRUE;
+      }
+      J->base[cbase] = alt1_tr;
+      J->mergesnap = 0;
+      lj_snap_add(J);
+      emitir(IRTGI(IR_NE), res, lj_ir_kint(J, alt1));
+      J->base[cbase] = alt2_tr;
+      J->mergesnap = 0;
+      lj_snap_add(J);
+      emitir(IRTGI(IR_EQ), res, lj_ir_kint(J, got_code));
+      J->base[cbase] = got_tr;
+      UNUSED(alt2);
+    }
+    break;
+  case SJ_DRET_NUM3:
+    for (i = 0; i < nwant; i++) {
+      TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
+      J->base[cbase + i] = emitir(IRT(IR_XLOAD, IRT_NUM), ptr, 0);
+    }
+    break;
+  }
+
+  /* Trigger Snapshot C with final result TRefs before recording retpc. */
+  J->needsnap = 1;
+  return 1;
+}
+
 static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
 {
   global_State *g = J2G(J);
@@ -525,7 +933,10 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   BCReg cbase;
   int nwant;
   SJCCallEntry *e;
+  const SJDirectEntry *de;
   uint32_t i, nargs = J->maxslot;
+
+  J->sj_direct_match = NULL;
 
   if (J->framedepth <= 0 || !frame_islua(frame))
     goto fallback;
@@ -549,6 +960,11 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   e = sj_ccall_lookup(J, J->fn, 1);
   if (!e || (e->flags & SJ_CCALL_BLACKLIST))
     goto fallback;
+
+  /* Check for host-registered direct-to-native C++ intrinsic match. */
+  de = sj_direct_lookup(g, J->fn);
+  if (de && sj_direct_check_pre(J, rd, de, nargs, nwant))
+    J->sj_direct_match = de;
 
   /* Take pre-call snapshot at BC_FUNCC (re-executes cleanly if stack tight or throw). */
   J->mergesnap = 0;
@@ -580,6 +996,7 @@ void lj_ffrecord_post_ccall(jit_State *J)
 {
   global_State *g = J2G(J);
   GCfunc *fn = J->sj_ccall_fn;
+  const SJDirectEntry *de = (const SJDirectEntry *)J->sj_direct_match;
   uint32_t nargs = J->sj_ccall_nargs;
   BCReg cbase = J->sj_ccall_cbase;
   uint32_t is_multres = (J->sj_ccall_nwant < 0) ? 1u : 0u;
@@ -587,6 +1004,7 @@ void lj_ffrecord_post_ccall(jit_State *J)
   IRType rtypes[SJ_CCALL_MAXRES];
   TRef fn_tr, status;
 
+  J->sj_direct_match = NULL;
   g->sj_recording_ccall = 0;
 
   /* Verify fn->c.f(L) returned directly to retpc without re-entering Lua,
@@ -599,6 +1017,10 @@ void lj_ffrecord_post_ccall(jit_State *J)
     sj_ccall_blacklist(J->L, fn);
     lj_trace_err(J, LJ_TRERR_NYIFFU);
   }
+
+  /* Emit direct native IR_CALLXS if matched and return values conform. */
+  if (de && sj_record_direct_ccall(J, de))
+    return;
 
   if (is_multres) {
     ptrdiff_t got = J->L->top - (J->L->base + cbase);

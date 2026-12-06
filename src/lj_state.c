@@ -31,6 +31,7 @@
 #include "luajit.h"
 #ifdef STARVEJIT
 #include <stdlib.h>
+#include "lj_ffrecord.h"
 #include "sj_profiler.h"
 #endif
 
@@ -275,6 +276,9 @@ static void close_state(lua_State *L)
     g->allocf(g->allocd, g->sj_tnew_fb, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB), 0);
     g->sj_tnew_fb = NULL;
   }
+#endif
+#ifdef STARVEJIT
+  sj_direct_free(g);
 #endif
 #ifdef SJ_USE_SLAB
   sj_slab_destroy(g);
