@@ -256,7 +256,7 @@ typedef struct GCtrace {
   uint16_t nsnap;	/* Number of snapshots. */
   IRRef nins;		/* Next IR instruction. Biased with REF_BIAS. */
 #if LJ_GC64
-  uint32_t unused_gc64;
+  uint32_t sj_epoch;	/* Last-active epoch for selective cold eviction. */
 #endif
   GCRef gclist;
   IRIns *ir;		/* IR instructions/constants. Biased with REF_BIAS. */
@@ -284,6 +284,10 @@ typedef struct GCtrace {
   uint8_t topslot;	/* Top stack slot already checked to be allocated. */
   uint8_t linktype;	/* Type of link. */
   uint8_t unused1;
+#if !LJ_GC64
+  uint32_t sj_epoch;	/* Last-active epoch for selective cold eviction. */
+#endif
+  uint32_t sj_hits;	/* Execution/activity counter (decayed on eviction). */
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
 #endif
@@ -483,6 +487,8 @@ typedef struct jit_State {
   TraceNo freetrace;	/* Start of scan for next free trace. */
   MSize sizetrace;	/* Size of trace array. */
   IRRef1 ktrace;	/* Reference to KGC with GCtrace. */
+  uint32_t sj_epoch;	/* Monotonic trace-activity epoch counter. */
+  uint8_t sj_evict_retry; /* Guard against repeated mcode eviction retries. */
 
   IRRef1 chain[IR__MAX];  /* IR instruction skip-list chain anchors. */
   TRef slot[LJ_MAX_JSLOTS+LJ_STACK_EXTRA];  /* Stack slot map. */

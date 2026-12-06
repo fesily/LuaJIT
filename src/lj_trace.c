@@ -31,6 +31,7 @@
 #include "lj_vmevent.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#include <stdlib.h>
 
 /* -- Error handling ------------------------------------------------------ */
 
@@ -272,6 +273,389 @@ void lj_trace_flushproto(global_State *g, GCproto *pt)
     trace_flushroot(G2J(g), traceref(G2J(g), pt->trace));
 }
 
+/* -- Selective cold-trace aging & eviction ------------------------------- */
+
+typedef struct EvictRoot {
+  TraceNo traceno;
+  uint32_t slots;
+  int64_t coldness;
+} EvictRoot;
+
+typedef struct EvictArea {
+  uintptr_t base;
+  uintptr_t end;
+  int64_t min_coldness;
+  uint32_t ntraces;
+} EvictArea;
+
+static uint32_t evict_log2(uint32_t x)
+{
+  uint32_t r = 0;
+  while (x >>= 1) r++;
+  return r;
+}
+
+static int evict_cmp_root(const void *a, const void *b)
+{
+  int64_t ca = ((const EvictRoot *)a)->coldness;
+  int64_t cb = ((const EvictRoot *)b)->coldness;
+  if (ca > cb) return -1;  /* Coldest first. */
+  if (ca < cb) return 1;
+  return (((const EvictRoot *)a)->traceno < ((const EvictRoot *)b)->traceno) ? -1 : 1;
+}
+
+static int evict_cmp_area(const void *a, const void *b)
+{
+  int64_t ca = ((const EvictArea *)a)->min_coldness;
+  int64_t cb = ((const EvictArea *)b)->min_coldness;
+  if (ca > cb) return -1;  /* Area with coldest warmest-trace first. */
+  if (ca < cb) return 1;
+  return 0;
+}
+
+/* Compute transitive closure of kept traces:
+** - Every kept trace keeps its root (if side trace) and its linked trace.
+** - Every kept root keeps all of its side traces.
+** Returns number of evictable traces (!keep[i] && traceref(J, i) != NULL).
+*/
+static uint32_t evict_close_keep(jit_State *J, MSize N, uint8_t *keep,
+                                 const uint8_t *pinned)
+{
+  TraceNo i;
+  int changed;
+  uint32_t nvictim = 0;
+
+  /* Re-assert pinned traces and clear non-pinned sides of victim roots. */
+  for (i = 1; i < N; i++) {
+    GCtrace *T = traceref(J, i);
+    if (!T) {
+      keep[i] = 0;
+    } else if (pinned[i]) {
+      keep[i] = 1;
+    } else if (T->root && T->root < N && !keep[T->root]) {
+      keep[i] = 0;
+    }
+  }
+
+  /* Fixed-point closure (monotonic 0 -> 1). */
+  do {
+    changed = 0;
+    for (i = 1; i < N; i++) {
+      GCtrace *T = traceref(J, i);
+      if (!T) { keep[i] = 0; continue; }
+      if (keep[i]) {
+        if (T->root && T->root < N && traceref(J, T->root) && !keep[T->root]) {
+          keep[T->root] = 1;
+          changed = 1;
+        }
+        if (T->link && T->link < N && traceref(J, T->link) && !keep[T->link]) {
+          keep[T->link] = 1;
+          changed = 1;
+        }
+      } else {
+        if (T->root && T->root < N && keep[T->root]) {
+          keep[i] = 1;
+          changed = 1;
+        }
+      }
+    }
+  } while (changed);
+
+  for (i = 1; i < N; i++) {
+    GCtrace *T = traceref(J, i);
+    if (T && T != &J->cur && !keep[i])
+      nvictim++;
+  }
+  return nvictim;
+}
+
+/* Selectively evict a batch of the coldest root traces (and their side trees)
+** instead of flushing the entire trace cache.
+** If need_mcode != 0, prioritizes emptying the coldest reclaimable MCode area(s).
+** Returns 1 if sufficient slots/mcode were reclaimed, 0 to fall back to flushall.
+*/
+int lj_trace_evict_cold(jit_State *J, int need_mcode)
+{
+  MSize N = J->sizetrace;
+  uint8_t *keep = NULL, *pinned = NULL;
+  uint32_t *tree_epoch = NULL, *tree_hits = NULL, *tree_slots = NULL;
+  EvictRoot *roots = NULL;
+  EvictArea *areas = NULL;
+  uint32_t live_count = 0, nroots = 0, nvictim = 0, evicted = 0;
+  TraceNo i;
+  int result = 0;
+
+  if ((J2G(J)->hookmask & HOOK_GC) || N <= 2)
+    return 0;
+
+  /* If mcode is needed and an area is already empty, reclaim without evicting. */
+  if (need_mcode && lj_mcode_reclaim(J))
+    return 1;
+
+  keep = (uint8_t *)malloc(N * sizeof(uint8_t));
+  pinned = (uint8_t *)calloc(N, sizeof(uint8_t));
+  tree_epoch = (uint32_t *)calloc(N, sizeof(uint32_t));
+  tree_hits = (uint32_t *)calloc(N, sizeof(uint32_t));
+  tree_slots = (uint32_t *)calloc(N, sizeof(uint32_t));
+  roots = (EvictRoot *)malloc(N * sizeof(EvictRoot));
+  if (!keep || !pinned || !tree_epoch || !tree_hits || !tree_slots || !roots)
+    goto cleanup;
+
+  memset(keep, 0, N * sizeof(uint8_t));
+
+  /* Pass 1: identify live traces and initialize root tree stats. */
+  for (i = 1; i < N; i++) {
+    GCtrace *T = traceref(J, i);
+    if (!T) continue;
+    keep[i] = 1;
+    if (T == &J->cur) {
+      pinned[i] = 1;
+      continue;
+    }
+    live_count++;
+    if (T->root == 0) {
+      tree_epoch[i] = T->sj_epoch;
+      tree_hits[i] = T->sj_hits;
+      tree_slots[i] = 1;
+    }
+  }
+  if (live_count < 2)
+    goto cleanup;
+
+  /* Pass 2: fold side traces into their root tree stats; drop orphans. */
+  for (i = 1; i < N; i++) {
+    GCtrace *T = traceref(J, i);
+    if (!T || T == &J->cur || T->root == 0) continue;
+    if (T->root < N && traceref(J, T->root) && traceref(J, T->root) != &J->cur) {
+      TraceNo r = T->root;
+      if (T->sj_epoch > tree_epoch[r])
+        tree_epoch[r] = T->sj_epoch;
+      {
+        uint32_t sum = tree_hits[r] + T->sj_hits;
+        tree_hits[r] = (sum < tree_hits[r]) ? 0xffffffffu : sum;
+      }
+      tree_slots[r]++;
+    } else {
+      keep[i] = 0;  /* Orphaned side trace whose root was already collected. */
+    }
+  }
+
+  /* Pin currently active / referenced traces so we never evict them. */
+  if (J->cur.traceno && J->cur.traceno < N) {
+    pinned[J->cur.traceno] = 1;
+    if (J->cur.link && J->cur.link < N && traceref(J, J->cur.link))
+      pinned[J->cur.link] = 1;
+  }
+  if (J->parent && J->parent < N && traceref(J, J->parent))
+    pinned[J->parent] = 1;
+  if (J->parent == 0 && J->exitno && J->exitno < N && traceref(J, J->exitno))
+    pinned[J->exitno] = 1;
+
+  /* Propagate pins to roots (side trace pin -> root pin). */
+  for (i = 1; i < N; i++) {
+    if (pinned[i]) {
+      GCtrace *T = traceref(J, i);
+      if (T && T->root && T->root < N)
+        pinned[T->root] = 1;
+    }
+  }
+
+  /* Compute coldness score for each root trace. */
+  for (i = 1; i < N; i++) {
+    GCtrace *T = traceref(J, i);
+    if (!T || T == &J->cur || T->root != 0 || pinned[i])
+      continue;
+    {
+      uint32_t age = J->sj_epoch - tree_epoch[i];
+      uint32_t logh = tree_hits[i] ? (evict_log2(tree_hits[i]) + 1u) : 0u;
+      roots[nroots].traceno = i;
+      roots[nroots].slots = tree_slots[i];
+      roots[nroots].coldness = (int64_t)age - (int64_t)(24u * logh);
+      nroots++;
+    }
+  }
+  if (nroots == 0)
+    goto cleanup;
+
+  if (need_mcode) {
+    /* Area-aware eviction: empty the coldest reclaimable MCode area(s). */
+    uint32_t nareas = 0, capareas = 0;
+    MCode *mc;
+    for (mc = J->mcarea; mc; mc = ((MCLink *)mc)->next)
+      capareas++;
+    if (capareas == 0)
+      goto cleanup;
+    areas = (EvictArea *)malloc(capareas * sizeof(EvictArea));
+    if (!areas)
+      goto cleanup;
+
+    for (mc = J->mcarea; mc; mc = ((MCLink *)mc)->next) {
+      int is_cur = (mc == J->mcarea);
+      size_t sz = ((MCLink *)mc)->size;
+      uintptr_t base = (uintptr_t)mc;
+      uintptr_t end = base + sz;
+      int blocked = 0;
+      uint32_t g, cnt = 0;
+      int64_t min_cold = ((int64_t)1 << 62);
+
+      if (!is_cur) {
+        for (g = 0; g < LJ_MAX_EXITSTUBGR; g++) {
+          uintptr_t eg = (uintptr_t)J->exitstubgroup[g];
+          if (eg >= base && eg < end) {
+            blocked = 1;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
+
+      for (i = 1; i < N; i++) {
+        GCtrace *T = traceref(J, i);
+        if (!T || T == &J->cur || !T->mcode) continue;
+        {
+          uintptr_t addr = (uintptr_t)T->mcode;
+          if (addr >= base && addr < end) {
+            TraceNo r = T->root ? T->root : i;
+            if (pinned[i] || (r < N && pinned[r])) {
+              blocked = 1;
+              break;
+            }
+            if (r < N) {
+              uint32_t age = J->sj_epoch - tree_epoch[r];
+              uint32_t logh = tree_hits[r] ? (evict_log2(tree_hits[r]) + 1u) : 0u;
+              int64_t c = (int64_t)age - (int64_t)(24u * logh);
+              if (c < min_cold) min_cold = c;
+            }
+            cnt++;
+          }
+        }
+      }
+      if (!blocked && cnt > 0) {
+        areas[nareas].base = base;
+        areas[nareas].end = end;
+        areas[nareas].min_coldness = min_cold;
+        areas[nareas].ntraces = cnt;
+        nareas++;
+      }
+    }
+    if (nareas == 0)
+      goto cleanup;
+
+    qsort(areas, nareas, sizeof(EvictArea), evict_cmp_area);
+    {
+      uint32_t pick = nareas >> 2;
+      uint32_t a;
+      if (pick < 1) pick = 1;
+      for (a = 0; a < pick; a++) {
+        for (i = 1; i < N; i++) {
+          GCtrace *T = traceref(J, i);
+          if (!T || T == &J->cur || !T->mcode) continue;
+          if ((uintptr_t)T->mcode >= areas[a].base &&
+              (uintptr_t)T->mcode < areas[a].end) {
+            TraceNo r = T->root ? T->root : i;
+            if (r < N && !pinned[r])
+              keep[r] = 0;
+          }
+        }
+      }
+    }
+    nvictim = evict_close_keep(J, N, keep, pinned);
+  } else {
+    /* Trace-slot pressure: evict the coldest ~25% of live trace slots. */
+    uint32_t target, acc, k;
+    int attempt;
+    qsort(roots, nroots, sizeof(EvictRoot), evict_cmp_root);
+    for (attempt = 0; attempt < 2; attempt++) {
+      target = (attempt == 0) ? (live_count >> 2) : (live_count >> 1);
+      if (target < 16 && live_count >= 32) target = 16;
+      else if (target < 4) target = 4;
+      if (target >= live_count) target = live_count - 1;
+
+      if (attempt > 0) {
+        for (i = 1; i < N; i++)
+          keep[i] = (traceref(J, i) != NULL) ? 1 : 0;
+      }
+      acc = 0;
+      for (k = 0; k < nroots && acc < target; k++) {
+        keep[roots[k].traceno] = 0;
+        acc += roots[k].slots;
+      }
+      nvictim = evict_close_keep(J, N, keep, pinned);
+      if (nvictim > 0)
+        break;
+    }
+  }
+
+  if (nvictim == 0)
+    goto cleanup;
+
+  /* Phase A: Unlink and unpatch ALL victim root traces while J->trace[] is intact. */
+  for (i = 1; i < N; i++) {
+    if (!keep[i]) {
+      GCtrace *T = traceref(J, i);
+      if (T && T != &J->cur && T->root == 0 && gcref(T->startpt))
+        trace_flushroot(J, T);
+    }
+  }
+
+  /* Phase B: Clear J->trace[] slots, blacklist for cont_stitch/GC, update freetrace. */
+  for (i = 1; i < N; i++) {
+    if (!keep[i]) {
+      GCtrace *T = traceref(J, i);
+      if (T && T != &J->cur) {
+        lj_gdbjit_deltrace(J, T);
+        T->traceno = T->link = 0;  /* Blacklist link for cont_stitch & stop GC walk. */
+        T->nextroot = T->nextside = 0;
+        setgcrefnull(J->trace[i]);
+        if (i < J->freetrace)
+          J->freetrace = i;
+        evicted++;
+      }
+    }
+  }
+
+  /* Phase C: Maintain incremental GC tri-color invariant & age surviving hits. */
+  {
+    global_State *g = J2G(J);
+    int need_barrier = (g->gc.state == GCSpropagate || g->gc.state == GCSatomic);
+    for (i = 1; i < N; i++) {
+      if (keep[i]) {
+        GCtrace *T = traceref(J, i);
+        if (T && T != &J->cur) {
+          T->sj_hits >>= 1;  /* Exponential decay so dead hot traces cool down. */
+          if (T->nextroot && (T->nextroot >= N || !keep[T->nextroot]))
+            T->nextroot = 0;
+          if (need_barrier) {
+            if (T->nextroot)
+              lj_gc_barriertrace(g, T->nextroot);
+            if (T->root == 0 && gcref(T->startpt)) {
+              GCproto *pt = &gcref(T->startpt)->pt;
+              if (pt->trace)
+                lj_gc_barriertrace(g, pt->trace);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Phase D: Reclaim any MCode areas that are now completely empty. */
+  {
+    int mc_reclaimed = lj_mcode_reclaim(J);
+    result = need_mcode ? mc_reclaimed : (evicted > 0);
+  }
+
+cleanup:
+  free(areas);
+  free(roots);
+  free(tree_slots);
+  free(tree_hits);
+  free(tree_epoch);
+  free(pinned);
+  free(keep);
+  return result;
+}
+
 /* Flush all traces. */
 int lj_trace_flushall(lua_State *L)
 {
@@ -309,6 +693,8 @@ void lj_trace_initstate(global_State *g)
   TValue *tv;
 
   /* Initialize aligned SIMD constants. */
+  J->sj_epoch = 1;
+  J->sj_evict_retry = 0;
   tv = LJ_KSIMD(J, LJ_KSIMD_ABS);
   tv[0].u64 = U64x(7fffffff,ffffffff);
   tv[1].u64 = U64x(7fffffff,ffffffff);
@@ -445,13 +831,18 @@ static void trace_start(jit_State *J)
   }
 
   /* Get a new trace number. */
+  J->sj_evict_retry = 0;
   traceno = trace_findfree(J);
   if (LJ_UNLIKELY(traceno == 0)) {  /* No free trace? */
     lj_assertJ((J2G(J)->hookmask & HOOK_GC) == 0,
 	       "recorder called from GC hook");
-    lj_trace_flushall(J->L);
-    J->state = LJ_TRACE_IDLE;  /* Silently ignored. */
-    return;
+    if (lj_trace_evict_cold(J, 0))
+      traceno = trace_findfree(J);
+    if (LJ_UNLIKELY(traceno == 0)) {
+      lj_trace_flushall(J->L);
+      J->state = LJ_TRACE_IDLE;  /* Silently ignored. */
+      return;
+    }
   }
   setgcrefp(J->trace[traceno], &J->cur);
 
@@ -565,6 +956,16 @@ static void trace_stop(jit_State *J)
   /* Commit new mcode only after all patching is done. */
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
+  if (++J->sj_epoch == 0) J->sj_epoch = 1;
+  J->cur.sj_epoch = J->sj_epoch;
+  J->cur.sj_hits = 1;
+  if (J->cur.root) {
+    GCtrace *root = traceref(J, J->cur.root);
+    if (root) {
+      root->sj_epoch = J->sj_epoch;
+      if (root->sj_hits < 0x7fffffffu) root->sj_hits++;
+    }
+  }
   trace_save(J, T);
 
   lj_vmevent_send(J2G(J), TRACE,
@@ -824,6 +1225,13 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
   /* Only start a new trace if not recording or inside __gc call or vmevent. */
   if (J->state == LJ_TRACE_IDLE &&
       !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
+    if (J->exitno > 0 && J->exitno < J->sizetrace) {
+      GCtrace *T = traceref(J, J->exitno);
+      if (T) {
+        T->sj_epoch = J->sj_epoch;
+        if (T->sj_hits < 0x7fffffffu) T->sj_hits++;
+      }
+    }
     J->parent = 0;  /* Have to treat it like a root trace. */
     /* J->exitno is set to the invoking trace. */
     J->state = LJ_TRACE_START;
@@ -924,6 +1332,17 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   }
 #endif
   lj_assertJ(T != NULL && J->exitno < T->nsnap, "bad trace or exit number");
+  if (T) {
+    T->sj_epoch = J->sj_epoch;
+    if (T->sj_hits < 0x7fffffffu) T->sj_hits++;
+    if (T->root && T->root < J->sizetrace) {
+      GCtrace *R = traceref(J, T->root);
+      if (R) {
+        R->sj_epoch = J->sj_epoch;
+        if (R->sj_hits < 0x7fffffffu) R->sj_hits++;
+      }
+    }
+  }
   exd.J = J;
   exd.exptr = exptr;
   errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
