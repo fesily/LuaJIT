@@ -9,6 +9,34 @@
 #include "lj_obj.h"
 #include "lj_jit.h"
 
+#ifdef STARVEJIT
+#define SJ_DIRECT_HTSIZE	256u
+#define SJ_DIRECT_MT_MAX	64u
+
+typedef struct SJDirectEntry {
+  lua_CFunction lua_cfunc;
+  void *expected_uv0_lud;
+  void *native_fn;
+  void *expected_tag;
+  uint32_t (*str_hash_fn)(const char *s, size_t len);
+  uint32_t flags;
+  uint32_t min_ud_len;
+  uint16_t tag_ofs;
+  uint16_t this_ofs;
+  uint8_t match_uv0_lud;
+  uint8_t nlua_args;
+  uint8_t nnative_args;
+  uint8_t ret_kind;
+  uint8_t arg_kinds[4];
+  uint8_t arg_lua_idx[4];
+  uint8_t ud_mt_len;
+  char ud_mt_name[SJ_DIRECT_MT_MAX];
+} SJDirectEntry;
+
+LJ_FUNC const SJDirectEntry *sj_direct_lookup(global_State *g, GCfunc *fn);
+LJ_FUNC void sj_direct_free(global_State *g);
+#endif
+
 #if LJ_HASJIT
 /* Data used by handlers to record a fast function. */
 typedef struct RecordFFData {

@@ -183,6 +183,10 @@ static int noconflict(ASMState *as, IRRef ref, IROp conflict, int check)
   while (--i > ref) {
     if (ir[i].o == conflict)
       return 0;  /* Conflict found. */
+#ifdef STARVEJIT
+    else if (conflict == IR_XSTORE && (ir[i].o == IR_CALLXS || ir[i].o == IR_CALLS))
+      return 0;
+#endif
     else if ((check & 1) && (ir[i].o == IR_NEWREF || ir[i].o == IR_CALLS))
       return 0;
     else if ((check & 2) && (ir[i].op1 == ref || ir[i].op2 == ref))
@@ -795,7 +799,8 @@ static void *asm_callx_func(ASMState *as, IRIns *irf, IRRef func)
 #else
   if (irref_isk(func)) {
     MCode *p;
-    if (irf->o == IR_KINT64)
+    if (LJ_GC64 ? (irf->o == IR_KINT64 || irf->o == IR_KPTR || irf->o == IR_KKPTR)
+		: (irf->o == IR_KINT64))
       p = (MCode *)(void *)ir_k64(irf)->u64;
     else
       p = (MCode *)(void *)(uintptr_t)(uint32_t)irf->i;

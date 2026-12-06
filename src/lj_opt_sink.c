@@ -122,7 +122,7 @@ static void sink_mark_ins(jit_State *J)
     case IR_USTORE:
       irt_setmark(IR(ir->op2)->t);  /* Mark stored value. */
       break;
-#if LJ_HASFFI
+#if LJ_HASFFI || defined(STARVEJIT)
     case IR_CALLXS:
 #endif
     case IR_CALLS:
