@@ -3310,10 +3310,21 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   *p = (uint8_t)(int8_t)(l_probe - (p + 1));
   p++;
 
-  /* .hit: store entry.target -> [r14+tmp_ofs], restore regs, indirect jmp. */
+  /* .hit: store entry.target -> [RID_DISPATCH+tmp_ofs], restore regs, indirect jmp. */
   l_hit = p;
   *p_je_hit = (uint8_t)(int8_t)(l_hit - (p_je_hit + 1));
   *p++ = 0x48; *p++ = 0x8b; *p++ = 0x44; *p++ = 0x0a; *p++ = 0x08;  /* mov rax, [rdx+rcx+8] */
+#if LJ_ABI_WIN
+  LJ_STATIC_ASSERT(RID_DISPATCH == RID_EBX);
+  *p++ = 0x48; *p++ = 0x89; *p++ = 0x83;                            /* mov [rbx+disp32], rax */
+  *(int32_t *)p = tmp_ofs; p += 4;
+  *p++ = 0x5a;                                                      /* pop rdx */
+  *p++ = 0x59;                                                      /* pop rcx */
+  *p++ = 0x58;                                                      /* pop rax */
+  *p++ = 0xff; *p++ = 0xa3;                                         /* jmp qword [rbx+disp32] */
+  *(int32_t *)p = tmp_ofs; p += 4;
+#else
+  LJ_STATIC_ASSERT(RID_DISPATCH == RID_R14D);
   *p++ = 0x49; *p++ = 0x89; *p++ = 0x86;                            /* mov [r14+disp32], rax */
   *(int32_t *)p = tmp_ofs; p += 4;
   *p++ = 0x5a;                                                      /* pop rdx */
@@ -3321,6 +3332,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   *p++ = 0x58;                                                      /* pop rax */
   *p++ = 0x41; *p++ = 0xff; *p++ = 0xa6;                            /* jmp qword [r14+disp32] */
   *(int32_t *)p = tmp_ofs; p += 4;
+#endif
 
   /* .miss: restore regs, direct jmp to hub's exitstub. */
   l_miss = p;
