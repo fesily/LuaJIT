@@ -930,14 +930,16 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       uint32_t ins = p->code[pc51];
       uint32_t op = L51_GET_OP(ins);
       uint32_t b = L51_GET_B(ins);
-      if ((op == L51_OP_CALL || op == L51_OP_TAILCALL) && b == 0 &&
-          !is_jtarget[pc51] && mr_prod_reg[pc51] >= 0) {
+      if ((op == L51_OP_CALL || op == L51_OP_TAILCALL || op == L51_OP_SETLIST) &&
+          b == 0 && !is_jtarget[pc51] && mr_prod_reg[pc51] >= 0) {
         uint32_t prev_op = L51_GET_OP(p->code[pc51 - 1]);
         if ((prev_op == L51_OP_CALL && L51_GET_C(p->code[pc51 - 1]) == 0) ||
             (prev_op == L51_OP_VARARG && L51_GET_B(p->code[pc51 - 1]) == 0)) {
-          uint8_t s = (uint8_t)(mr_shift[pc51] + 1);
-          mr_shift[pc51 - 1] = s;
-          if (s > max_shift) max_shift = s;
+          if (op != L51_OP_SETLIST) {
+            uint8_t s = (uint8_t)(mr_shift[pc51] + 1);
+            mr_shift[pc51 - 1] = s;
+            if (s > max_shift) max_shift = s;
+          }
           mr_chain_next[pc51 - 1] = (int32_t)pc51;
           mr_chain_member[pc51] = 1;
         }
@@ -1311,6 +1313,29 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
                 tr_emit(&T, BCINS_AD(BC_MOV, cdst + LJ_FR2 + ck, ca + ck), line);
               if (csh > 0)
                 tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
+            } else if (cop == L51_OP_SETLIST && L51_GET_B(cins) == 0) {
+              uint32_t sa = L51_GET_A(cins);
+              uint32_t sc = L51_GET_C(cins);
+              uint32_t sidx0, smreg, snfixed, si;
+              int32_t sm = mr_prod_reg[cur];
+              if (sc == 0 && (uint32_t)cur + 1 < p->sizecode)
+                sc = p->code[cur + 1];
+              sidx0 = (sc - 1u) * 50u + 1u;
+              smreg = (sm > (int32_t)sa) ? (uint32_t)sm : (sa + 1u);
+              snfixed = smreg - sa - 1u;
+              for (si = 1; si <= snfixed; si++) {
+                uint32_t sk = sidx0 + si - 1u;
+                if (sk <= 255u) {
+                  tr_emit(&T, BCINS_ABC(BC_TSETB, sa + si, sa, sk), line);
+                } else {
+                  uint32_t nidx = tr_add_num(&T, (lua_Number)sk);
+                  if (nidx & TR_KEXT_FLAG) tr_emit_kext(&T, T.tmp0, nidx, line);
+                  else tr_emit(&T, BCINS_AD(BC_KNUM, T.tmp0, nidx), line);
+                  tr_emit(&T, BCINS_ABC(BC_TSETV, sa + si, sa, T.tmp0), line);
+                }
+              }
+              if (smreg - 1u != sa)
+                tr_emit(&T, BCINS_AD(BC_MOV, smreg - 1u, sa), line);
             }
             cur = mr_chain_next[cur];
           }
@@ -1461,25 +1486,29 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
           }
         }
       } else {
-        /* B == 0: store fixed items a+1..m-1, then BC_TSETM for MULTRES at m. */
+        /* B == 0: store fixed items a+1..m-1 (if not already pre-emitted before
+        ** the MULTRES chain head), then BC_TSETM for MULTRES at m.
+        */
         int32_t m = mr_prod_reg[pc51];
         uint32_t mreg = (m > (int32_t)a) ? (uint32_t)m : (a + 1u);
         uint32_t nfixed = mreg - a - 1u;
         uint32_t i;
         TValue biased;
-        for (i = 1; i <= nfixed; i++) {
-          uint32_t k = idx0 + i - 1u;
-          if (k <= 255u) {
-            tr_emit(&T, BCINS_ABC(BC_TSETB, a + i, a, k), line);
-          } else {
-            uint32_t nidx = tr_add_num(&T, (lua_Number)k);
-            if (nidx & TR_KEXT_FLAG) tr_emit_kext(&T, T.tmp0, nidx, line);
-            else tr_emit(&T, BCINS_AD(BC_KNUM, T.tmp0, nidx), line);
-            tr_emit(&T, BCINS_ABC(BC_TSETV, a + i, a, T.tmp0), line);
+        if (!mr_chain_member[pc51]) {
+          for (i = 1; i <= nfixed; i++) {
+            uint32_t k = idx0 + i - 1u;
+            if (k <= 255u) {
+              tr_emit(&T, BCINS_ABC(BC_TSETB, a + i, a, k), line);
+            } else {
+              uint32_t nidx = tr_add_num(&T, (lua_Number)k);
+              if (nidx & TR_KEXT_FLAG) tr_emit_kext(&T, T.tmp0, nidx, line);
+              else tr_emit(&T, BCINS_AD(BC_KNUM, T.tmp0, nidx), line);
+              tr_emit(&T, BCINS_ABC(BC_TSETV, a + i, a, T.tmp0), line);
+            }
           }
+          if (mreg - 1u != a)
+            tr_emit(&T, BCINS_AD(BC_MOV, mreg - 1u, a), line);
         }
-        if (mreg - 1u != a)
-          tr_emit(&T, BCINS_AD(BC_MOV, mreg - 1u, a), line);
         biased.u32.lo = idx0 + nfixed;
         biased.u32.hi = 0x43300000u;
         tr_emit(&T, BCINS_AD(BC_TSETM, mreg, tr_add_num_pinned(&T, biased)), line);
@@ -1540,6 +1569,29 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
               tr_emit(&T, BCINS_AD(BC_MOV, cdst + LJ_FR2 + ck, ca + ck), line);
             if (csh > 0)
               tr_emit(&T, BCINS_AD(BC_MOV, cdst, ca), line);
+          } else if (cop == L51_OP_SETLIST && L51_GET_B(cins) == 0) {
+            uint32_t sa = L51_GET_A(cins);
+            uint32_t sc = L51_GET_C(cins);
+            uint32_t sidx0, smreg, snfixed, si;
+            int32_t sm = mr_prod_reg[cur];
+            if (sc == 0 && (uint32_t)cur + 1 < p->sizecode)
+              sc = p->code[cur + 1];
+            sidx0 = (sc - 1u) * 50u + 1u;
+            smreg = (sm > (int32_t)sa) ? (uint32_t)sm : (sa + 1u);
+            snfixed = smreg - sa - 1u;
+            for (si = 1; si <= snfixed; si++) {
+              uint32_t sk = sidx0 + si - 1u;
+              if (sk <= 255u) {
+                tr_emit(&T, BCINS_ABC(BC_TSETB, sa + si, sa, sk), line);
+              } else {
+                uint32_t nidx = tr_add_num(&T, (lua_Number)sk);
+                if (nidx & TR_KEXT_FLAG) tr_emit_kext(&T, T.tmp0, nidx, line);
+                else tr_emit(&T, BCINS_AD(BC_KNUM, T.tmp0, nidx), line);
+                tr_emit(&T, BCINS_ABC(BC_TSETV, sa + si, sa, T.tmp0), line);
+              }
+            }
+            if (smreg - 1u != sa)
+              tr_emit(&T, BCINS_AD(BC_MOV, smreg - 1u, sa), line);
           }
           cur = mr_chain_next[cur];
         }
