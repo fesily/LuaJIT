@@ -10,12 +10,21 @@ static MCode *asm_exitstub_gen(ASMState *as, ExitNo group)
 {
   ExitNo i, groupofs = (group*EXITSTUBS_PER_GROUP) & 0xff;
   MCode *target = (MCode *)(void *)lj_vm_exit_handler;
+#ifdef STARVEJIT
+  MCode *mxp = as->J->sj_estub_cur;
+  MCode *mxpstart = mxp;
+  lj_assertA(mxp + ((2+2)*EXITSTUBS_PER_GROUP +
+	     (LJ_GC64 ? 0 : 8) +
+	     (LJ_64 ? 6 : 5)) <= as->J->sj_estub_end,
+	     "dedicated exitstub slab overflow");
+#else
   MCode *mxp = as->mcbot;
   MCode *mxpstart = mxp;
   if (mxp + ((2+2)*EXITSTUBS_PER_GROUP +
 	     (LJ_GC64 ? 0 : 8) +
 	     (LJ_64 ? 6 : 5)) >= as->mctop)
     asm_mclimit(as);
+#endif
   /* Push low byte of exitno for each exit stub. */
   *mxp++ = XI_PUSHi8; *mxp++ = (MCode)groupofs;
   for (i = 1; i < EXITSTUBS_PER_GROUP; i++) {
@@ -40,19 +49,52 @@ static MCode *asm_exitstub_gen(ASMState *as, ExitNo group)
     *mxp++ = XI_GROUP5; *mxp++ = XM_OFS0 + (XOg_JMP<<3) + RID_EBP; mxp += 4;
     *((int32_t *)(mxp-4)) = (int32_t)((group ? as->J->exitstubgroup[0] : mxpstart) - 8 - mxp);
   }
+#ifdef STARVEJIT
+  as->J->sj_estub_cur = mxp;
+#else
   /* Commit the code for this group (even if assembly fails later on). */
   lj_mcode_commitbot(as->J, mxp);
   as->mcbot = mxp;
   as->mclim = as->mcbot + MCLIM_REDZONE;
+#endif
   return mxpstart;
 }
 
 /* Setup all needed exit stubs. */
 static void asm_exitstub_setup(ASMState *as, ExitNo nexits)
 {
-  ExitNo i;
+  ExitNo i, ngroups;
   if (nexits >= EXITSTUBS_PER_GROUP*LJ_MAX_EXITSTUBGR)
     lj_trace_err(as->J, LJ_TRERR_SNAPOV);
+  ngroups = (nexits+EXITSTUBS_PER_GROUP-1)/EXITSTUBS_PER_GROUP;
+#ifdef STARVEJIT
+  {
+    int need = 0;
+    for (i = 0; i < ngroups; i++) {
+      if (as->J->exitstubgroup[i] == NULL) {
+	need = 1;
+	break;
+      }
+    }
+    if (need) {
+      MCode *estub_start = lj_mcode_estub_begin(as->J);
+#if LJ_64
+      if (as->J->exitstubgroup[0] == NULL) {
+	/* Store the two potentially out-of-range targets below group 0. */
+	MCode *mxp = as->J->sj_estub_cur;
+	while ((uintptr_t)mxp & 7) *mxp++ = XI_INT3;
+	*((void **)mxp) = (void *)lj_vm_exit_interp; mxp += 8;
+	*((void **)mxp) = (void *)lj_vm_exit_handler; mxp += 8;
+	as->J->sj_estub_cur = mxp;
+      }
+#endif
+      for (i = 0; i < ngroups; i++)
+	if (as->J->exitstubgroup[i] == NULL)
+	  as->J->exitstubgroup[i] = asm_exitstub_gen(as, i);
+      lj_mcode_estub_end(as->J, estub_start);
+    }
+  }
+#else
 #if LJ_64
   if (as->J->exitstubgroup[0] == NULL) {
     /* Store the two potentially out-of-range targets below group 0. */
@@ -63,9 +105,10 @@ static void asm_exitstub_setup(ASMState *as, ExitNo nexits)
     as->mcbot = mxp;  /* Don't bother to commit, done in asm_exitstub_gen. */
   }
 #endif
-  for (i = 0; i < (nexits+EXITSTUBS_PER_GROUP-1)/EXITSTUBS_PER_GROUP; i++)
+  for (i = 0; i < ngroups; i++)
     if (as->J->exitstubgroup[i] == NULL)
       as->J->exitstubgroup[i] = asm_exitstub_gen(as, i);
+#endif
 }
 
 /* Emit conditional branch to exit for guard.
@@ -2810,6 +2853,10 @@ static void asm_stack_check(ASMState *as, BCReg topslot,
   /* Try to get an unused temp. register, otherwise spill/restore eax. */
   Reg pbase = irp ? irp->r : RID_BASE;
   Reg r = allow ? rset_pickbot(allow) : RID_EAX;
+#if LJ_64 && LJ_GC64
+  if (exitno < as->T->nsnap)
+    as->T->snap[exitno].sj_pic_reg = 0xfe;  /* Stack check shares exitno; not PIC-exclusive. */
+#endif
   emit_jcc(as, CC_B, exitstub_addr(as->J, exitno));
   if (allow == RSET_EMPTY)  /* Restore temp. register. */
     emit_rmro(as, XO_MOV, r|REX_64, RID_ESP, 0);
@@ -3286,7 +3333,7 @@ LJ_STATIC_ASSERT(sizeof(SJPICEntry) == 16);
 MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
                        MCode *top, MCode *bot)
 {
-  uint8_t buf[128];
+  uint8_t buf[160];
   uint8_t *p = buf;
   uint8_t *l_probe, *p_je_hit, *p_je_miss, *l_hit, *l_miss;
   uint8_t kreg = pic->reg;
@@ -3311,10 +3358,25 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
     *p++ = (uint8_t)(0xc0 | ((kreg & 7) << 3));
   }
 
-  /* Fibonacci hash: slot_byte_ofs = ((eax * 0x9e3779b1u) >> 22) & (SJPIC_MASK << 4) */
+  if (pic->kind == 1) {
+    /* Unify all Lua functions onto proto_bc(pt) while keeping GCfunc* for C/FF:
+    **   cmp byte [rax + offsetof(GCfunc, c.ffid)], 0
+    **   jne +4
+    **   mov rax, [rax + offsetof(GCfunc, l.pc)]
+    */
+    LJ_STATIC_ASSERT(offsetof(GCfunc, c.ffid) < 128);
+    LJ_STATIC_ASSERT(offsetof(GCfunc, l.pc) < 128);
+    *p++ = 0x80; *p++ = 0x78; *p++ = (uint8_t)offsetof(GCfunc, c.ffid); *p++ = 0x00;
+    *p++ = 0x75; *p++ = 0x04;
+    *p++ = 0x48; *p++ = 0x8b; *p++ = 0x40; *p++ = (uint8_t)offsetof(GCfunc, l.pc);
+  }
+
+  /* Fibonacci hash:
+  ** slot_byte_ofs = ((eax * 0x9e3779b1u) >> (32 - SJPIC_BITS - 4)) & (SJPIC_MASK << 4)
+  */
   *p++ = 0x69; *p++ = 0xc8;                        /* imul ecx, eax, imm32 */
   *(uint32_t *)p = 0x9e3779b1u; p += 4;
-  *p++ = 0xc1; *p++ = 0xe9; *p++ = 22;             /* shr ecx, 22 */
+  *p++ = 0xc1; *p++ = 0xe9; *p++ = (uint8_t)(32 - SJPIC_BITS - 4);  /* shr ecx, imm8 */
   *p++ = 0x81; *p++ = 0xe1;                        /* and ecx, SJPIC_MASK<<4 */
   *(uint32_t *)p = (uint32_t)(SJPIC_MASK << 4); p += 4;
 
@@ -3369,6 +3431,7 @@ MCode *lj_asm_pic_emit(jit_State *J, SJPIC *pic, MCode *miss_target,
   p += 4;
 
   len = (size_t)(p - buf);
+  lj_assertJ(len <= sizeof(buf), "PIC stub buffer overflow");
   if ((size_t)(top - bot) < len + 32)
     return NULL;
   stub = (MCode *)(((uintptr_t)(top - len)) & ~(uintptr_t)15);

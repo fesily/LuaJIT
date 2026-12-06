@@ -203,7 +203,7 @@ GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
     GCupval *uv;
     if ((v & PROTO_UV_LOCAL)) {
       uv = func_emptyuv(L);
-      uv->immutable = 1;
+      uv->immutable = ((v / PROTO_UV_IMMUTABLE) & 1);
       uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
     } else {
       uv = &gcref(puv[v])->uv;

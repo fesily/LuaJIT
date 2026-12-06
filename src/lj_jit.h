@@ -106,27 +106,32 @@
 
 /* Optimization parameters and their defaults. Length is a char in octal! */
 #ifdef STARVEJIT
+#if LJ_64
+#define SJ_DEFAULT_MAXMCODE	32768
+#else
+#define SJ_DEFAULT_MAXMCODE	16384
+#endif
 #define JIT_PARAMDEF(_) \
   _(\010, maxtrace,	8000)	/* Max. # of traces in cache. */ \
-  _(\011, maxrecord,	8000)	/* Max. # of recorded IR instructions. */ \
+  _(\011, maxrecord,	4000)	/* Max. # of recorded IR instructions. */ \
   _(\012, maxirconst,	1000)	/* Max. # of IR constants of a trace. */ \
   _(\007, maxside,	200)	/* Max. # of side traces of a root trace. */ \
-  _(\007, maxsnap,	1000)	/* Max. # of snapshots for a trace. */ \
+  _(\007, maxsnap,	480)	/* Max. # of snapshots for a trace (< 512). */ \
   _(\011, minstitch,	0)	/* Min. # of IR ins for a stitched trace. */ \
   \
   _(\007, hotloop,	56)	/* # of iter. to detect a hot loop/call. */ \
   _(\007, hotexit,	10)	/* # of taken exits to start a side trace. */ \
-  _(\007, tryside,	8)	/* # of attempts to compile a side trace. */ \
+  _(\007, tryside,	4)	/* # of attempts to compile a side trace. */ \
   \
   _(\012, instunroll,	4)	/* Max. unroll for instable loops. */ \
-  _(\012, loopunroll,	40)	/* Max. unroll for loop ops in side traces. */ \
-  _(\012, callunroll,	10)	/* Max. unroll for recursive calls. */ \
-  _(\011, recunroll,	4)	/* Min. unroll for true recursion. */ \
+  _(\012, loopunroll,	16)	/* Max. unroll for loop ops in side traces. */ \
+  _(\012, callunroll,	4)	/* Max. unroll for recursive calls. */ \
+  _(\011, recunroll,	2)	/* Min. unroll for true recursion. */ \
   \
   /* Size of each machine code area (in KBytes). */ \
-  _(\011, sizemcode,	256) \
+  _(\011, sizemcode,	128) \
   /* Max. total size of all machine code areas (in KBytes). */ \
-  _(\010, maxmcode,	16384) \
+  _(\010, maxmcode,	SJ_DEFAULT_MAXMCODE) \
   /* End of list. */
 #else
 #define JIT_PARAMDEF(_) \
@@ -192,8 +197,10 @@ typedef enum {
 } PostProc;
 
 #ifdef STARVEJIT
+#ifndef SJ_CCALL_MAXARGS
 #define SJ_CCALL_MAXARGS	8
 #define SJ_CCALL_MAXRES		7
+#endif
 #define SJ_CCALL_HTSIZE		2048
 #define SJ_CCALL_BLACKLIST	0x01
 #define SJ_CCALL_F_MULTRES	0x01
@@ -297,13 +304,19 @@ typedef enum {
 } TraceLink;
 
 /* Polymorphic Inline Cache (PIC) hub table for O(1) method dispatch. */
-#define SJPIC_SIZE	64	/* Power of 2; <= 32 targets -> <= 50% load. */
-#define SJPIC_MAX	32	/* Max distinct targets per PIC hub. */
+#define SJPIC_BITS	7	/* 128 slots; <= 64 targets -> <= 50% load. */
+#define SJPIC_SIZE	(1u << SJPIC_BITS)
+#define SJPIC_MAX	64	/* Max distinct targets per PIC hub. */
 #define SJPIC_MASK	(SJPIC_SIZE - 1)
+#ifdef STARVEJIT
+#define SJ_HETERO_SLOTS	256	/* Heterogeneous table lookup PC cache (64x4). */
+#define SJ_HETERO_WAYS	4
+#else
 #define SJ_HETERO_SLOTS	64	/* Heterogeneous table lookup PC cache. */
+#endif
 
 typedef struct SJPICEntry {
-  uintptr_t key;		/* GCfunc * (kind=1) or proto_bc (kind=2). */
+  uintptr_t key;		/* proto_bc(pt) for Lua funcs, or GCfunc* for C/FF. */
   MCode *target;		/* Target side trace mcode entry. */
 } SJPICEntry;
 
@@ -312,11 +325,16 @@ typedef struct SJPIC {
   MCode *stub;			/* Emitted O(1) dispatch stub in MCode area. */
   MCode *first_mcode;		/* First child mcode (bimorphic -> PIC repatch). */
   uintptr_t first_key;		/* Dispatch key of first child trace. */
+  GCRef first_anchor;		/* GC anchor (GCproto* or GCfunc*) for first child. */
   ExitNo exitno;		/* Exit number in owning hub trace. */
+#ifdef STARVEJIT
+  MSize stub_alloc_sz;		/* Exact reserved MCode span for stub (incl. align pad). */
+#endif
   uint16_t count;		/* Number of installed entries in table. */
-  uint8_t kind;			/* 1=GCfunc *, 2=proto_bc. */
+  uint8_t kind;			/* 1=GCfunc* (Lua->proto_bc, C->GCfunc*), 2=proto_bc. */
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
   SJPICEntry entries[SJPIC_SIZE];
+  GCRef anchors[SJPIC_SIZE];	/* Parallel GC anchors (GCproto* or GCfunc*). */
 } SJPIC;
 
 /* Trace object. */
@@ -360,8 +378,14 @@ typedef struct GCtrace {
   SJPIC *sj_pic;	/* Linked list of PIC hubs owned by this trace. */
   TraceNo1 sj_pic_hub;	/* Hub trace number if this is a PIC child trace. */
   uint16_t sj_pic_exit;	/* Hub exit number if this is a PIC child trace. */
-  uintptr_t sj_pic_key_func;	/* Entry call GCfunc * for PIC registration. */
-  uintptr_t sj_pic_key_proto;	/* Entry call proto_bc for PIC registration. */
+  uintptr_t sj_pic_key;	/* Unified PIC key: proto_bc(pt) for Lua, GCfunc* for C/FF. */
+  GCRef sj_pic_anchor;	/* GC anchor (GCproto* or GCfunc*) for sj_pic_key. */
+  uint8_t sj_pic_is_lua;/* 1 if sj_pic_key is proto_bc(pt), 0 if GCfunc*. */
+#ifdef STARVEJIT
+  MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
+  MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
+  MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
+#endif
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
 #endif
@@ -388,7 +412,19 @@ typedef struct HotPenalty {
   uint16_t reason;	/* Abort reason (really TraceErr). */
 } HotPenalty;
 
+#ifdef STARVEJIT
+#define PENALTY_SLOTS	512	/* Penalty cache slots (128x4). Must be power of 2. */
+#define PENALTY_WAYS	4
+static LJ_AINLINE uint32_t sj_pc_setbase(const BCIns *pc, uint32_t nsets,
+					 uint32_t ways)
+{
+  uintptr_t h = (uintptr_t)pc >> 2;
+  h = (h ^ (h >> 11) ^ (h >> 22)) & (uintptr_t)(nsets - 1u);
+  return (uint32_t)h * ways;
+}
+#else
 #define PENALTY_SLOTS	64	/* Penalty cache slot. Must be a power of 2. */
+#endif
 #define PENALTY_MIN	(36*2)	/* Minimum penalty value. */
 #define PENALTY_MAX	60000	/* Maximum penalty value. */
 #define PENALTY_RNDBITS	4	/* # of random bits to add to penalty value. */
@@ -532,6 +568,10 @@ typedef struct jit_State {
   uint8_t sj_tc_rec_cnt[8];  /* Active tail-call counts during recording. */
   uint8_t sj_tc_rec_len;     /* Number of active tail-call entries. */
   uint32_t sj_preclosed_uv[8]; /* Trace slots whose upvals were preclosed by rec_fnew. */
+  IRRef sj_pic_entry_fn_ref; /* Entry callee IRRef in PIC child (blocks late kfunc). */
+  uintptr_t sj_exit_pic_key; /* Exact failing PIC key captured from ExitState. */
+  GCRef sj_exit_pic_anchor;  /* GC anchor (GCproto* or GCfunc*) for sj_exit_pic_key. */
+  uint8_t sj_exit_pic_is_lua;/* 1 if sj_exit_pic_key is proto_bc(pt), 0 if GCfunc*. */
 #endif
 
 #if LJ_K32__USED
@@ -602,6 +642,19 @@ typedef struct jit_State {
   size_t szmcarea;	/* Size of current mcode area. */
   size_t szallmcarea;	/* Total size of all allocated mcode areas. */
   uintptr_t mcmin, mcmax;	/* Mcode allocation range. */
+#ifdef STARVEJIT
+  struct MCSlab *sj_mcslabs;	/* Linked list of all regular MCode slabs. */
+  struct MCSlab *sj_mcres_slab;	/* Currently reserved slab during ASM. */
+  MCode *sj_mcres_bot_orig;	/* Original bottom of reserved free block. */
+  MCode *sj_mcres_bot;		/* Current bottom of reserved block (emit_loadk64). */
+  MCode *sj_mcres_top_orig;	/* Original top of reserved free block. */
+  size_t sj_mcres_minneed;	/* Minimum bytes required on LJ_TRERR_MCODELM retry. */
+  size_t sj_mcfree_bytes;	/* Total free bytes across all regular slabs. */
+  MCode *sj_estub_area;		/* Dedicated 16 KB exit-stub MCode slab. */
+  MCode *sj_estub_cur;		/* Next write cursor in exit-stub slab. */
+  MCode *sj_estub_end;		/* End of exit-stub slab. */
+  size_t sj_estub_size;		/* Size of exit-stub slab in bytes. */
+#endif
 
   TValue errinfo;	/* Additional info element for trace errors. */
 
@@ -621,6 +674,7 @@ typedef struct jit_State {
   uint8_t sj_ccall_nargs;
   int8_t sj_ccall_nwant;              /* -1 for MULTRES, 0..7 for fixed. */
   uint8_t sj_ccall_cbase;
+  GCproto *sj_ret_pt;                 /* Lowest active returned-to proto (IR_RETF). */
 #endif
 } jit_State;
 

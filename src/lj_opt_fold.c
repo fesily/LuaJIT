@@ -2183,9 +2183,19 @@ LJFOLDF(cse_uref)
 {
   if (LJ_LIKELY(J->flags & JIT_F_OPT_CSE)) {
     IRRef ref = J->chain[fins->o];
+    IRRef lim = 0;
     GCfunc *fn = ir_kfunc(fleft);
     GCupval *uv = gco2uv(gcref(fn->l.uvptr[(fins->op2 >> 8)]));
-    while (ref > 0) {
+#ifdef STARVEJIT
+    if (fins->o == IR_UREFO) {
+      IRRef cref = J->chain[IR_CALLS];
+      while (cref > 0) {
+	if (IR(cref)->op2 == IRCALL_lj_func_closeuv) { lim = cref; break; }
+	cref = IR(cref)->prev;
+      }
+    }
+#endif
+    while (ref > lim) {
       IRIns *ir = IR(ref);
       if (irref_isk(ir->op1)) {
 	GCfunc *fn2 = ir_kfunc(IR(ir->op1));
@@ -2207,6 +2217,15 @@ LJFOLDF(cse_urefo)
     IRRef ref = J->chain[IR_UREFO];
     IRRef lim = fins->op1;
     IRRef2 op12 = (IRRef2)fins->op1 + ((IRRef2)fins->op2 << 16);
+#ifdef STARVEJIT
+    {
+      IRRef cref = J->chain[IR_CALLS];
+      while (cref > lim) {
+	if (IR(cref)->op2 == IRCALL_lj_func_closeuv) { lim = cref; break; }
+	cref = IR(cref)->prev;
+      }
+    }
+#endif
     while (ref > lim) {
       IRIns *ir = IR(ref);
       if (ir->op12 == op12)
@@ -2437,7 +2456,9 @@ LJFOLDX(lj_opt_fwd_xload)
 /* Prevent CSE of a REF_BASE operand across IR_RETF. */
 LJFOLD(SUB any BASE)
 LJFOLD(SUB BASE any)
+LJFOLD(ADD BASE any)
 LJFOLD(EQ any BASE)
+LJFOLD(ULT any BASE)
 LJFOLDF(fold_base)
 {
   return lj_opt_cselim(J, J->chain[IR_RETF]);

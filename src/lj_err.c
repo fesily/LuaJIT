@@ -787,6 +787,11 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
 {
   global_State *g = G(L);
   lj_trace_abort(g);
+#ifdef STARVEJIT
+  g->sj_ccall_poly_flag = 0;
+  g->sj_ccall_poly_nwant = 0;
+  g->sj_ccall_poly_multres = 0;
+#endif
   L->status = LUA_OK;
 #if LJ_UNWIND_EXT
   err_raise_ext(g, errcode);

@@ -2652,6 +2652,9 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   else
     asm_tail_fixup(as, T->link);  /* Note: this may change as->mctop! */
   T->szmcode = (MSize)((char *)as->mctop - (char *)as->mcp);
+#ifdef STARVEJIT
+  T->sj_mcode_alloc_sz = (MSize)((char *)as->mctoporig - (char *)as->mcp);
+#endif
   asm_snap_fixup_mcofs(as);
 #if LJ_TARGET_MCODE_FIXUP
   asm_mcode_fixup(T->mcode, T->szmcode);

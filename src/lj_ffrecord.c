@@ -244,6 +244,9 @@ void sj_ccall_blacklist(lua_State *L, GCfunc *fn)
 
 void sj_ccall_abort_cleanup(global_State *g)
 {
+  g->sj_ccall_poly_flag = 0;
+  g->sj_ccall_poly_nwant = 0;
+  g->sj_ccall_poly_multres = 0;
   if (g->sj_in_jit_ccall || g->sj_ccall_depth) {
     lua_State *L = gcref(g->sj_active_ccall_L)
                      ? gco2th(gcref(g->sj_active_ccall_L))
@@ -252,7 +255,6 @@ void sj_ccall_abort_cleanup(global_State *g)
     g->sj_in_jit_ccall = 0;
     g->sj_ccall_depth = 0;
     g->sj_ccall_force_exit = 0;
-    g->sj_ccall_poly_flag = 0;
     g->sj_ccall_grow_need = 0;
     setgcrefnull(g->sj_active_ccall_L);
     g->gc.threshold = g->sj_saved_gc_threshold;
@@ -269,7 +271,10 @@ void sj_ccall_abort_cleanup(global_State *g)
 static int sj_irt_is_ccall_supported(IRType t)
 {
   return t == IRT_NIL || t == IRT_FALSE || t == IRT_TRUE ||
-         t == IRT_LIGHTUD || t == IRT_STR || t == IRT_THREAD ||
+#if LJ_GC64 || !LJ_64
+         t == IRT_LIGHTUD ||
+#endif
+         t == IRT_STR || t == IRT_THREAD ||
          t == IRT_FUNC || t == IRT_TAB || t == IRT_UDATA || t == IRT_NUM;
 }
 
@@ -278,15 +283,17 @@ static int sj_irt_is_ccall_supported(IRType t)
 **  -1: Stack headroom too tight BEFORE calling fn->c.f(L). Safe to side-exit
 **      to pre-call snapshot and execute in interpreter (zero double-execution).
 **   0: fn->c.f(L) executed and all nwant results match type_sig.
+**      Non-primitive results are written unboxed to g->sj_ccall_raw[].
 **   1: Unexpected result type/count or runtime re-entry/stack-grow.
-**      Results are stored in sj_ccall_tab; trace exits to post-call snapshot
-**      at retpc and lj_trace_exit copies results into caller slots (zero
-**      double-execution, no side-trace compilation).
+**      Results are stored in GC-rooted g->sj_ccall_poly[]; trace exits to
+**      post-call snapshot at retpc and lj_trace_exit copies results into caller
+**      slots (zero double-execution, no side-trace compilation).
 **   2: Single-result call returned alt_irt (true<->false or obj->nil).
 **      Trace exits to hot post-call snapshot with TREF_PRI(alt_irt) so a
 **      side trace can compile the alternate branch cleanly.
 */
-int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig)
+int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
+                     uint32_t type_sig, uint32_t arg_sig)
 {
   global_State *g = G(L);
   uint32_t nargs = meta & 0xf;
@@ -297,7 +304,6 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig)
   uint32_t safe_ofs = (meta >> 18) & 0xfff;
   TValue *jit_base = tvref(g->jit_base);
   TValue *cframe = jit_base + safe_ofs;
-  GCtab *tab = tabref(g->gcroot[GCROOT_SJ_CCALL_TAB]);
   TValue *saved_stack, *cur_stack, *res_top, *c_base, *dst, *src;
   ptrdiff_t saved_base_ofs, saved_top_ofs, jit_base_ofs, c_base_ofs, avail;
   GCSize saved_gc_threshold;
@@ -308,14 +314,9 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig)
   ** and check stack headroom BEFORE calling fn->c.f(L).
   */
   if (LJ_UNLIKELY(g->sj_ccall_depth > 0 ||
-                  cframe + (1 + LJ_FR2) + nargs + 64 >= tvref(L->maxstack))) {
-    if (nargs > 0) {
-      TValue *s = tvref(tab->array);
-      for (i = 0; i < nargs; i++)
-        setnilV(&s[i]);
-    }
+                  cframe + (1 + LJ_FR2) + nargs + LUA_MINSTACK >= tvref(L->maxstack))) {
     if (g->sj_ccall_depth == 0)
-      g->sj_ccall_grow_need = (uint32_t)(safe_ofs + (1 + LJ_FR2) + nargs + 72);
+      g->sj_ccall_grow_need = (uint32_t)(safe_ofs + (1 + LJ_FR2) + nargs + LUA_MINSTACK + 8);
     return -1;
   }
 
@@ -336,13 +337,27 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig)
 #endif
   c_base_ofs = L->base - saved_stack;
 
-  /* Copy arguments from sj_ccall_tab->array[0..nargs-1] onto Lua stack and clear
-  ** bridge slots immediately so old arguments are never pinned or left unbarriered.
-  */
-  src = tvref(tab->array);
+  /* Box unboxed arguments from g->sj_ccall_raw[0..nargs-1] + arg_sig onto Lua stack. */
   for (i = 0; i < nargs; i++) {
-    copyTV(L, L->base + i, &src[i]);
-    setnilV(&src[i]);
+    uint32_t at = (arg_sig >> (i * 4)) & 0xfu;
+    TValue *argd = L->base + i;
+    if (at == IRT_NUM) {
+      argd->u64 = g->sj_ccall_raw[i];
+    } else if (at == IRT_NIL) {
+      setnilV(argd);
+    } else if (at == IRT_FALSE) {
+      setboolV(argd, 0);
+    } else if (at == IRT_TRUE) {
+      setboolV(argd, 1);
+    } else if (at == IRT_LIGHTUD) {
+#if LJ_GC64
+      setrawlightudV(argd, (void *)(uintptr_t)g->sj_ccall_raw[i]);
+#else
+      argd->u64 = g->sj_ccall_raw[i];
+#endif
+    } else {
+      setgcV(L, argd, (GCobj *)(uintptr_t)g->sj_ccall_raw[i], irt_toitype_((IRType)at));
+    }
   }
   L->top = L->base + nargs;
 
@@ -382,74 +397,83 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig)
   /* Restore L->base / L->top before copying results. */
   L->base = cur_stack + saved_base_ofs;
   L->top = cur_stack + saved_top_ofs;
-
-  copy_n = is_multres ? (uint32_t)nres : nwant;
-  if (LJ_UNLIKELY(copy_n > tab->asize)) {
-    /* Only possible on MULTRES mismatch; resize while GC is still suppressed. */
-    lj_tab_reasize(L, tab, copy_n);
-  }
-  dst = tvref(tab->array);
   src = res_top - nres;
-  {
-    int any_gcv = 0;
-    for (i = 0; i < copy_n; i++) {
-      if ((int)i < nres) {
-        copyTV(L, &dst[i], &src[i]);
-        if (tvisgcv(&dst[i])) any_gcv = 1;
-      } else {
-        setnilV(&dst[i]);
+
+  /* Fast path: check result count & types directly on Lua stack, then unbox
+  ** non-primitive results into g->sj_ccall_raw[] (zero GC barrier / table ops!).
+  */
+  if (LJ_LIKELY(!g->sj_ccall_force_exit &&
+                (!is_multres || (uint32_t)nres == nwant))) {
+    int mismatch = 0;
+    for (i = 0; i < nwant; i++) {
+      uint32_t exp = (type_sig >> (i * 4)) & 0xfu;
+      uint32_t got = ((int)i < nres) ? (uint32_t)itype2irt(&src[i]) : (uint32_t)IRT_NIL;
+      if (LJ_UNLIKELY(got != exp)) {
+        if (nwant == 1 && has_alt && got == ((type_sig >> 28) & 0xfu)) {
+          g->gc.threshold = g->sj_saved_gc_threshold;
+          return 2;
+        }
+        mismatch = 1;
+        break;
       }
     }
-    /* Preserve GC tri-color invariant on ALL return paths (tab is a global root
-    ** and may be BLACK while returned values are freshly allocated WHITE objects).
-    */
-    if (any_gcv)
-      lj_gc_anybarriert(L, tab);
+    if (LJ_LIKELY(!mismatch)) {
+      for (i = 0; i < nwant; i++) {
+        uint32_t exp = (type_sig >> (i * 4)) & 0xfu;
+        if (exp == IRT_NUM) {
+          g->sj_ccall_raw[i] = src[i].u64;
+        } else if (!irtype_ispri((IRType)exp)) {
+#if LJ_GC64
+          g->sj_ccall_raw[i] = src[i].u64 & LJ_GCVMASK;
+#else
+          g->sj_ccall_raw[i] = (exp == IRT_LIGHTUD) ? src[i].u64
+                                                    : (uint64_t)(uintptr_t)gcV(&src[i]);
+#endif
+        }
+      }
+      g->gc.threshold = g->sj_saved_gc_threshold;
+      return 0;
+    }
   }
 
-  /* Restore GC threshold immediately after C call & table writes. */
+  /* Slow / polymorphic / force-exit path: copy tagged TValues into GC-rooted
+  ** g->sj_ccall_poly[] (or overflow g->sj_ccall_poly_ext[] for MULTRES > 7).
+  */
   g->gc.threshold = g->sj_saved_gc_threshold;
-
-  if (LJ_UNLIKELY(g->sj_ccall_force_exit)) {
-    g->sj_ccall_force_exit = 0;
-    g->sj_ccall_poly_flag = 1;
-    g->sj_ccall_poly_nwant = copy_n;
-    g->sj_ccall_poly_cbase = (uint8_t)cbase;
-    g->sj_ccall_poly_multres = (uint8_t)is_multres;
-    return 1;
+  copy_n = is_multres ? (uint32_t)nres : nwant;
+  if (LJ_LIKELY(copy_n <= SJ_CCALL_MAXRES)) {
+    dst = g->sj_ccall_poly;
+  } else {
+    if (copy_n > g->sj_ccall_poly_ext_cap) {
+      uint32_t ncap = g->sj_ccall_poly_ext_cap ? g->sj_ccall_poly_ext_cap : 16u;
+      while (ncap < copy_n) ncap <<= 1;
+      g->sj_ccall_poly_ext = (TValue *)lj_mem_realloc(
+        L, g->sj_ccall_poly_ext,
+        (GCSize)g->sj_ccall_poly_ext_cap * sizeof(TValue),
+        (GCSize)ncap * sizeof(TValue));
+      g->sj_ccall_poly_ext_cap = ncap;
+    }
+    dst = g->sj_ccall_poly_ext;
+  }
+  for (i = 0; i < copy_n; i++) {
+    if ((int)i < nres)
+      copyTV(L, &dst[i], &src[i]);
+    else
+      setnilV(&dst[i]);
   }
 
-  if (LJ_UNLIKELY(is_multres && (uint32_t)nres != nwant)) {
+  if (g->sj_ccall_force_exit) {
+    g->sj_ccall_force_exit = 0;
+  } else {
     SJCCallEntry *e = sj_ccall_lookup(L2J(L), fn, 1);
     if (e && ++e->poly_exits >= 16)
       e->flags |= SJ_CCALL_BLACKLIST;
-    g->sj_ccall_poly_flag = 1;
-    g->sj_ccall_poly_nwant = copy_n;
-    g->sj_ccall_poly_cbase = (uint8_t)cbase;
-    g->sj_ccall_poly_multres = 1;
-    return 1;
   }
-
-  /* Verify result types match expected type_sig. */
-  for (i = 0; i < nwant; i++) {
-    uint32_t exp = (type_sig >> (i * 4)) & 0xf;
-    uint32_t got = (uint32_t)itype2irt(&dst[i]);
-    if (LJ_UNLIKELY(got != exp)) {
-      if (nwant == 1 && has_alt && got == ((type_sig >> 28) & 0xf))
-        return 2;
-      {
-        SJCCallEntry *e = sj_ccall_lookup(L2J(L), fn, 1);
-        if (e && ++e->poly_exits >= 16)
-          e->flags |= SJ_CCALL_BLACKLIST;
-      }
-      g->sj_ccall_poly_flag = 1;
-      g->sj_ccall_poly_nwant = nwant;
-      g->sj_ccall_poly_cbase = (uint8_t)cbase;
-      g->sj_ccall_poly_multres = (uint8_t)is_multres;
-      return 1;
-    }
-  }
-  return 0;
+  g->sj_ccall_poly_nwant = copy_n;
+  g->sj_ccall_poly_cbase = (uint8_t)cbase;
+  g->sj_ccall_poly_multres = (uint8_t)is_multres;
+  g->sj_ccall_poly_flag = 1;
+  return 1;
 }
 
 static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
@@ -464,7 +488,7 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   SJCCallEntry *e;
   uint32_t i, nargs = J->maxslot;
 
-  if (J->framedepth <= 0 || J->retdepth > 0 || !frame_islua(frame))
+  if (J->framedepth <= 0 || !frame_islua(frame))
     goto fallback;
   if (nargs > SJ_CCALL_MAXARGS)
     goto fallback;
@@ -486,12 +510,6 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   e = sj_ccall_lookup(J, J->fn, 1);
   if (!e || (e->flags & SJ_CCALL_BLACKLIST))
     goto fallback;
-
-  /* Lazily allocate pre-sized GC-rooted arg/res bridge table. */
-  if (LJ_UNLIKELY(!gcref(g->gcroot[GCROOT_SJ_CCALL_TAB]))) {
-    GCtab *t = lj_tab_new(J->L, 16, 0);
-    setgcref(g->gcroot[GCROOT_SJ_CCALL_TAB], obj2gco(t));
-  }
 
   /* Take pre-call snapshot at BC_FUNCC (re-executes cleanly if stack tight or throw). */
   J->mergesnap = 0;
@@ -526,11 +544,9 @@ void lj_ffrecord_post_ccall(jit_State *J)
   uint32_t nargs = J->sj_ccall_nargs;
   BCReg cbase = J->sj_ccall_cbase;
   uint32_t is_multres = (J->sj_ccall_nwant < 0) ? 1u : 0u;
-  uint32_t nwant, i, safe_ofs, meta, type_sig, has_alt = 0, alt_irt = 0;
+  uint32_t nwant, i, safe_ofs, meta, type_sig, arg_sig, has_alt = 0, alt_irt = 0;
   IRType rtypes[SJ_CCALL_MAXRES];
-  GCtab *tab;
-  TRef trtab, arr = 0, fn_tr, status;
-  int any_nonpri_res = 0;
+  TRef fn_tr, status;
 
   g->sj_recording_ccall = 0;
 
@@ -562,7 +578,6 @@ void lj_ffrecord_post_ccall(jit_State *J)
       lj_trace_err(J, LJ_TRERR_NYIFFU);
     rtypes[i] = t;
     type_sig |= ((uint32_t)t & 0xfu) << (i * 4);
-    if (!irtype_ispri(t)) any_nonpri_res = 1;
   }
 
   /* Single-result alternate fast side-exit (true<->false or obj->nil). */
@@ -578,12 +593,18 @@ void lj_ffrecord_post_ccall(jit_State *J)
       type_sig |= (alt_irt & 0xfu) << 28;
   }
 
-  /* Safe Lua stack offset above all trace-live slots, caller framesize, and root framesize. */
+  /* Safe Lua stack offset above all trace-live slots, caller framesize,
+  ** returned-to frame (when retdepth > 0), and root framesize.
+  */
   safe_ofs = (uint32_t)(J->baseslot + J->maxslot);
   if (J->sj_ccall_caller_pt) {
     uint32_t caller_bs = (uint32_t)(J->baseslot - (cbase + 1 + LJ_FR2));
     uint32_t cfsz = caller_bs + (uint32_t)J->sj_ccall_caller_pt->framesize + 4u;
     if (safe_ofs < cfsz) safe_ofs = cfsz;
+  }
+  if (J->sj_ret_pt) {
+    uint32_t rfsz = (uint32_t)J->sj_ret_pt->framesize + 4u;
+    if (safe_ofs < rfsz) safe_ofs = rfsz;
   }
   if (gcref(J->cur.startpt)) {
     uint32_t fsz = (uint32_t)gco2pt(gcref(J->cur.startpt))->framesize + 4u;
@@ -600,30 +621,28 @@ void lj_ffrecord_post_ccall(jit_State *J)
          (has_alt << 17) |
          ((safe_ofs & 0xfffu) << 18);
 
-  /* Store arguments into bridge table and invoke sj_jit_ccall (pre-call snap). */
-  tab = tabref(g->gcroot[GCROOT_SJ_CCALL_TAB]);
-  trtab = lj_ir_ktab(J, tab);
-  if (nargs > 0) {
-    int any_gcv_arg = 0;
-    arr = emitir(IRT(IR_FLOAD, IRT_PGC), trtab, IRFL_TAB_ARRAY);
-    for (i = 0; i < nargs; i++) {
-      TRef arg = J->sj_ccall_args[i];
-      TRef aref;
-      if (!LJ_DUALNUM && tref_isinteger(arg))
-        arg = emitir(IRTN(IR_CONV), arg, IRCONV_NUM_INT);
-      if (tref_isgcv(arg)) any_gcv_arg = 1;
-      aref = emitir(IRT(IR_AREF, IRT_PGC), arr, lj_ir_kint(J, (int32_t)i));
-      emitir(IRT(IR_ASTORE, tref_type(arg)), aref, arg);
-      if (tref_isgcv(arg))
-        emitir(IRT(IR_TBAR, IRT_NIL), trtab, arg);
+  /* Store non-primitive arguments unboxed into g->sj_ccall_raw[] (zero TBAR/AREF!). */
+  arg_sig = 0;
+  for (i = 0; i < nargs; i++) {
+    TRef arg = J->sj_ccall_args[i];
+    IRType at;
+    if (!LJ_DUALNUM && tref_isinteger(arg))
+      arg = emitir(IRTN(IR_CONV), arg, IRCONV_NUM_INT);
+    at = tref_type(arg);
+    if (!sj_irt_is_ccall_supported(at))
+      lj_trace_err(J, LJ_TRERR_NYIFFU);
+    arg_sig |= ((uint32_t)at & 0xfu) << (i * 4);
+    if (!irtype_ispri(at)) {
+      TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
+      emitir(IRT(IR_XSTORE, at), ptr, arg);
     }
-    (void)any_gcv_arg;
   }
 
   fn_tr = lj_ir_kfunc(J, fn);
   status = lj_ir_call(J, IRCALL_sj_jit_ccall, fn_tr,
                       lj_ir_kint(J, (int32_t)meta),
-                      lj_ir_kint(J, (int32_t)type_sig));
+                      lj_ir_kint(J, (int32_t)type_sig),
+                      lj_ir_kint(J, (int32_t)arg_sig));
 
   /* Guard stack headroom BEFORE popping frame: -1 cleanly retries BC_FUNCC. */
   emitir(IRTGI(IR_NE), status, lj_ir_kint(J, -1));
@@ -661,19 +680,19 @@ void lj_ffrecord_post_ccall(jit_State *J)
     emitir(IRTGI(IR_EQ), status, lj_ir_kint(J, 0));
   }
 
-  /* Load verified results (zero loads for primitive nil/false/true!). */
-  if (any_nonpri_res)
-    arr = emitir(IRT(IR_FLOAD, IRT_PGC), trtab, IRFL_TAB_ARRAY);
+  /* Load verified unboxed results directly via IR_XLOAD (zero loads for pri,
+  ** zero redundant runtime tag checks — sj_jit_ccall already verified type_sig).
+  */
   for (i = 0; i < nwant; i++) {
     if (irtype_ispri(rtypes[i])) {
       J->base[cbase + i] = TREF_PRI(rtypes[i]);
     } else {
-      TRef aref = emitir(IRT(IR_AREF, IRT_PGC), arr, lj_ir_kint(J, (int32_t)i));
-      J->base[cbase + i] = emitir(IRTG(IR_ALOAD, rtypes[i]), aref, 0);
+      TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
+      J->base[cbase + i] = emitir(IRT(IR_XLOAD, rtypes[i]), ptr, 0);
     }
   }
 
-  /* Trigger Snapshot C with real result TRefs before recording retpc. */
+  /* Trigger Snapshot C with real result TRefs before recording retpc (mandatory!). */
   J->needsnap = 1;
 }
 #else

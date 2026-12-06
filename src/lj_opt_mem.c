@@ -84,6 +84,19 @@ static IRRef sj_last_ccall(jit_State *J, IRRef lim)
   }
   return lim;
 }
+
+/* Return ref of most recent sj_jit_ccall or lj_func_closeuv above lim. */
+static IRRef sj_last_uv_barrier(jit_State *J, IRRef lim)
+{
+  IRRef ref = J->chain[IR_CALLS];
+  while (ref > lim) {
+    IRRef op2 = IR(ref)->op2;
+    if (op2 == IRCALL_sj_jit_ccall || op2 == IRCALL_lj_func_closeuv)
+      return ref;
+    ref = IR(ref)->prev;
+  }
+  return lim;
+}
 #endif
 
 /* Check whether there's no aliasing table.clear (or table reasize). */
@@ -559,7 +572,7 @@ TRef LJ_FASTCALL lj_opt_fwd_uload(jit_State *J)
   IRIns *xr = IR(uref);
   IRRef ref;
 #ifdef STARVEJIT
-  lim = sj_last_ccall(J, lim);
+  lim = sj_last_uv_barrier(J, lim);
 #endif
 
   /* Search for conflicting stores. */
@@ -596,7 +609,7 @@ TRef LJ_FASTCALL lj_opt_dse_ustore(jit_State *J)
   IRRef1 *refp = &J->chain[IR_USTORE];
   IRRef ref = *refp;
 #ifdef STARVEJIT
-  IRRef lim = sj_last_ccall(J, xref);
+  IRRef lim = sj_last_uv_barrier(J, xref);
   while (ref > lim) {  /* Search for redundant or conflicting stores. */
 #else
   while (ref > xref) {  /* Search for redundant or conflicting stores. */
@@ -670,7 +683,10 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
 
   /* Search for conflicting stores. */
 #ifdef STARVEJIT
-  lim = sj_last_ccall(J, lim);
+  if (fid == IRFL_THREAD_OPENUPVAL || fid == IRFL_UV_V)
+    lim = sj_last_uv_barrier(J, lim);
+  else
+    lim = sj_last_ccall(J, lim);
 #endif
   ref = J->chain[IR_FSTORE];
   while (ref > lim) {

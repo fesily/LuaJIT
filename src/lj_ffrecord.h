@@ -20,7 +20,7 @@ typedef struct RecordFFData {
 LJ_FUNC int32_t lj_ffrecord_select_mode(jit_State *J, TRef tr, TValue *tv);
 LJ_FUNC void lj_ffrecord_func(jit_State *J);
 #ifdef STARVEJIT
-LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig);
+LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig, uint32_t arg_sig);
 LJ_FUNC void sj_ccall_blacklist(lua_State *L, GCfunc *fn);
 LJ_FUNC void sj_ccall_abort_cleanup(global_State *g);
 LJ_FUNC void lj_ffrecord_post_ccall(jit_State *J);

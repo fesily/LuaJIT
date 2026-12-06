@@ -138,6 +138,7 @@ typedef struct FuncScope {
 #define VSTACK_CONST		0x08	/* Constant variable. */
 #ifdef STARVEJIT
 #define VSTACK_SELF_FN		0x10	/* local function f() being parsed. */
+#define VSTACK_UV_RW		0x20	/* Local is written via BC_USET* by a child. */
 #endif
 
 /* Per-function state. */
@@ -768,12 +769,28 @@ static void bcemit_store(FuncState *fs, ExpDesc *var, ExpDesc *e)
   if (var->k == VLOCAL) {
     lj_assertFS(!(fs->ls->vstack[var->u.s.aux].info & VSTACK_CONST), "unchecked const assignment");
     fs->ls->vstack[var->u.s.aux].info |= VSTACK_VAR_RW;
+#ifdef STARVEJIT
+    {
+      BCPos wpc = fs->pc;
+      BCPos endpc;
+      expr_free(fs, e);
+      expr_toreg(fs, e, var->u.s.info);
+      endpc = (fs->pc > wpc) ? (fs->pc - 1) : (wpc > 0 ? (wpc - 1) : 0);
+      if (endpc > fs->ls->vstack[var->u.s.aux].last_write_pc)
+	fs->ls->vstack[var->u.s.aux].last_write_pc = endpc;
+    }
+#else
     expr_free(fs, e);
     expr_toreg(fs, e, var->u.s.info);
+#endif
     return;
   } else if (var->k == VUPVAL) {
     lj_assertFS(!(fs->ls->vstack[var->u.s.aux].info & VSTACK_CONST), "unchecked const assignment");
+#ifdef STARVEJIT
+    fs->ls->vstack[var->u.s.aux].info |= (VSTACK_VAR_RW | VSTACK_UV_RW);
+#else
     fs->ls->vstack[var->u.s.aux].info |= VSTACK_VAR_RW;
+#endif
     expr_toval(fs, e);
     if (e->k <= VKTRUE)
       ins = BCINS_AD(BC_USETP, var->u.s.info, const_pri(e));
@@ -1339,6 +1356,9 @@ static MSize var_new(LexState *ls, BCReg n, GCstr *name)
   /* NOBARRIER: name is anchored in fs->kt and ls->vstack is not a GCobj. */
   setgcref(ls->vstack[vtop].name, obj2gco(name));
   ls->vstack[vtop].info = 0;
+#ifdef STARVEJIT
+  ls->vstack[vtop].last_write_pc = 0;
+#endif
   /* The other VarInfo fields are filled in by var_add and var_remove. */
   fs->varmap[fs->nactvar+n] = (uint16_t)vtop;
   ls->vtop = vtop+1;
@@ -1661,6 +1681,68 @@ static void fs_fixup_bc(FuncState *fs, GCproto *pt, BCIns *bc, MSize n)
 }
 
 /* Fixup upvalues for child prototype, step #2. */
+#ifdef STARVEJIT
+static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
+{
+  VarInfo *vstack = fs->ls->vstack;
+  uint16_t *uv = proto_uv(pt);
+  MSize i, n = pt->sizeuv;
+  BCPos fnew_pc = 0, min_pc = 0;
+  if (kidx >= 0) {
+    BCPos p;
+    for (p = 1; p < fs->pc; p++) {
+      BCIns ins = fs->bcbase[p].ins;
+      if (bc_op(ins) == BC_FNEW && (ptrdiff_t)bc_d(ins) == kidx) {
+	fnew_pc = p;
+	break;
+      }
+    }
+    if (fnew_pc != 0) {
+      int changed;
+      min_pc = fnew_pc;
+      /* Fixed-point lower bound of all PCs reachable from fnew_pc via any
+      ** chain of forward and backward jumps (loops, repeat..until, gotos).
+      */
+      do {
+	changed = 0;
+	for (p = min_pc; p < fs->pc; p++) {
+	  BCIns ins = fs->bcbase[p].ins;
+	  if (bcmode_d(bc_op(ins)) == BCMjump) {
+	    ptrdiff_t j = bc_j(ins);
+	    if (j < 0) {
+	      ptrdiff_t tgt = (ptrdiff_t)p + 1 + j;
+	      BCPos ntgt = tgt > 0 ? (BCPos)tgt : 0;
+	      if (ntgt < min_pc) {
+		min_pc = ntgt;
+		changed = 1;
+	      }
+	    }
+	  }
+	}
+      } while (changed);
+    }
+  }
+  for (i = 0; i < n; i++) {
+    VarIndex vidx = uv[i];
+    if (vidx >= LJ_MAX_VSTACK) {
+      uv[i] = vidx - LJ_MAX_VSTACK;
+    } else if ((vstack[vidx].info & VSTACK_VAR_RW)) {
+      uint16_t pre = 0;
+      if (fnew_pc != 0 &&
+	  !(vstack[vidx].info & (VSTACK_UV_RW | VSTACK_SELF_FN)) &&
+	  fnew_pc >= vstack[vidx].startpc &&
+	  vstack[vidx].last_write_pc < min_pc)
+	pre = PROTO_UV_PRECLOSE;
+      uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | pre;
+    } else {
+      uint16_t pre = ((vstack[vidx].info & VSTACK_SELF_FN) ||
+		      (fnew_pc != 0 && fnew_pc < vstack[vidx].startpc))
+		     ? 0 : PROTO_UV_PRECLOSE;
+      uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE | pre;
+    }
+  }
+}
+#else
 static void fs_fixup_uv2(FuncState *fs, GCproto *pt)
 {
   VarInfo *vstack = fs->ls->vstack;
@@ -1673,14 +1755,10 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt)
     else if ((vstack[vidx].info & VSTACK_VAR_RW))
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL;
     else
-#ifdef STARVEJIT
-      uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE |
-              ((vstack[vidx].info & VSTACK_SELF_FN) ? 0 : PROTO_UV_PRECLOSE);
-#else
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE;
-#endif
   }
 }
+#endif
 
 /* Fixup constants for prototype. */
 static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
@@ -1737,7 +1815,7 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
 	if (tvisgcv(&n->key)) {
 	  lj_gc_objbarrier(fs->L, pt, gcV(&n->key));
 	  if (tvisproto(&n->key))
-	    fs_fixup_uv2(fs, gco2pt(gcV(&n->key)));
+	    fs_fixup_uv2(fs, gco2pt(gcV(&n->key)), -1);
 	}
 	continue;
       }
@@ -1764,7 +1842,11 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
 	setgcref(((GCRef *)kptr)[~kidx], o);
 	lj_gc_objbarrier(fs->L, pt, o);
 	if (tvisproto(&n->key))
+#ifdef STARVEJIT
+	  fs_fixup_uv2(fs, gco2pt(o), kidx);
+#else
 	  fs_fixup_uv2(fs, gco2pt(o));
+#endif
       }
     }
   }
