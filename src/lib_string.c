@@ -495,6 +495,34 @@ static int str_find_aux(lua_State *L, int find)
       return 2;
     }
   } else {  /* Search for pattern. */
+#ifdef STARVEJIT
+    /* Fast-path zero-capture end-anchored negated single-char patterns:
+    **   "[^X]*$"  and  "[^X]+$"  (e.g. "[^/]*$" in SpawnPrefab)
+    ** where X is any literal non-NUL, non-'%', non-']' byte.
+    */
+    if (p->len == 6) {
+      const char *pd = strdata(p);
+      if (pd[0] == '[' && pd[1] == '^' && pd[3] == ']' &&
+          (pd[4] == '*' || pd[4] == '+') && pd[5] == '$' &&
+          pd[2] != '\0' && pd[2] != '%' && pd[2] != ']') {
+        int32_t ofs = lj_str_find_notchar_end(strdata(s) + st, s->len - st,
+                                              (int32_t)(uint8_t)pd[2]);
+        if (pd[4] == '*' || (MSize)ofs < s->len - st) {
+          MSize pos = st + (MSize)ofs;
+          if (find) {
+            setintV(L->top - 2, (int32_t)pos + 1);
+            setintV(L->top - 1, (int32_t)s->len);
+            return 2;
+          } else {
+            lua_pushlstring(L, strdata(s) + pos, (size_t)(s->len - pos));
+            return 1;
+          }
+        }
+        setnilV(L->top - 1);
+        return 1;
+      }
+    }
+#endif
     MatchState ms;
     const char *pstr = strdata(p);
     const char *sstr = strdata(s) + st;

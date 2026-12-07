@@ -2833,8 +2833,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |.endif
   |
-  |// Zero-XMM-clobber slow trampoline for JIT-inlined IR_TNEW (hbits == 0, asize <= 16).
-  |// Input: ecx = asize (0..16), DISPATCH = dispatch table.
+  |// Zero-XMM-clobber slow trampoline for JIT slab IR_TNEW.
+  |// Input: ecx = ahsize (asize | (hbits << 24)), DISPATCH = dispatch table.
   |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
   |// Preserves: ALL other GPRs and ALL XMM registers on both POSIX and Win64.
   |->vm_tnew_slow:
@@ -2848,7 +2848,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
   |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
   |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
-  |  mov CARG2d, ecx			// edx = asize (before overwriting CARG1=rcx!).
+  |  mov CARG2d, ecx			// edx = ahsize (before overwriting CARG1=rcx!).
   |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
   |  call extern lj_tab_new1_slab_slow
   |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
@@ -2869,7 +2869,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
   |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
   |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
-  |  mov CARG2d, ecx			// esi = asize.
+  |  mov CARG2d, ecx			// esi = ahsize.
   |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
   |  call extern lj_tab_new1_slab_slow
   |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
@@ -2882,6 +2882,919 @@ static void build_subroutines(BuildCtx *ctx)
   |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
   |  add rsp, 16*8
   |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi; pop rdx
+  |  ret
+  |.endif
+  |
+  |// Register-preserving tail helper for rare slab alloc profiler sample.
+  |// Entry: rsp % 16 == 8, rax = GCtab * (preserved!), rcx = total_sz.
+  |->vm_slab_prof_sample:
+  |.if X64WIN
+  |  // Push 6 GPRs (48B) -> rsp % 16 == 8; sub 88B -> rsp % 16 == 0.
+  |  push rax; push rdx; push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG2, rcx			// rdx = total_sz (before CARG1=rcx!).
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  mov CARG3d, 1			// SJ_PROF_ALLOC_TAB = 1.
+  |  call extern sj_prof_alloc_sample_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdx; pop rax
+  |  ret
+  |.else
+  |  // Push 8 GPRs (64B) -> rsp % 16 == 8; sub 136B -> rsp % 16 == 0.
+  |  push rax; push rdx; push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2, rcx			// rsi = total_sz.
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  mov CARG3d, 1			// SJ_PROF_ALLOC_TAB = 1.
+  |  call extern sj_prof_alloc_sample_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi; pop rdx; pop rax
+  |  ret
+  |.endif
+  |
+  |// Shared register-preserving slab allocator for IR_TNEW(asize<=16, hbits==0).
+  |// Input: ecx = asize | (cls << 8) | (slot_sz << 16), DISPATCH.
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |->vm_tnew_arr_fast:
+  |  endbr
+  |  push rdx
+  |  push r8
+  |  movzx edx, ch
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [rdx]			// bin->freelist
+  |  test rax, rax
+  |  jz >1
+  |  mov r8, [rax]
+  |  mov [rdx], r8
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  mov r8d, ecx
+  |  shr r8d, 16
+  |  add r8, rax
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], r8
+  |2:
+  |  movzx ecx, cl			// rcx = asize (0..16)
+  |  mov rdx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rdx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  lea r8, [rcx*8+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], r8
+  |  movzx edx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and edx, LJ_GC_WHITES
+  |  or edx, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, edx
+  |  mov byte TAB:rax->colo, cl
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov qword TAB:rax->asize, rcx	// asize = ecx, hmask = 0
+  |  lea rdx, [DISPATCH+DISPATCH_GL(nilnode)]
+  |  mov TAB:rax->node, rdx
+  |  mov TAB:rax->freetop, rdx
+  |  test ecx, ecx
+  |  jz >4
+  |  lea rdx, [rax+#TAB]
+  |  mov TAB:rax->array, rdx
+  |3:
+  |  mov qword [rdx+rcx*8-8], LJ_TNIL
+  |  sub ecx, 1
+  |  jnz <3
+  |  jmp >5
+  |4:
+  |  mov qword TAB:rax->array, 0
+  |5:
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >6
+  |  pop r8; pop rdx
+  |  ret
+  |6:
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], r8
+  |  jle >7
+  |  pop r8; pop rdx
+  |  ret
+  |7:
+  |  mov rcx, r8
+  |  pop r8; pop rdx
+  |  jmp ->vm_slab_prof_sample
+  |8:
+  |  movzx ecx, cl
+  |  pop r8; pop rdx
+  |  jmp ->vm_tnew_slow
+  |
+  |// Shared register-preserving slab allocator for IR_TNEW(asize==0, hbits 1..3).
+  |// Single colocated GCtab + Node[1<<hbits] block (112/160/256B, colo = 0x40|hbits).
+  |// Input: ecx = hbits | (total_cls << 8) | (nsz << 16), DISPATCH.
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |->vm_tnew_hcolo_fast:
+  |  endbr
+  |  push rdx
+  |  push r8
+  |  movzx edx, ch
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [rdx]
+  |  test rax, rax
+  |  jz >1
+  |  mov r8, [rax]
+  |  mov [rdx], r8
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  mov r8d, ecx
+  |  shr r8d, 16			// r8 = nsz (48, 96, 192)
+  |  jmp >2
+  |1:
+  |  mov rax, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  mov r8d, ecx
+  |  shr r8d, 16			// r8 = nsz
+  |  lea r8, [rax+r8+#TAB]
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], r8
+  |  sub r8, rax
+  |  sub r8, #TAB			// restore r8 = nsz
+  |2:
+  |  lea rdx, [r8+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], rdx
+  |  mov rdx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rdx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx edx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and edx, LJ_GC_WHITES
+  |  or edx, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, edx
+  |  movzx edx, cl
+  |  or edx, SJ_TAB_COLO_HASH
+  |  mov byte TAB:rax->colo, dl
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->array, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov dword TAB:rax->asize, 0
+  |  mov edx, 1
+  |  shl edx, cl
+  |  sub edx, 1
+  |  mov dword TAB:rax->hmask, edx
+  |  lea rdx, [rax+#TAB]		// colocated Node[1<<hbits]
+  |  mov TAB:rax->node, rdx
+  |  mov rcx, rdx
+  |  add rdx, r8
+  |  mov TAB:rax->freetop, rdx
+  |5:
+  |  mov qword NODE:rcx->val, LJ_TNIL
+  |  mov qword NODE:rcx->key, LJ_TNIL
+  |  mov qword NODE:rcx->next, 0
+  |  add rcx, #NODE
+  |  cmp rcx, rdx
+  |  jb <5
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >6
+  |  pop r8; pop rdx
+  |  ret
+  |6:
+  |  lea rcx, [r8+#TAB]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >7
+  |  pop r8; pop rdx
+  |  ret
+  |7:
+  |  pop r8; pop rdx
+  |  jmp ->vm_slab_prof_sample
+  |8:
+  |  movzx ecx, cl
+  |  shl ecx, 24
+  |  pop r8; pop rdx
+  |  jmp ->vm_tnew_slow
+  |
+  |// Shared register-preserving slab allocator for IR_TNEW(asize==0, hbits 4..6).
+  |// Input: ecx = hbits | (node_cls << 8) | (nsz << 16), DISPATCH.
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |->vm_tnew_hash_fast:
+  |  endbr
+  |  push rdx
+  |  push r8
+  |  push r9
+  |  // Pop GCtab (64B, slab class 6)
+  |  lea rdx, [DISPATCH+DISPATCH_GL(sj_slab.bins[6])]
+  |  mov rax, [rdx]
+  |  test rax, rax
+  |  jz >1
+  |  mov r8, [rax]
+  |  mov [rdx], r8
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  lea r8, [rax+#TAB]
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], r8
+  |2:
+  |  // Pop Node[1<<hbits] from bins[node_cls]
+  |  movzx edx, ch
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov r8, [rdx]
+  |  test r8, r8
+  |  jz >3
+  |  mov r9, [r8]
+  |  mov [rdx], r9
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  mov r9d, ecx
+  |  shr r9d, 16			// r9 = nsz
+  |  jmp >4
+  |3:
+  |  mov r8, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp r8, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >9
+  |  mov r9d, ecx
+  |  shr r9d, 16			// r9 = nsz
+  |  add r9, r8
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], r9
+  |  sub r9, r8				// restore r9 = nsz
+  |4:
+  |  lea rdx, [r9+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], rdx
+  |  mov rdx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rdx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx edx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and edx, LJ_GC_WHITES
+  |  or edx, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, edx	// also sets colo = 0
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->array, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov TAB:rax->node, r8
+  |  mov dword TAB:rax->asize, 0
+  |  mov edx, 1
+  |  shl edx, cl
+  |  sub edx, 1
+  |  mov dword TAB:rax->hmask, edx
+  |  lea rdx, [r8+r9]
+  |  mov TAB:rax->freetop, rdx
+  |  // Clear Node[0..hsize-1]
+  |  mov rcx, r8
+  |5:
+  |  mov qword NODE:rcx->val, LJ_TNIL
+  |  mov qword NODE:rcx->key, LJ_TNIL
+  |  mov qword NODE:rcx->next, 0
+  |  add rcx, #NODE
+  |  cmp rcx, rdx
+  |  jb <5
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >6
+  |  pop r9; pop r8; pop rdx
+  |  ret
+  |6:
+  |  lea rcx, [r9+#TAB]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >7
+  |  pop r9; pop r8; pop rdx
+  |  ret
+  |7:
+  |  pop r9; pop r8; pop rdx
+  |  jmp ->vm_slab_prof_sample
+  |9:  // Rollback GCtab in rax to bins[6]
+  |  mov rdx, [DISPATCH+DISPATCH_GL(sj_slab.bins[6].freelist)]
+  |  mov [rax], rdx
+  |  mov [DISPATCH+DISPATCH_GL(sj_slab.bins[6].freelist)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(sj_slab.bins[6].free_cnt)], 1
+  |8:
+  |  movzx ecx, cl
+  |  shl ecx, 24
+  |  pop r9; pop r8; pop rdx
+  |  jmp ->vm_tnew_slow
+  |
+  |// Shared register-preserving slab allocator for IR_TNEW(asize 1..16, hbits 1..6).
+  |// Input: ecx = asize | (hbits<<5) | (tab_cls<<8) | (node_cls<<12) | ((tab_slot_sz>>3)<<17) | ((nsz>>4)<<22).
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |->vm_tnew_mixed_fast:
+  |  endbr
+  |  push rdx
+  |  push r8
+  |  push r9
+  |  push r10
+  |  mov r10d, ecx
+  |  // Pop GCtab+array from bins[tab_cls]
+  |  mov edx, r10d
+  |  shr edx, 8
+  |  and edx, 0xf
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [rdx]
+  |  test rax, rax
+  |  jz >1
+  |  mov r8, [rax]
+  |  mov [rdx], r8
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  mov r8d, r10d
+  |  shr r8d, 17
+  |  and r8d, 0x1f
+  |  shl r8d, 3
+  |  add r8, rax
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], r8
+  |2:
+  |  // Pop Node[1<<hbits] from bins[node_cls]
+  |  mov edx, r10d
+  |  shr edx, 12
+  |  and edx, 0x1f
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov r9d, r10d
+  |  shr r9d, 22
+  |  shl r9d, 4			// r9 = nsz
+  |  mov r8, [rdx]
+  |  test r8, r8
+  |  jz >3
+  |  mov rcx, [r8]
+  |  mov [rdx], rcx
+  |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >4
+  |3:
+  |  mov r8, [rdx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp r8, [rdx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >9
+  |  lea rcx, [r8+r9]
+  |  mov [rdx+(int)offsetof(SJSlabBin, bump)], rcx
+  |4:
+  |  mov ecx, r10d
+  |  and ecx, 0x1f			// rcx = asize (1..16)
+  |  lea rdx, [rcx*8+#TAB]
+  |  add rdx, r9			// rdx = tsz + nsz
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], rdx
+  |  mov rdx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rdx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx edx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and edx, LJ_GC_WHITES
+  |  or edx, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, edx
+  |  mov byte TAB:rax->colo, cl
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov dword TAB:rax->asize, ecx
+  |  lea rdx, [rax+#TAB]
+  |  mov TAB:rax->array, rdx
+  |5:
+  |  mov qword [rdx+rcx*8-8], LJ_TNIL
+  |  sub ecx, 1
+  |  jnz <5
+  |  mov ecx, r10d
+  |  shr ecx, 5
+  |  and ecx, 7			// cl = hbits (1..6)
+  |  mov edx, 1
+  |  shl edx, cl
+  |  sub edx, 1
+  |  mov dword TAB:rax->hmask, edx
+  |  mov TAB:rax->node, r8
+  |  lea rdx, [r8+r9]
+  |  mov TAB:rax->freetop, rdx
+  |  mov rcx, r8
+  |6:
+  |  mov qword NODE:rcx->val, LJ_TNIL
+  |  mov qword NODE:rcx->key, LJ_TNIL
+  |  mov qword NODE:rcx->next, 0
+  |  add rcx, #NODE
+  |  cmp rcx, rdx
+  |  jb <6
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >7
+  |  pop r10; pop r9; pop r8; pop rdx
+  |  ret
+  |7:
+  |  mov ecx, r10d
+  |  and ecx, 0x1f
+  |  lea rcx, [rcx*8+#TAB]
+  |  add rcx, r9
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >1
+  |  pop r10; pop r9; pop r8; pop rdx
+  |  ret
+  |1:
+  |  pop r10; pop r9; pop r8; pop rdx
+  |  jmp ->vm_slab_prof_sample
+  |9:  // Rollback GCtab+array in rax to bins[tab_cls]
+  |  mov edx, r10d
+  |  shr edx, 8
+  |  and edx, 0xf
+  |  shl edx, 5
+  |  lea rdx, [DISPATCH+rdx+DISPATCH_GL(sj_slab.bins)]
+  |  mov rcx, [rdx]
+  |  mov [rax], rcx
+  |  mov [rdx], rax
+  |  add dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |8:
+  |  mov ecx, r10d
+  |  shr ecx, 5
+  |  and ecx, 7
+  |  shl ecx, 24
+  |  and r10d, 0x1f
+  |  or ecx, r10d			// ahsize = asize | (hbits << 24)
+  |  pop r10; pop r9; pop r8; pop rdx
+  |  jmp ->vm_tnew_slow
+  |
+  |// Zero-XMM-clobber slow trampoline for JIT slab IR_TDUP.
+  |// Input: rcx = const GCtab *kt, DISPATCH.
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, rdx, flags.
+  |->vm_tdup_slow:
+  |  endbr
+  |.if X64WIN
+  |  // Entry: rsp % 16 == 8. Push 4 caller-saved GPRs (32B) -> rsp % 16 == 8; sub 88B -> 0.
+  |  push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG2, rcx			// rdx = kt (before CARG1=rcx!).
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_dup_slab_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |.else
+  |  // Entry: rsp % 16 == 8. Push 6 caller-saved GPRs (48B) -> rsp % 16 == 8; sub 136B -> 0.
+  |  push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2, rcx			// rsi = kt.
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_dup_slab_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi
+  |  ret
+  |.endif
+  |
+  |// Shared register-preserving slab allocator for IR_TDUP(asize<=16, hmask==0).
+  |// Input: rcx = const GCtab *kt, edx = asize | (cls << 8) | (slot_sz << 16).
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, rdx, flags.
+  |->vm_tdup_arr_fast:
+  |  endbr
+  |  push r8
+  |  push r9
+  |  mov r8d, edx
+  |  shr r8d, 8
+  |  and r8d, 0xff
+  |  shl r8d, 5
+  |  lea r8, [DISPATCH+r8+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [r8]
+  |  test rax, rax
+  |  jz >1
+  |  mov r9, [rax]
+  |  mov [r8], r9
+  |  sub dword [r8+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [r8+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [r8+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  mov r9d, edx
+  |  shr r9d, 16
+  |  add r9, rax
+  |  mov [r8+(int)offsetof(SJSlabBin, bump)], r9
+  |2:
+  |  movzx edx, dl			// rdx = asize (0..16)
+  |  mov r8, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, r8
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  lea r9, [rdx*8+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], r9
+  |  movzx r8d, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and r8d, LJ_GC_WHITES
+  |  or r8d, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, r8d
+  |  mov byte TAB:rax->colo, dl
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov qword TAB:rax->asize, rdx	// asize = edx, hmask = 0
+  |  lea r8, [DISPATCH+DISPATCH_GL(nilnode)]
+  |  mov TAB:rax->node, r8
+  |  mov TAB:rax->freetop, r8
+  |  test edx, edx
+  |  jz >4
+  |  lea r8, [rax+#TAB]
+  |  mov TAB:rax->array, r8
+  |  mov rcx, TAB:rcx->array		// karray
+  |3:
+  |  mov r9, [rcx+rdx*8-8]
+  |  mov [r8+rdx*8-8], r9
+  |  sub edx, 1
+  |  jnz <3
+  |  jmp >5
+  |4:
+  |  mov qword TAB:rax->array, 0
+  |5:
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >6
+  |  pop r9; pop r8
+  |  ret
+  |6:
+  |  mov edx, TAB:rax->asize
+  |  lea rcx, [rdx*8+#TAB]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >7
+  |  pop r9; pop r8
+  |  ret
+  |7:
+  |  pop r9; pop r8
+  |  jmp ->vm_slab_prof_sample
+  |8:
+  |  pop r9; pop r8
+  |  jmp ->vm_tdup_slow
+  |
+  |// Shared register-preserving slab allocator for IR_TDUP(asize==0, hmask 1,3,7).
+  |// Single colocated GCtab + Node[1<<hbits] block (112/160/256B, colo = 0x40|hbits).
+  |// Input: rcx = const GCtab *kt, edx = hbits | (total_cls << 8) | (nsz << 16).
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, rdx, flags.
+  |->vm_tdup_hcolo_fast:
+  |  endbr
+  |  push r8
+  |  push r9
+  |  push r10
+  |  push r11
+  |  mov r10d, edx
+  |  shr r10d, 8
+  |  and r10d, 0xff
+  |  shl r10d, 5
+  |  lea r10, [DISPATCH+r10+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [r10]
+  |  test rax, rax
+  |  jz >1
+  |  mov r9, [rax]
+  |  mov [r10], r9
+  |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  mov r9d, edx
+  |  shr r9d, 16			// r9 = nsz (48, 96, 192)
+  |  jmp >2
+  |1:
+  |  mov rax, [r10+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [r10+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  mov r9d, edx
+  |  shr r9d, 16			// r9 = nsz
+  |  lea r8, [rax+r9+#TAB]
+  |  mov [r10+(int)offsetof(SJSlabBin, bump)], r8
+  |2:
+  |  // Init GCtab header (rax=t, rcx=kt, r9=nsz, dl=hbits)
+  |  lea r8, [rax+#TAB]		// r8 = colocated dst_node
+  |  lea r10, [r9+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], r10
+  |  mov r10, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, r10
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx r10d, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and r10d, LJ_GC_WHITES
+  |  or r10d, ((uint32_t)(uint8_t)(~LJ_TTAB) << 8)	// nomm = 0, colo = 0
+  |  mov dword TAB:rax->marked, r10d
+  |  movzx r10d, dl
+  |  or r10d, SJ_TAB_COLO_HASH
+  |  mov byte TAB:rax->colo, r10b
+  |  mov edx, dword TAB:rcx->sj_fb_slot
+  |  mov dword TAB:rax->sj_fb_slot, edx
+  |  mov qword TAB:rax->array, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov TAB:rax->node, r8
+  |  mov dword TAB:rax->asize, 0
+  |  mov edx, TAB:rcx->hmask
+  |  mov dword TAB:rax->hmask, edx
+  |  mov r10, TAB:rcx->node		// src_node
+  |  mov r11, r8
+  |  sub r11, r10			// r11 = dst_node - src_node
+  |  mov rdx, TAB:rcx->freetop
+  |  add rdx, r11
+  |  mov TAB:rax->freetop, rdx
+  |  // Copy Node[0..hmask] with LJ_TTAB->LJ_TNIL & next relocation
+  |  mov rcx, r8			// dst cursor
+  |  lea rdx, [r8+r9]			// dst end
+  |5:
+  |  mov r8, NODE:r10->val
+  |  mov r9, r8
+  |  sar r9, 47
+  |  cmp r9d, LJ_TTAB
+  |  jne >6
+  |  mov r8, LJ_TNIL
+  |6:
+  |  mov NODE:rcx->val, r8
+  |  mov r8, NODE:r10->key
+  |  mov NODE:rcx->key, r8
+  |  mov r8, NODE:r10->next
+  |  test r8, r8
+  |  jz >7
+  |  add r8, r11
+  |7:
+  |  mov NODE:rcx->next, r8
+  |  add r10, #NODE
+  |  add rcx, #NODE
+  |  cmp rcx, rdx
+  |  jb <5
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >3
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |3:
+  |  mov edx, TAB:rax->hmask
+  |  add edx, 1
+  |  lea rcx, [rdx+rdx*2]
+  |  lea rcx, [rcx*8+#TAB]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >4
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |4:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  jmp ->vm_slab_prof_sample
+  |8:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  jmp ->vm_tdup_slow
+  |
+  |// Shared register-preserving slab allocator for IR_TDUP(asize==0, hmask 15..63).
+  |// Input: rcx = const GCtab *kt, edx = hbits | (node_cls << 8) | (nsz << 16).
+  |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, rdx, flags.
+  |->vm_tdup_hash_fast:
+  |  endbr
+  |  push r8
+  |  push r9
+  |  push r10
+  |  push r11
+  |  // Pop GCtab (64B, slab class 6)
+  |  lea r8, [DISPATCH+DISPATCH_GL(sj_slab.bins[6])]
+  |  mov rax, [r8]
+  |  test rax, rax
+  |  jz >1
+  |  mov r9, [rax]
+  |  mov [r8], r9
+  |  sub dword [r8+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [r8+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [r8+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  lea r9, [rax+#TAB]
+  |  mov [r8+(int)offsetof(SJSlabBin, bump)], r9
+  |2:
+  |  // Pop Node[hsize] from bins[node_cls]
+  |  mov r10d, edx
+  |  shr r10d, 8
+  |  and r10d, 0xff
+  |  shl r10d, 5
+  |  lea r10, [DISPATCH+r10+DISPATCH_GL(sj_slab.bins)]
+  |  mov r8, [r10]
+  |  test r8, r8
+  |  jz >3
+  |  mov r9, [r8]
+  |  mov [r10], r9
+  |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  mov r9d, edx
+  |  shr r9d, 16			// r9 = nsz
+  |  jmp >4
+  |3:
+  |  mov r8, [r10+(int)offsetof(SJSlabBin, bump)]
+  |  cmp r8, [r10+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >9
+  |  mov r9d, edx
+  |  shr r9d, 16			// r9 = nsz
+  |  add r9, r8
+  |  mov [r10+(int)offsetof(SJSlabBin, bump)], r9
+  |  sub r9, r8				// restore r9 = nsz
+  |4:
+  |  // Init GCtab header (rax=t, rcx=kt, r8=dst_node, r9=nsz)
+  |  lea r10, [r9+#TAB]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], r10
+  |  mov r10, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, r10
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx r10d, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and r10d, LJ_GC_WHITES
+  |  or r10d, ((uint32_t)(uint8_t)(~LJ_TTAB) << 8)	// nomm = 0, colo = 0
+  |  mov dword TAB:rax->marked, r10d
+  |  mov edx, dword TAB:rcx->sj_fb_slot
+  |  mov dword TAB:rax->sj_fb_slot, edx
+  |  mov qword TAB:rax->array, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov TAB:rax->node, r8
+  |  mov dword TAB:rax->asize, 0
+  |  mov edx, TAB:rcx->hmask
+  |  mov dword TAB:rax->hmask, edx
+  |  mov r10, TAB:rcx->node		// src_node
+  |  mov r11, r8
+  |  sub r11, r10			// r11 = dst_node - src_node
+  |  mov rdx, TAB:rcx->freetop
+  |  add rdx, r11
+  |  mov TAB:rax->freetop, rdx
+  |  // Copy Node[0..hmask] with LJ_TTAB->LJ_TNIL & next relocation
+  |  mov rcx, r8			// dst cursor
+  |  lea rdx, [r8+r9]			// dst end
+  |5:
+  |  mov r8, NODE:r10->val
+  |  mov r9, r8
+  |  sar r9, 47
+  |  cmp r9d, LJ_TTAB
+  |  jne >6
+  |  mov r8, LJ_TNIL
+  |6:
+  |  mov NODE:rcx->val, r8
+  |  mov r8, NODE:r10->key
+  |  mov NODE:rcx->key, r8
+  |  mov r8, NODE:r10->next
+  |  test r8, r8
+  |  jz >7
+  |  add r8, r11
+  |7:
+  |  mov NODE:rcx->next, r8
+  |  add r10, #NODE
+  |  add rcx, #NODE
+  |  cmp rcx, rdx
+  |  jb <5
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >1
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |1:
+  |  mov edx, TAB:rax->hmask
+  |  add edx, 1
+  |  lea rcx, [rdx+rdx*2]
+  |  lea rcx, [rcx*8+#TAB]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >2
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |2:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  jmp ->vm_slab_prof_sample
+  |9:  // Rollback GCtab in rax to bins[6]
+  |  mov r10, [DISPATCH+DISPATCH_GL(sj_slab.bins[6].freelist)]
+  |  mov [rax], r10
+  |  mov [DISPATCH+DISPATCH_GL(sj_slab.bins[6].freelist)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(sj_slab.bins[6].free_cnt)], 1
+  |8:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  jmp ->vm_tdup_slow
+  |
+  |// Shared register-preserving fast path for IR_NEWREF with const string key.
+  |// Input: rcx = GCtab *t, rdx = GCstr *kstr, DISPATCH.
+  |// Output: rax = TValue * (&mp->val, or NULL -> side exit to interpreter).
+  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL XMMs.
+  |->vm_newref_str_fast:
+  |  endbr
+  |  test byte TAB:rcx->marked, LJ_GC_BLACK
+  |  jnz ->vm_newref_str_slow
+  |  mov eax, TAB:rcx->hmask
+  |  test eax, eax
+  |  jz ->vm_newref_str_slow
+  |  push r8
+  |  mov r8, [DISPATCH+DISPATCH_GL(registrytv)]
+  |  shl r8, 17
+  |  shr r8, 17
+  |  cmp r8, rcx
+  |  je >9
+  |  and eax, STR:rdx->sid
+  |  lea rax, [rax+rax*2]
+  |  shl rax, 3
+  |  add rax, TAB:rcx->node
+  |  cmp qword NODE:rax->val, LJ_TNIL
+  |  jne >1
+  |  cmp qword NODE:rax->key, LJ_TNIL
+  |  jne >9
+  |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
+  |  or rdx, r8
+  |  mov NODE:rax->key, rdx
+  |  pop r8
+  |  ret
+  |1:
+  |  // Occupied mainpos (mp->val != nil): check non-evicting string hash collision.
+  |  push r9
+  |  mov r8, NODE:rax->key
+  |  mov r9, r8
+  |  sar r9, 47
+  |  cmp r9d, LJ_TSTR
+  |  jne >8
+  |  shl r8, 17
+  |  shr r8, 17
+  |  mov r9d, STR:r8->sid
+  |  xor r9d, STR:rdx->sid
+  |  test r9d, dword TAB:rcx->hmask
+  |  jnz >8
+  |  // Same mainpos (true hash collision): chain-insert at empty freenode, no Brent move.
+  |  mov r8, TAB:rcx->freetop
+  |  mov r9, TAB:rcx->node
+  |2:
+  |  cmp r8, r9
+  |  jbe >8
+  |  sub r8, #NODE
+  |  cmp qword NODE:r8->key, LJ_TNIL
+  |  jne <2
+  |  mov TAB:rcx->freetop, r8
+  |  mov r9, NODE:rax->next
+  |  mov NODE:r8->next, r9
+  |  mov NODE:rax->next, r8
+  |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
+  |  or rdx, r9
+  |  mov NODE:r8->key, rdx
+  |  mov rax, r8
+  |  pop r9
+  |  pop r8
+  |  ret
+  |8:
+  |  pop r9
+  |9:
+  |  pop r8
+  |->vm_newref_str_slow:
+  |.if X64WIN
+  |  // Entry: rsp % 16 == 8. Push 4 GPRs (32B) -> rsp % 16 == 8; sub 88B -> 0.
+  |  push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG3, rdx			// r8 = kstr
+  |  mov CARG2, rcx			// rdx = t
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_newkey_str_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |.else
+  |  // Entry: rsp % 16 == 8. Push 6 GPRs (48B) -> rsp % 16 == 8; sub 136B -> 0.
+  |  push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  // rdx is already CARG3 = kstr!
+  |  mov CARG2, rcx			// rsi = t
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_newkey_str_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi
   |  ret
   |.endif
 #endif

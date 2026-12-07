@@ -501,6 +501,9 @@ typedef uint32_t TRef;
 #define TREF_FRAME		0x00010000
 #define TREF_CONT		0x00020000
 #define TREF_KEYINDEX		0x00100000
+#ifdef STARVEJIT
+#define TREF_NONNIL_TMP		0x00040000  /* Dead-temp non-nil sentinel (e.g. next(t)==nil). */
+#endif
 
 #define TREF(ref, t)		((TRef)((ref) + ((t)<<24)))
 

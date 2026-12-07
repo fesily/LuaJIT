@@ -199,6 +199,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_vm_next,		2,  FL, PTR, 0) \
   _(ANY,	lj_tab_len,		1,  FL, INT, 0) \
   _(ANY,	lj_tab_len_hint,	2,  FL, INT, 0) \
+  _(STARVEJIT,	lj_tab_isempty,		1,  FL, INT, 0) \
   _(ANY,	lj_gc_step_jit,		2,  FS, NIL, CCI_L) \
   _(ANY,	lj_gc_barrieruv,	2,  FS, NIL, 0) \
   _(STARVEJIT,	sj_func_newL_imm,	3,   A, FUNC, CCI_L|CCI_T) \

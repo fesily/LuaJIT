@@ -662,6 +662,16 @@ static size_t sj_gc_obj_size(GCobj *o)
   int gct = o->gch.gct;
   if (gct == ~LJ_TTAB) {
     GCtab *t = gco2tab(o);
+#if LJ_GC64
+    if (t->colo & SJ_TAB_COLO_HASH) {
+      size_t sz = sizetabcolohash((uint32_t)t->colo & 0x3fu);
+      if (t->asize > 0)
+        sz += (size_t)t->asize * sizeof(TValue);
+      if (t->hmask > 0 && t->colo < 0)
+        sz += (size_t)(t->hmask + 1u) * sizeof(Node);
+      return sz;
+    }
+#endif
     size_t sz = (LJ_MAX_COLOSIZE != 0 && t->colo)
                   ? sizetabcolo((uint32_t)t->colo & 0x7fu) : sizeof(GCtab);
     if (t->asize > 0 && (LJ_MAX_COLOSIZE == 0 || t->colo <= 0))

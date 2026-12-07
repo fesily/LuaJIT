@@ -70,7 +70,9 @@ LJ_FUNC GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl
 LJ_FUNC GCtab *lj_tab_tnew_fb_hint(global_State *g, GCfunc *fn, const BCIns *pc,
 				   uint32_t *asize, uint32_t *hbits);
 #if defined(SJ_USE_SLAB) && LJ_TARGET_X64
-LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t asize);
+LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t ahsize);
+LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt);
+LJ_FUNCA TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key);
 #endif
 #endif
 #endif
@@ -114,6 +116,9 @@ LJ_FUNC TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key);
 
 LJ_FUNC uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key);
 LJ_FUNCA int lj_tab_next(GCtab *t, cTValue *key, TValue *o);
+#ifdef STARVEJIT
+LJ_FUNC int32_t LJ_FASTCALL lj_tab_isempty(GCtab *t);
+#endif
 LJ_FUNCA MSize LJ_FASTCALL lj_tab_len(GCtab *t);
 #if LJ_HASJIT
 LJ_FUNC MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint);

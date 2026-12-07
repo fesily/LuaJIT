@@ -92,6 +92,35 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
   global_State *g = G(L);
   if (LJ_LIKELY(!g->sj_prof_alloc_on && asize <= LJ_MAX_COLOSIZE &&
                 hbits <= SJ_TNEW_FB_MAX_HBITS)) {
+    if (asize == 0 && hbits >= 1u && hbits <= SJ_TAB_COLO_HASH_MAX) {
+      uint32_t hsize = 1u << hbits;
+      GCSize totalsz = (GCSize)sizetabcolohash(hbits);
+      Node *node;
+      t = (GCtab *)sj_slab_alloc_fast(g, totalsz);
+      if (LJ_UNLIKELY(t == NULL))
+        lj_err_mem(L);
+      lj_assertG(checkptrGC(t),
+                 "allocated memory address %p outside required range", t);
+      g->gc.total += totalsz;
+      setgcrefr(t->nextgc, g->gc.root);
+      setgcref(g->gc.root, obj2gco(t));
+      g->gcgen.young_objs++;
+      newwhite(g, t);
+      t->gct = ~LJ_TTAB;
+      t->nomm = SJ_TAB_NOMM_INIT;
+      t->colo = (int8_t)(SJ_TAB_COLO_HASH | hbits);
+      t->sj_fb_slot = 0;
+      t->sj_fb_gen = 0;
+      t->sj_fb_voted = 0;
+      setmref(t->array, NULL);
+      setgcrefnull(t->metatable);
+      t->asize = 0;
+      t->hmask = hsize - 1u;
+      node = (Node *)((char *)t + sizeof(GCtab));
+      setmref(t->node, node);
+      setfreetop(t, node, &node[hsize]);
+      return t;
+    }
     GCSize tsz = (LJ_MAX_COLOSIZE != 0 && asize > 0)
                    ? sizetabcolo(asize)
                    : (GCSize)sizeof(GCtab);
@@ -147,6 +176,29 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       setmref(t->freetop, nilnode);
       return t;
     }
+  }
+#endif
+  /* First try to colocate small hash-only tables (hbits 1..3 -> 112/160/256B). */
+#if defined(STARVEJIT) && LJ_GC64
+  if (asize == 0 && hbits >= 1u && hbits <= SJ_TAB_COLO_HASH_MAX) {
+    uint32_t hsize = 1u << hbits;
+    Node *node;
+    lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
+    t = (GCtab *)lj_mem_newgco_t(L, (GCSize)sizetabcolohash(hbits), SJ_PROF_ALLOC_TAB);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = (int8_t)(SJ_TAB_COLO_HASH | hbits);
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    setmref(t->array, NULL);
+    setgcrefnull(t->metatable);
+    t->asize = 0;
+    t->hmask = hsize - 1u;
+    node = (Node *)((char *)t + sizeof(GCtab));
+    setmref(t->node, node);
+    setfreetop(t, node, &node[hsize]);
+    return t;
   }
 #endif
   /* First try to colocate the array part. */
@@ -241,29 +293,47 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
   Node *node;
   uint32_t i, nchains;
   size_t node_sz = (size_t)ptpl->hsize * sizeof(Node);
+  int colo_hash = (ptpl->hbits >= 1u && ptpl->hbits <= SJ_TAB_COLO_HASH_MAX);
 #ifdef SJ_USE_SLAB
   if (LJ_LIKELY(!g->sj_prof_alloc_on)) {
-    t = (GCtab *)sj_slab_alloc_fast(g, (GCSize)sizeof(GCtab));
-    if (LJ_UNLIKELY(t == NULL))
-      lj_err_mem(L);
-    lj_assertG(checkptrGC(t),
-               "allocated memory address %p outside required range", t);
-    node = (Node *)sj_slab_alloc_fast(g, (GCSize)node_sz);
-    if (LJ_UNLIKELY(node == NULL)) {
-      sj_slab_free_raw(g, t, (GCSize)sizeof(GCtab));
-      lj_err_mem(L);
+    if (colo_hash) {
+      GCSize totalsz = (GCSize)(sizeof(GCtab) + node_sz);
+      t = (GCtab *)sj_slab_alloc_fast(g, totalsz);
+      if (LJ_UNLIKELY(t == NULL))
+        lj_err_mem(L);
+      lj_assertG(checkptrGC(t),
+                 "allocated memory address %p outside required range", t);
+      node = (Node *)((char *)t + sizeof(GCtab));
+      g->gc.total += totalsz;
+    } else {
+      t = (GCtab *)sj_slab_alloc_fast(g, (GCSize)sizeof(GCtab));
+      if (LJ_UNLIKELY(t == NULL))
+        lj_err_mem(L);
+      lj_assertG(checkptrGC(t),
+                 "allocated memory address %p outside required range", t);
+      node = (Node *)sj_slab_alloc_fast(g, (GCSize)node_sz);
+      if (LJ_UNLIKELY(node == NULL)) {
+        sj_slab_free_raw(g, t, (GCSize)sizeof(GCtab));
+        lj_err_mem(L);
+      }
+      g->gc.total += (GCSize)sizeof(GCtab) + (GCSize)node_sz;
     }
-    g->gc.total += (GCSize)sizeof(GCtab) + (GCSize)node_sz;
     setgcrefr(t->nextgc, g->gc.root);
     setgcref(g->gc.root, obj2gco(t));
     g->gcgen.young_objs++;
     newwhite(g, t);
     t->gct = ~LJ_TTAB;
     t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
-    t->colo = 0;
-    t->sj_fb_slot = 0;
-    t->sj_fb_gen = 0;
-    t->sj_fb_voted = 0;
+    t->colo = colo_hash ? (int8_t)(SJ_TAB_COLO_HASH | ptpl->hbits) : 0;
+    if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
+      t->sj_fb_slot = ptpl->fb_slot;
+      t->sj_fb_gen = ptpl->fb_gen;
+      t->sj_fb_voted = 0;
+    } else {
+      t->sj_fb_slot = 0;
+      t->sj_fb_gen = 0;
+      t->sj_fb_voted = 0;
+    }
     setmref(t->array, NULL);
     setgcrefnull(t->metatable);
     t->asize = 0;
@@ -273,24 +343,53 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
   } else
 #endif
   {
-    Node *nilnode = &g->nilnode;
-    t = lj_mem_newobj_t(L, GCtab, SJ_PROF_ALLOC_TAB);
-    t->gct = ~LJ_TTAB;
-    t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
-    t->colo = 0;
-    t->sj_fb_slot = 0;
-    t->sj_fb_gen = 0;
-    t->sj_fb_voted = 0;
-    setmref(t->array, NULL);
-    setgcrefnull(t->metatable);
-    t->asize = 0;
-    t->hmask = 0;
-    setmref(t->node, nilnode);
-    setmref(t->freetop, nilnode);
-    node = lj_mem_newvec_t(L, ptpl->hsize, Node, SJ_PROF_ALLOC_TAB_DATA);
-    setmref(t->node, node);
-    t->hmask = (uint32_t)ptpl->hsize - 1u;
-    setfreetop(t, node, &node[ptpl->freetop_i]);
+    if (colo_hash) {
+      t = (GCtab *)lj_mem_newgco_t(L, (GCSize)(sizeof(GCtab) + node_sz), SJ_PROF_ALLOC_TAB);
+      node = (Node *)((char *)t + sizeof(GCtab));
+      t->gct = ~LJ_TTAB;
+      t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
+      t->colo = (int8_t)(SJ_TAB_COLO_HASH | ptpl->hbits);
+      if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
+        t->sj_fb_slot = ptpl->fb_slot;
+        t->sj_fb_gen = ptpl->fb_gen;
+        t->sj_fb_voted = 0;
+      } else {
+        t->sj_fb_slot = 0;
+        t->sj_fb_gen = 0;
+        t->sj_fb_voted = 0;
+      }
+      setmref(t->array, NULL);
+      setgcrefnull(t->metatable);
+      t->asize = 0;
+      setmref(t->node, node);
+      t->hmask = (uint32_t)ptpl->hsize - 1u;
+      setfreetop(t, node, &node[ptpl->freetop_i]);
+    } else {
+      Node *nilnode = &g->nilnode;
+      t = lj_mem_newobj_t(L, GCtab, SJ_PROF_ALLOC_TAB);
+      t->gct = ~LJ_TTAB;
+      t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
+      t->colo = 0;
+      if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
+        t->sj_fb_slot = ptpl->fb_slot;
+        t->sj_fb_gen = ptpl->fb_gen;
+        t->sj_fb_voted = 0;
+      } else {
+        t->sj_fb_slot = 0;
+        t->sj_fb_gen = 0;
+        t->sj_fb_voted = 0;
+      }
+      setmref(t->array, NULL);
+      setgcrefnull(t->metatable);
+      t->asize = 0;
+      t->hmask = 0;
+      setmref(t->node, nilnode);
+      setmref(t->freetop, nilnode);
+      node = lj_mem_newvec_t(L, ptpl->hsize, Node, SJ_PROF_ALLOC_TAB_DATA);
+      setmref(t->node, node);
+      t->hmask = (uint32_t)ptpl->hsize - 1u;
+      setfreetop(t, node, &node[ptpl->freetop_i]);
+    }
   }
   memcpy(node, ptpl->raw_nodes, node_sz);
   nchains = ptpl->nchains;
@@ -342,7 +441,7 @@ static int sj_tpl_alloc_probe(global_State *g)
 }
 
 static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
-                         GCstr **keys, uint32_t nkeys)
+                         uint32_t fb_slot_idx, GCstr **keys, uint32_t nkeys)
 {
   uint32_t hbits = fb->hbits;
   uint32_t hsize = 1u << hbits;
@@ -430,7 +529,8 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   ptpl->hbits = (uint8_t)hbits;
   ptpl->nchains = nchains;
   ptpl->nomm_safe = nomm_safe;
-  ptpl->pad = 0;
+  ptpl->fb_gen = fb->gen;
+  ptpl->fb_slot = (hbits < SJ_TNEW_FB_MAX_HBITS) ? (uint16_t)(fb_slot_idx + 1u) : 0;
   if (nchains > 0) {
     memcpy(ptpl->chain_src, csrc, nchains);
     memcpy(ptpl->chain_dst, cdst, nchains);
@@ -591,7 +691,7 @@ GCtab *lj_tab_new_fb(lua_State *L, const BCIns *pc)
               }
             }
             if (!bad && ncommon >= 1u && ncommon <= (1u << fb->hbits)) {
-              sj_tpl_build(L, g, fb, k_common, ncommon);
+              sj_tpl_build(L, g, fb, slot, k_common, ncommon);
               fb->probe_idx = 0;
               sj_tpl_release_probe(g, pidx);
               if (fb->tpl_state == 3u && fb->tpl_id >= 1u)
@@ -729,20 +829,85 @@ GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize)
 }
 
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-/* Non-throwing slow path for JIT-inlined IR_TNEW (hbits == 0, asize <= 16).
+/* Non-throwing slow path for JIT slab IR_TNEW (hbits == 0 && asize <= 16,
+** OR asize == 0 && hbits in 1..SJ_TNEW_FB_MAX_HBITS).
 ** Returns NULL on OOM so JIT mcode exits cleanly to the interpreter.
 */
-GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t asize)
+GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t ahsize)
 {
   global_State *g = G(L);
-  GCSize size = asize > 0 ? sizetabcolo(asize) : (GCSize)sizeof(GCtab);
-  GCtab *t = (GCtab *)sj_slab_alloc_nothrow(g, size);
+  uint32_t asize = ahsize & 0xffffffu;
+  uint32_t hbits = ahsize >> 24;
+  if (asize == 0 && hbits >= 1u && hbits <= SJ_TAB_COLO_HASH_MAX) {
+    uint32_t hsize = 1u << hbits;
+    GCSize totalsz = (GCSize)sizetabcolohash(hbits);
+    GCtab *t = (GCtab *)sj_slab_alloc_nothrow(g, totalsz);
+    Node *node;
+    if (LJ_UNLIKELY(t == NULL))
+      return NULL;
+    lj_assertG(checkptrGC(t),
+               "allocated memory address %p outside required range", t);
+    g->gc.total += totalsz;
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = (int8_t)(SJ_TAB_COLO_HASH | hbits);
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    setmref(t->array, NULL);
+    setgcrefnull(t->metatable);
+    t->asize = 0;
+    t->hmask = hsize - 1u;
+    node = (Node *)((char *)t + sizeof(GCtab));
+    setmref(t->node, node);
+    setfreetop(t, node, &node[hsize]);
+    clearhpart(t);
+    sj_prof_on_alloc(L, (size_t)totalsz, SJ_PROF_ALLOC_TAB);
+    return t;
+  }
+  {
+  GCSize tsz = asize > 0 ? sizetabcolo(asize) : (GCSize)sizeof(GCtab);
+  GCtab *t = (GCtab *)sj_slab_alloc_nothrow(g, tsz);
   Node *nilnode;
   if (LJ_UNLIKELY(t == NULL))
     return NULL;
   lj_assertG(checkptrGC(t),
              "allocated memory address %p outside required range", t);
-  g->gc.total += size;
+  if (hbits > 0) {
+    uint32_t hsize = 1u << hbits;
+    GCSize nsz = (GCSize)hsize * (GCSize)sizeof(Node);
+    Node *node = (Node *)sj_slab_alloc_nothrow(g, nsz);
+    if (LJ_UNLIKELY(node == NULL)) {
+      sj_slab_free_raw(g, t, tsz);
+      return NULL;
+    }
+    g->gc.total += tsz + nsz;
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = (int8_t)asize;
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    setmref(t->array, asize > 0 ? (TValue *)((char *)t + sizeof(GCtab)) : NULL);
+    setgcrefnull(t->metatable);
+    t->asize = asize;
+    t->hmask = hsize - 1u;
+    setmref(t->node, node);
+    setfreetop(t, node, &node[hsize]);
+    if (asize > 0) clearapart(t);
+    clearhpart(t);
+    sj_prof_on_alloc(L, (size_t)(tsz + nsz), SJ_PROF_ALLOC_TAB);
+    return t;
+  }
+  g->gc.total += tsz;
   setgcrefr(t->nextgc, g->gc.root);
   setgcref(g->gc.root, obj2gco(t));
   g->gcgen.young_objs++;
@@ -762,8 +927,117 @@ GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t asize)
   setmref(t->freetop, nilnode);
   if (asize > 0)
     clearapart(t);
-  sj_prof_on_alloc(L, (size_t)size, SJ_PROF_ALLOC_TAB);
+  sj_prof_on_alloc(L, (size_t)tsz, SJ_PROF_ALLOC_TAB);
   return t;
+  }
+}
+
+/* Non-throwing slow path for JIT slab IR_TDUP (small array-only or hash-only
+** templates fitting in slab classes). Returns NULL on OOM for clean side exit.
+*/
+GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt)
+{
+  global_State *g = G(L);
+  uint32_t asize = kt->asize;
+  uint32_t hmask = kt->hmask;
+  GCSize tsz = asize > 0 ? sizetabcolo(asize) : (GCSize)sizeof(GCtab);
+  GCtab *t;
+  lj_assertL((asize <= LJ_MAX_COLOSIZE && hmask == 0) ||
+             (asize == 0 && hmask > 0 && hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u)),
+             "bad lj_tab_dup_slab_slow template");
+  if (hmask > 0) {
+    uint32_t hsize = hmask + 1u;
+    uint32_t hbits = lj_fls(hmask) + 1u;
+    GCSize nsz = (GCSize)hsize * (GCSize)sizeof(Node);
+    int colo_hash = (hbits <= SJ_TAB_COLO_HASH_MAX);
+    Node *node, *knode;
+    ptrdiff_t d;
+    uint32_t i;
+    if (colo_hash) {
+      GCSize totalsz = (GCSize)sizeof(GCtab) + nsz;
+      t = (GCtab *)sj_slab_alloc_nothrow(g, totalsz);
+      if (LJ_UNLIKELY(t == NULL))
+        return NULL;
+      lj_assertG(checkptrGC(t),
+                 "allocated memory address %p outside required range", t);
+      node = (Node *)((char *)t + sizeof(GCtab));
+      g->gc.total += totalsz;
+    } else {
+      t = (GCtab *)sj_slab_alloc_nothrow(g, tsz);
+      if (LJ_UNLIKELY(t == NULL))
+        return NULL;
+      lj_assertG(checkptrGC(t),
+                 "allocated memory address %p outside required range", t);
+      node = (Node *)sj_slab_alloc_nothrow(g, nsz);
+      if (LJ_UNLIKELY(node == NULL)) {
+        sj_slab_free_raw(g, t, tsz);
+        return NULL;
+      }
+      g->gc.total += tsz + nsz;
+    }
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = 0;
+    t->colo = colo_hash ? (int8_t)(SJ_TAB_COLO_HASH | hbits) : 0;
+    t->sj_fb_slot = kt->sj_fb_slot;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    setmref(t->array, NULL);
+    setgcrefnull(t->metatable);
+    t->asize = 0;
+    t->hmask = hmask;
+    setmref(t->node, node);
+    knode = noderef(kt->node);
+    d = (char *)node - (char *)knode;
+    setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
+    for (i = 0; i <= hmask; i++) {
+      Node *kn = &knode[i];
+      Node *n = &node[i];
+      Node *next = nextnode(kn);
+      n->val = kn->val;
+      n->key = kn->key;
+      if (tvistab(&n->val)) setnilV(&n->val);
+      setmref(n->next, next == NULL ? next : (Node *)((char *)next + d));
+    }
+    sj_prof_on_alloc(L, (size_t)(sizeof(GCtab) + nsz), SJ_PROF_ALLOC_TAB);
+    return t;
+  } else {
+    Node *nilnode = &g->nilnode;
+    t = (GCtab *)sj_slab_alloc_nothrow(g, tsz);
+    if (LJ_UNLIKELY(t == NULL))
+      return NULL;
+    lj_assertG(checkptrGC(t),
+               "allocated memory address %p outside required range", t);
+    g->gc.total += tsz;
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = (int8_t)asize;
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    setmref(t->array, asize > 0 ? (TValue *)((char *)t + sizeof(GCtab)) : NULL);
+    setgcrefnull(t->metatable);
+    t->asize = asize;
+    t->hmask = 0;
+    setmref(t->node, nilnode);
+    setmref(t->freetop, nilnode);
+    if (asize > 0) {
+      TValue *array = tvref(t->array);
+      TValue *karray = tvref(kt->array);
+      uint32_t i;
+      for (i = 0; i < asize; i++)
+        copyTV(L, &array[i], &karray[i]);
+    }
+    sj_prof_on_alloc(L, (size_t)tsz, SJ_PROF_ALLOC_TAB);
+    return t;
+  }
 }
 #endif
 #endif
@@ -835,6 +1109,16 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
 /* Free a table. */
 void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
+#if defined(STARVEJIT) && LJ_GC64
+  if (t->colo & SJ_TAB_COLO_HASH) {
+    if (t->hmask > 0 && t->colo < 0)
+      lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
+    if (t->asize > 0)
+      lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+    lj_mem_free(g, t, sizetabcolohash((uint32_t)t->colo & 0x3fu));
+    return;
+  }
+#endif
   if (t->hmask > 0)
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
   if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
@@ -907,6 +1191,9 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   Node *oldnode = noderef(t->node);
   uint32_t oldasize = t->asize;
   uint32_t oldhmask = t->hmask;
+#if defined(STARVEJIT) && LJ_GC64
+  int old_colo_hash = (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH));
+#endif
 #ifdef STARVEJIT
   sj_check_invalidate_udmt(G(L), t);
 #endif
@@ -915,7 +1202,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     uint32_t i;
     if (asize > LJ_MAX_ASIZE)
       lj_err_msg(L, LJ_ERR_TABOV);
-    if (LJ_MAX_COLOSIZE != 0 && t->colo > 0) {
+    if (LJ_MAX_COLOSIZE != 0 && t->colo > 0
+#if defined(STARVEJIT) && LJ_GC64
+        && !(t->colo & SJ_TAB_COLO_HASH)
+#endif
+       ) {
       /* A colocated array must be separated and copied. */
       TValue *oarray = tvref(t->array);
       array = lj_mem_newvec_t(L, asize, TValue, SJ_PROF_ALLOC_TAB_DATA);
@@ -944,6 +1235,10 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 #endif
     t->hmask = 0;
   }
+#if defined(STARVEJIT) && LJ_GC64
+  if (old_colo_hash)
+    t->colo = (int8_t)(t->colo | (int8_t)0x80);  /* Mark colocated hash separated. */
+#endif
   if (asize < oldasize) {  /* Array part shrinks? */
     TValue *array = tvref(t->array);
     uint32_t i;
@@ -955,8 +1250,12 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 #endif
       if (!tvisnil(&array[i]))
 	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
-    /* Physically shrink only separated arrays. */
-    if (LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+    /* Physically shrink only separated arrays (or hash-colocated tables). */
+    if (LJ_MAX_COLOSIZE != 0 && (t->colo <= 0
+#if defined(STARVEJIT) && LJ_GC64
+        || (t->colo & SJ_TAB_COLO_HASH)
+#endif
+       ))
       setmref(t->array, lj_mem_realloc(L, array,
 	      oldasize*sizeof(TValue), asize*sizeof(TValue)));
   }
@@ -981,7 +1280,10 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     }
 #endif
     g = G(L);
-    lj_mem_freevec(g, oldnode, oldhmask+1, Node);
+#if defined(STARVEJIT) && LJ_GC64
+    if (!old_colo_hash)
+#endif
+      lj_mem_freevec(g, oldnode, oldhmask+1, Node);
   }
 }
 
@@ -1081,6 +1383,79 @@ static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
   return na;
 }
 
+#if defined(STARVEJIT) && LJ_GC64
+static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
+{
+  if (t->sj_fb_slot) {
+    global_State *g = G(L);
+    if (g->sj_tnew_presize && g->sj_tnew_fb) {
+      uint32_t fb_slot = t->sj_fb_slot;
+      uint8_t fb_gen = t->sj_fb_gen;
+      SJTNewFB *fb;
+      if (LJ_UNLIKELY(fb_slot & 0x8000u)) {
+        uint32_t tidx = fb_slot & 0x7fffu;
+        if (tidx >= 1u && tidx <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
+          SJProtoTpl *ptpl = &g->sj_tpl_pool[tidx - 1u];
+          if (ptpl->fb_slot >= 1u && ptpl->fb_slot <= SJ_TNEW_FB_SLOTS) {
+            fb_slot = ptpl->fb_slot;
+            fb_gen = ptpl->fb_gen;
+            t->sj_fb_slot = (uint16_t)fb_slot;
+            t->sj_fb_gen = fb_gen;
+          } else {
+            t->sj_fb_slot = 0;
+            return;
+          }
+        } else {
+          t->sj_fb_slot = 0;
+          return;
+        }
+      }
+      fb = &g->sj_tnew_fb[fb_slot - 1u];
+      if (fb_gen == fb->gen) {
+	uint8_t voted_h = t->sj_fb_voted & 0x0fu;
+	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x0fu;
+	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : 3u;
+	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
+	    hbits > voted_h) {
+	  uint32_t top = hbits > SJ_TNEW_FB_MAX_HBITS ? SJ_TNEW_FB_MAX_HBITS : hbits;
+	  uint32_t lvl = voted_h > fb->hbits ? (uint32_t)voted_h + 1u : (uint32_t)fb->hbits + 1u;
+	  for (; lvl <= top; lvl++) {
+	    if (++fb->h_lvl_votes[lvl - 1u] >= h_thresh) {
+	      fb->hbits = (uint8_t)lvl;
+	      fb->h_lvl_votes[lvl - 1u] = 0;
+	      if (fb->tpl_state == 3u) {
+	        /* Upgrade proto-template to larger hbits: re-probe once at new size. */
+	        fb->tpl_state = 0;
+	        fb->tpl_id = 0;
+	        fb->probe_idx = 0;
+	      }
+	    }
+	  }
+	  voted_h = (uint8_t)top;
+	}
+	if (fb->asize_idx < SJ_TNEW_FB_MAX_AIDX &&
+	    asize > sj_tnew_asizes[fb->asize_idx] &&
+	    voted_a <= fb->asize_idx) {
+	  voted_a = (uint8_t)(fb->asize_idx + 1u);
+	  if (++fb->a_votes >= h_thresh) {
+	    fb->asize_idx++;
+	    fb->a_votes = 0;
+	    if (fb->tpl_state == 3u) {
+	      fb->tpl_state = 4;
+	      fb->tpl_id = 0xffffu;
+	      fb->probe_idx = 0;
+	    }
+	  }
+	}
+	t->sj_fb_voted = (uint8_t)((voted_a << 4) | voted_h);
+      } else {
+	t->sj_fb_slot = 0;
+      }
+    }
+  }
+}
+#endif
+
 static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 {
   uint32_t bins[LJ_MAX_ABITS];
@@ -1094,40 +1469,7 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
   total -= na;
   hbits = hsize2hbits(total);
 #if defined(STARVEJIT) && LJ_GC64
-  if (t->sj_fb_slot && !(t->sj_fb_slot & 0x8000u)) {
-    global_State *g = G(L);
-    if (g->sj_tnew_presize && g->sj_tnew_fb) {
-      SJTNewFB *fb = &g->sj_tnew_fb[t->sj_fb_slot - 1u];
-      if (t->sj_fb_gen == fb->gen) {
-	uint8_t voted_h = t->sj_fb_voted & 0x0fu;
-	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x0fu;
-	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
-	    hbits > voted_h) {
-	  uint32_t top = hbits > SJ_TNEW_FB_MAX_HBITS ? SJ_TNEW_FB_MAX_HBITS : hbits;
-	  uint32_t lvl = voted_h > fb->hbits ? (uint32_t)voted_h + 1u : (uint32_t)fb->hbits + 1u;
-	  for (; lvl <= top; lvl++) {
-	    if (++fb->h_lvl_votes[lvl - 1u] >= 3u) {
-	      fb->hbits = (uint8_t)lvl;
-	      fb->h_lvl_votes[lvl - 1u] = 0;
-	    }
-	  }
-	  voted_h = (uint8_t)top;
-	}
-	if (fb->asize_idx < SJ_TNEW_FB_MAX_AIDX &&
-	    asize > sj_tnew_asizes[fb->asize_idx] &&
-	    voted_a <= fb->asize_idx) {
-	  voted_a = (uint8_t)(fb->asize_idx + 1u);
-	  if (++fb->a_votes >= 3u) {
-	    fb->asize_idx++;
-	    fb->a_votes = 0;
-	  }
-	}
-	t->sj_fb_voted = (uint8_t)((voted_a << 4) | voted_h);
-      } else {
-	t->sj_fb_slot = 0;
-      }
-    }
-  }
+  sj_tab_rehash_vote(L, t, asize, hbits);
 #endif
   lj_tab_resize(L, t, asize, hbits);
 }
@@ -1311,6 +1653,203 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   return &n->val;
 }
 
+#if LJ_HASJIT && defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+static LJ_AINLINE int tab_rehash_insert_any(GCtab *t, cTValue *key, cTValue *val)
+{
+  Node *nodebase = noderef(t->node);
+  Node *n = hashkey(t, key);
+  if (LJ_LIKELY(tvisnil(&n->val))) {
+    n->key.u64 = key->u64;
+    n->val.u64 = val->u64;
+    return 1;
+  } else {
+    Node *collide, *freenode = getfreetop(t, nodebase);
+    do {
+      if (LJ_UNLIKELY(freenode == nodebase))
+        return 0;
+    } while (!tvisnil(&(--freenode)->key));
+    setfreetop(t, nodebase, freenode);
+    collide = hashkey(t, &n->key);
+    if (collide != n) {
+      while (noderef(collide->next) != n)
+        collide = nextnode(collide);
+      setmref(collide->next, freenode);
+      freenode->val = n->val;
+      freenode->key = n->key;
+      freenode->next = n->next;
+      setmref(n->next, NULL);
+      n->key.u64 = key->u64;
+      n->val.u64 = val->u64;
+    } else {
+      setmrefr(freenode->next, n->next);
+      setmref(n->next, freenode);
+      freenode->key.u64 = key->u64;
+      freenode->val.u64 = val->u64;
+    }
+    return 1;
+  }
+}
+
+/* Non-throwing slow path for JIT IR_NEWREF with constant string key.
+** Handles black tables, collisions, registry invalidation, and slab-sized
+** hash-only growth without throwing. Returns NULL if array resize, >64-node
+** hash growth, or OOM occurs (caller exits cleanly to interpreter).
+*/
+TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
+{
+  global_State *g = G(L);
+  uint32_t hmask = t->hmask;
+  TValue ktv;
+  setstrV(L, &ktv, key);
+  sj_check_invalidate_udmt(g, t);
+  if (LJ_LIKELY(hmask != 0)) {
+    Node *nodebase = noderef(t->node);
+    Node *n = &nodebase[key->sid & hmask];
+    if (tvisnil(&n->val)) {
+      n->key.u64 = ktv.u64;
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    } else {
+      Node *collide, *freenode = getfreetop(t, nodebase);
+      lj_assertL(freenode >= nodebase && freenode <= nodebase + hmask + 1,
+                 "bad freenode");
+      for (;;) {
+        if (freenode == nodebase)
+          goto need_rehash;
+        if (tvisnil(&(--freenode)->key))
+          break;
+      }
+      setfreetop(t, nodebase, freenode);
+      lj_assertL(freenode != &g->nilnode, "store to fallback hash");
+      collide = hashkey(t, &n->key);
+      if (collide != n) {
+        while (noderef(collide->next) != n)
+          collide = nextnode(collide);
+        setmref(collide->next, freenode);
+        freenode->val = n->val;
+        freenode->key = n->key;
+        freenode->next = n->next;
+        setmref(n->next, NULL);
+        setnilV(&n->val);
+        while (nextnode(freenode)) {
+          Node *nn = nextnode(freenode);
+          if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
+            freenode->next = nn->next;
+            nn->next = n->next;
+            setmref(n->next, nn);
+            while ((nn = nextnode(freenode))) {
+              if (!tvisnil(&nn->val)) {
+                Node *mn = hashkey(t, &nn->key);
+                if (mn != freenode && mn != nn) {
+                  freenode->next = nn->next;
+                  nn->next = mn->next;
+                  setmref(mn->next, nn);
+                } else {
+                  freenode = nn;
+                }
+              } else {
+                freenode = nn;
+              }
+            }
+            break;
+          } else {
+            freenode = nn;
+          }
+        }
+      } else {
+        setmrefr(freenode->next, n->next);
+        setmref(n->next, freenode);
+        n = freenode;
+      }
+      n->key.u64 = ktv.u64;
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    }
+  }
+need_rehash:
+  {
+    uint32_t bins[LJ_MAX_ABITS];
+    uint32_t total, asize, na, i, hbits, hsize;
+    GCSize nsz;
+    Node *newnode, *oldnode;
+    uint32_t oldhmask;
+    for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
+    asize = countarray(t, bins);
+    total = 1 + asize;
+    total += counthash(t, bins, &asize);
+    na = bestasize(bins, &asize);
+    total -= na;
+    hbits = hsize2hbits(total);
+    if (asize != t->asize || hbits == 0 || hbits > SJ_TNEW_FB_MAX_HBITS)
+      return NULL;
+    hsize = 1u << hbits;
+    nsz = (GCSize)hsize * (GCSize)sizeof(Node);
+    newnode = (Node *)sj_slab_alloc_nothrow(g, nsz);
+    if (LJ_UNLIKELY(newnode == NULL))
+      return NULL;
+    sj_tab_rehash_vote(L, t, asize, hbits);
+    oldnode = noderef(t->node);
+    oldhmask = t->hmask;
+    {
+      int old_colo_hash = (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH));
+      g->gc.total += nsz;
+      setmref(t->node, newnode);
+      t->hmask = hsize - 1u;
+      setfreetop(t, newnode, &newnode[hsize]);
+      if (old_colo_hash)
+        t->colo = (int8_t)(t->colo | (int8_t)0x80);
+      clearhpart(t);
+      t->nomm = 0;
+      if (oldhmask > 0) {
+        for (i = oldhmask + 1u; i-- > 0; ) {
+          Node *on = &oldnode[i];
+          if (!tvisnil(&on->val)) {
+            int ok = tab_rehash_insert_any(t, &on->key, &on->val);
+            lj_assertL(ok, "slab rehash insert failed");
+            UNUSED(ok);
+          }
+        }
+        if (!old_colo_hash)
+          lj_mem_freevec(g, oldnode, oldhmask + 1u, Node);
+      }
+    }
+    sj_prof_on_alloc(L, (size_t)nsz, SJ_PROF_ALLOC_TAB_DATA);
+    /* Insert the new string key into the freshly grown hash part. */
+    {
+      Node *n = &newnode[key->sid & t->hmask];
+      if (!tvisnil(&n->val)) {
+        Node *collide, *freenode = getfreetop(t, newnode);
+        do {
+          lj_assertL(freenode != newnode, "freshly rehashed table full");
+        } while (!tvisnil(&(--freenode)->key));
+        setfreetop(t, newnode, freenode);
+        collide = hashkey(t, &n->key);
+        if (collide != n) {
+          while (noderef(collide->next) != n)
+            collide = nextnode(collide);
+          setmref(collide->next, freenode);
+          freenode->val = n->val;
+          freenode->key = n->key;
+          freenode->next = n->next;
+          setmref(n->next, NULL);
+          setnilV(&n->val);
+        } else {
+          setmrefr(freenode->next, n->next);
+          setmref(n->next, freenode);
+          n = freenode;
+        }
+      }
+      n->key.u64 = ktv.u64;
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    }
+  }
+}
+#endif
+
 TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
@@ -1441,6 +1980,30 @@ int lj_tab_next(GCtab *t, cTValue *key, TValue *o)
   }
   return (int32_t)idx < 0 ? -1 : 0;  /* Invalid key or end of traversal. */
 }
+
+#ifdef STARVEJIT
+/* Fast emptiness check for next(t) == nil / next(t) ~= nil.
+** Returns 1 if table has zero non-nil entries, 0 otherwise.
+*/
+int32_t LJ_FASTCALL lj_tab_isempty(GCtab *t)
+{
+  uint32_t i, asize = t->asize;
+  if (asize > 0) {
+    cTValue *array = tvref(t->array);
+    for (i = 0; i < asize; i++)
+      if (!tvisnil(&array[i]))
+        return 0;
+  }
+  if (t->hmask > 0) {
+    uint32_t hmask = t->hmask;
+    Node *node = noderef(t->node);
+    for (i = 0; i <= hmask; i++)
+      if (!tvisnil(&node[i].val))
+        return 0;
+  }
+  return 1;
+}
+#endif
 
 /* -- Table length calculation -------------------------------------------- */
 

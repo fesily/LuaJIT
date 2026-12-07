@@ -173,7 +173,6 @@ LJ_DATA volatile uint32_t sj_prof_active_flag;
 LJ_DATA volatile uint32_t sj_prof_vm_flag;
 LJ_DATA volatile uint32_t sj_prof_alloc_flag;
 LJ_DATA global_State *sj_prof_alloc_g;
-LJ_DATA int64_t sj_prof_alloc_countdown;
 
 /* Lua module opener (exposed as starvejit.profiler, zero jit.* leakage). */
 LJ_FUNC int sj_profiler_open(lua_State *L);
@@ -186,14 +185,15 @@ LJ_FUNC void sj_prof_on_state_close(lua_State *L);
 LJ_FUNC int sj_prof_on_timer_tick(global_State *g, int raw_vmstate);
 
 /* Byte-interval sampled Lua allocation profiler hook. */
-LJ_FUNC void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type);
+LJ_FUNCA void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type);
 
 static LJ_AINLINE void sj_prof_on_alloc(lua_State *L, size_t bytes, uint8_t obj_type)
 {
   if (LJ_UNLIKELY(sj_prof_alloc_flag)) {
-    if (LJ_LIKELY(G(L) == __atomic_load_n(&sj_prof_alloc_g, __ATOMIC_RELAXED))) {
-      sj_prof_alloc_countdown -= (int64_t)bytes;
-      if (LJ_UNLIKELY(sj_prof_alloc_countdown <= 0))
+    global_State *g = G(L);
+    if (LJ_LIKELY(g->sj_prof_alloc_on)) {
+      g->sj_prof_alloc_countdown -= (int64_t)bytes;
+      if (LJ_UNLIKELY(g->sj_prof_alloc_countdown <= 0))
         sj_prof_alloc_sample_slow(L, bytes, obj_type);
     }
   }

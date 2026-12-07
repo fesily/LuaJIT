@@ -91,7 +91,7 @@ LJ_DATADEF volatile uint32_t sj_prof_active_flag = 0;
 LJ_DATADEF volatile uint32_t sj_prof_vm_flag = 0;
 LJ_DATADEF volatile uint32_t sj_prof_alloc_flag = 0;
 LJ_DATADEF global_State *sj_prof_alloc_g = NULL;
-LJ_DATADEF int64_t sj_prof_alloc_countdown = 0;
+LJ_STATIC_ASSERT(SJ_PROF_ALLOC_TAB == 1);
 
 /* ---- Platform primitives (clocks, locks, TLS, atomics) ------------------ */
 
@@ -2830,9 +2830,9 @@ void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type)
   if (!L) return;
   global_State *g = G(L);
   if (g != g_sjprof.g) {
-    sj_prof_alloc_countdown = (int64_t)(g_sjprof.opt_alloc_bytes
-                                          ? g_sjprof.opt_alloc_bytes
-                                          : SJ_PROF_DEFAULT_ALLOC_BYTES);
+    g->sj_prof_alloc_countdown = (int64_t)(g_sjprof.opt_alloc_bytes
+                                            ? g_sjprof.opt_alloc_bytes
+                                            : SJ_PROF_DEFAULT_ALLOC_BYTES);
     return;
   }
   if (g_sjprof.in_alloc_hook) return;
@@ -2841,10 +2841,10 @@ void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type)
   int64_t interval = (int64_t)g_sjprof.opt_alloc_bytes;
   if (interval < (int64_t)SJ_PROF_MIN_ALLOC_BYTES)
     interval = (int64_t)SJ_PROF_DEFAULT_ALLOC_BYTES;
-  int64_t cd = sj_prof_alloc_countdown;
+  int64_t cd = g->sj_prof_alloc_countdown;
   uint64_t sampled_bytes = (cd < interval) ? (uint64_t)(interval - cd) : (uint64_t)bytes;
   if (sampled_bytes == 0) sampled_bytes = (uint64_t)bytes;
-  sj_prof_alloc_countdown = interval;
+  g->sj_prof_alloc_countdown = interval;
 
   uint8_t otype = (obj_type < SJ_PROF_ALLOC__MAX) ? obj_type : SJ_PROF_ALLOC_OTHER;
   g_sjprof.alloc_total_bytes += sampled_bytes;
@@ -3560,7 +3560,7 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
 
   /* Publish active flags with release semantics */
   sj_store_rel(&sj_prof_alloc_g, g);
-  sj_prof_alloc_countdown = (int64_t)(alloc_bytes ? alloc_bytes : SJ_PROF_DEFAULT_ALLOC_BYTES);
+  g->sj_prof_alloc_countdown = (int64_t)(alloc_bytes ? alloc_bytes : SJ_PROF_DEFAULT_ALLOC_BYTES);
   sj_store_rel(&g_sjprof.active, 1);
   if (zones || frames) sj_store_rel(&sj_prof_active_flag, 1);
   if (vm) sj_store_rel(&sj_prof_vm_flag, 1);

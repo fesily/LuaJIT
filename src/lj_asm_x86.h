@@ -1262,8 +1262,17 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   l_end = emit_label(as);
   if (merge == IR_NE)
     asm_guardcc(as, CC_E);  /* XI_JMP is not found by lj_asm_patchexit. */
-  else if (destused)
+  else if (destused) {
+#if defined(STARVEJIT) && LJ_GC64
+    intptr_t ofs = dispofs(as, niltvg(J2G(as->J)));
+    if (checki32(ofs))
+      emit_rmro(as, XO_LEA, dest|REX_64, RID_DISPATCH, (int32_t)ofs);
+    else
+      emit_loada(as, dest, niltvg(J2G(as->J)));
+#else
     emit_loada(as, dest, niltvg(J2G(as->J)));
+#endif
+  }
 
   /* Follow hash chain until the end. */
   l_loop = emit_sjcc_label(as, CC_NZ);
@@ -1792,9 +1801,33 @@ static void asm_ahustore(ASMState *as, IRIns *ir)
     TValue k;
     lj_ir_kvalue(as->J->L, &k, IR(ir->op2));
     if (tvisnil(&k)) {
-      asm_fuseahuref(as, ir->op1, RSET_GPR);
-      emit_i32(as, -1);
-      emit_mrm(as, XO_MOVmi, REX_64, RID_MRM);
+#if defined(STARVEJIT) && LJ_GC64
+      if (ir->o == IR_HSTORE && IR(ir->op1)->o == IR_HREF) {
+        intptr_t ofs = dispofs(as, niltvg(J2G(as->J)));
+        Reg href = ra_alloc1(as, ir->op1, RSET_GPR);
+        Reg tmp = ra_scratch(as, rset_exclude(RSET_GPR, href));
+        MCLabel l_skip;
+        as->flagmcp = NULL;
+        checkmclim(as);
+        l_skip = emit_label(as);
+        as->mrm.base = (uint8_t)href;
+        as->mrm.ofs = 0;
+        as->mrm.idx = RID_NONE;
+        emit_i32(as, -1);
+        emit_mrm(as, XO_MOVmi, REX_64, RID_MRM);
+        emit_sjcc(as, CC_E, l_skip);
+        emit_rr(as, XO_CMP, href|REX_64, tmp);
+        if (checki32(ofs))
+          emit_rmro(as, XO_LEA, tmp|REX_64, RID_DISPATCH, (int32_t)ofs);
+        else
+          emit_loada(as, tmp, niltvg(J2G(as->J)));
+      } else
+#endif
+      {
+        asm_fuseahuref(as, ir->op1, RSET_GPR);
+        emit_i32(as, -1);
+        emit_mrm(as, XO_MOVmi, REX_64, RID_MRM);
+      }
     } else {
       Reg tmp = ra_scratch(as, RSET_GPR);
       asm_fuseahuref(as, ir->op1, rset_exclude(RSET_GPR, tmp));
@@ -3003,31 +3036,14 @@ LJ_STATIC_ASSERT(offsetof(GCtab, hmask) == 52);
 LJ_STATIC_ASSERT(offsetof(GCtab, freetop) == 56);
 LJ_STATIC_ASSERT(sizeof(GCSize) == 8);
 
-/* JIT-inlined slab freelist/bump allocator for IR_TNEW(asize<=16, hbits==0).
+/* Shared register-preserving DynASM slab stub call for IR_TNEW.
+** Handles (hbits == 0, asize <= 16) and (asize == 0, hbits 1..6) in ~19 bytes.
 ** Clobbers ONLY RID_RET (rax) and RID_ECX (rcx); preserves ALL XMMs and all
-** other GPRs on both fast path and slow refill/profiler path!
+** other GPRs on both fast path, inline profiler check, and slow refill path.
 */
-static void asm_tnew_inline(ASMState *as, IRIns *ir)
+static void asm_tnew_stub(ASMState *as, IRIns *ir)
 {
-  uint32_t asize = ir->op1;
-  uint32_t size = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
-  uint32_t cls = sj_slab_sz2cls[(size + 7u) >> 3];
-  int32_t slot_sz = (int32_t)sj_slab_cls2sz[cls];
-  global_State *g = J2G(as->J);
-  int32_t bin_ofs = (int32_t)dispofs(as, &g->sj_slab.bins[cls]);
-  int32_t prof_ofs = (int32_t)dispofs(as, &g->sj_prof_alloc_on);
-  int32_t root_ofs = (int32_t)dispofs(as, &g->gc.root);
-  int32_t total_ofs = (int32_t)dispofs(as, &g->gc.total);
-  int32_t young_ofs = (int32_t)dispofs(as, &g->gcgen.young_objs);
-  int32_t white_ofs = (int32_t)dispofs(as, &g->gc.currentwhite);
-  int32_t nilnode_ofs = (int32_t)dispofs(as, &g->nilnode);
-  Reg dest = RID_RET;
-  Reg tmp = RID_ECX;
   RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX);
-  MCLabel l_done, l_slow, l_init, l_bump;
-  uint32_t hdr;
-
-  lj_assertA(ir->op2 == 0 && asize <= LJ_MAX_COLOSIZE, "bad inline TNEW");
   asm_snap_prep(as);
   as->gcsteps++;
   as->invmcp = as->flagmcp = NULL;
@@ -3039,125 +3055,163 @@ static void asm_tnew_inline(ASMState *as, IRIns *ir)
   ra_modified(as, RID_RET);
   ra_modified(as, RID_ECX);
   lj_assertA(rset_test(as->freeset, RID_RET) && rset_test(as->freeset, RID_ECX),
-             "inline TNEW scratch regs not free");
+             "stub TNEW scratch regs not free");
   checkmclim(as);
-
-  /* --- End label after both fast and slow paths --- */
-  l_done = emit_label(as);
-
-  /* --- Slow path: profiler active or slab bin empty --- */
-  /*   mov  ecx, asize
-  **   call lj_vm_tnew_slow
-  **   test rax, rax
-  **   jz   exit_stub  (OOM -> clean side exit to interpreter)
-  */
   asm_guardcc(as, CC_E);
-  emit_rr(as, XO_TEST, dest|REX_64, dest);
-  emit_call(as, lj_vm_tnew_slow);
-  emit_loadi(as, tmp, (int32_t)asize);
-  l_slow = emit_label(as);
+  emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
+  if (ir->op2 == 0) {
+    uint32_t asize = ir->op1;
+    uint32_t size = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
+    uint32_t cls = sj_slab_sz2cls[(size + 7u) >> 3];
+    uint32_t slot_sz = sj_slab_cls2sz[cls];
+    uint32_t packed = asize | (cls << 8) | (slot_sz << 16);
+    lj_assertA(asize <= LJ_MAX_COLOSIZE, "bad stub TNEW asize");
+    emit_call(as, lj_vm_tnew_arr_fast);
+    emit_loadi(as, RID_ECX, (int32_t)packed);
+  } else if (ir->op1 == 0 && ir->op2 <= SJ_TAB_COLO_HASH_MAX) {
+    uint32_t hbits = ir->op2;
+    uint32_t nsz = (1u << hbits) * (uint32_t)sizeof(Node);
+    uint32_t totalsz = (uint32_t)sizeof(GCtab) + nsz;
+    uint32_t total_cls = sj_slab_sz2cls[(totalsz + 7u) >> 3];
+    uint32_t packed = hbits | (total_cls << 8) | (nsz << 16);
+    lj_assertA(hbits >= 1 && hbits <= SJ_TAB_COLO_HASH_MAX &&
+               sj_slab_cls2sz[total_cls] == totalsz,
+               "bad stub TNEW hcolo");
+    emit_call(as, lj_vm_tnew_hcolo_fast);
+    emit_loadi(as, RID_ECX, (int32_t)packed);
+  } else if (ir->op1 == 0) {
+    uint32_t hbits = ir->op2;
+    uint32_t nsz = (1u << hbits) * (uint32_t)sizeof(Node);
+    uint32_t node_cls = sj_slab_sz2cls[(nsz + 7u) >> 3];
+    uint32_t packed = hbits | (node_cls << 8) | (nsz << 16);
+    lj_assertA(hbits > SJ_TAB_COLO_HASH_MAX && hbits <= SJ_TNEW_FB_MAX_HBITS &&
+               sj_slab_sz2cls[(sizeof(GCtab) + 7u) >> 3] == 6u &&
+               sj_slab_cls2sz[node_cls] == nsz,
+               "bad stub TNEW hash");
+    emit_call(as, lj_vm_tnew_hash_fast);
+    emit_loadi(as, RID_ECX, (int32_t)packed);
+  } else {
+    uint32_t asize = ir->op1;
+    uint32_t hbits = ir->op2;
+    uint32_t tsz = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
+    uint32_t tab_cls = sj_slab_sz2cls[(tsz + 7u) >> 3];
+    uint32_t tab_slot_sz = sj_slab_cls2sz[tab_cls];
+    uint32_t nsz = (1u << hbits) * (uint32_t)sizeof(Node);
+    uint32_t node_cls = sj_slab_sz2cls[(nsz + 7u) >> 3];
+    uint32_t packed = asize | (hbits << 5) | (tab_cls << 8) |
+                      (node_cls << 12) | ((tab_slot_sz >> 3) << 17) |
+                      ((nsz >> 4) << 22);
+    lj_assertA(asize >= 1 && asize <= LJ_MAX_COLOSIZE &&
+               hbits >= 1 && hbits <= SJ_TNEW_FB_MAX_HBITS &&
+               tab_cls <= 15u && node_cls <= 31u &&
+               (tab_slot_sz & 7u) == 0 && (tab_slot_sz >> 3) <= 31u &&
+               (nsz & 15u) == 0 && (nsz >> 4) <= 127u &&
+               sj_slab_cls2sz[node_cls] == nsz,
+               "bad stub TNEW mixed");
+    emit_call(as, lj_vm_tnew_mixed_fast);
+    emit_loadi(as, RID_ECX, (int32_t)packed);
+  }
+}
+
+/* Shared register-preserving DynASM slab stub call for IR_TDUP.
+** Handles (asize <= 16, hmask == 0) and (asize == 0, hmask 1..63).
+** Clobbers ONLY RID_RET (rax), RID_ECX (rcx), RID_EDX (rdx); preserves ALL XMMs.
+*/
+static void asm_tdup_stub(ASMState *as, IRIns *ir)
+{
+  const GCtab *kt = ir_ktab(IR(ir->op1));
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  asm_snap_prep(as);
+  as->gcsteps++;
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub TDUP scratch regs not free");
   checkmclim(as);
-
-  /* Fast path jumps over slow path to l_done. */
-  emit_jmp(as, l_done);
-
-  /* --- Fast path: clear colocated array slots [0..asize-1] to LJ_TNIL (-1) --- */
-  if (asize > 0) {
-    if (asize <= 4) {
-      uint32_t i;
-      for (i = asize; i-- > 0; ) {
-        emit_i32(as, -1);
-        emit_rmro(as, XO_MOVmi, REX_64, dest,
-                  (int32_t)(sizeof(GCtab) + i * sizeof(TValue)));
-      }
+  asm_guardcc(as, CC_E);
+  emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
+  if (kt->hmask == 0) {
+    uint32_t asize = kt->asize;
+    uint32_t size = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
+    uint32_t cls = sj_slab_sz2cls[(size + 7u) >> 3];
+    uint32_t slot_sz = sj_slab_cls2sz[cls];
+    uint32_t packed = asize | (cls << 8) | (slot_sz << 16);
+    lj_assertA(asize <= LJ_MAX_COLOSIZE, "bad stub TDUP asize");
+    emit_call(as, lj_vm_tdup_arr_fast);
+    emit_loadi(as, RID_EDX, (int32_t)packed);
+    emit_loada(as, RID_ECX, kt);
+  } else {
+    uint32_t hbits = lj_fls(kt->hmask) + 1u;
+    uint32_t nsz = (kt->hmask + 1u) * (uint32_t)sizeof(Node);
+    if (hbits <= SJ_TAB_COLO_HASH_MAX) {
+      uint32_t totalsz = (uint32_t)sizeof(GCtab) + nsz;
+      uint32_t total_cls = sj_slab_sz2cls[(totalsz + 7u) >> 3];
+      uint32_t packed = hbits | (total_cls << 8) | (nsz << 16);
+      lj_assertA(kt->asize == 0 && hbits >= 1 && hbits <= SJ_TAB_COLO_HASH_MAX &&
+                 sj_slab_cls2sz[total_cls] == totalsz,
+                 "bad stub TDUP hcolo");
+      emit_call(as, lj_vm_tdup_hcolo_fast);
+      emit_loadi(as, RID_EDX, (int32_t)packed);
+      emit_loada(as, RID_ECX, kt);
     } else {
-      MCLabel l_clr_jnz = emit_sjcc_label(as, CC_NE);
-      emit_gri(as, XG_ARITHi(XOg_SUB), tmp, 1);
-      emit_i32(as, -1);
-      emit_rmrxo(as, XO_MOVmi, REX_64, dest, tmp, XM_SCALE8,
-                 (int32_t)sizeof(GCtab) - (int32_t)sizeof(TValue));
-      emit_sfixup(as, l_clr_jnz);
-      emit_loadi(as, tmp, (int32_t)asize);
+      uint32_t node_cls = sj_slab_sz2cls[(nsz + 7u) >> 3];
+      uint32_t packed = hbits | (node_cls << 8) | (nsz << 16);
+      lj_assertA(kt->asize == 0 && hbits > SJ_TAB_COLO_HASH_MAX &&
+                 hbits <= SJ_TNEW_FB_MAX_HBITS &&
+                 sj_slab_sz2cls[(sizeof(GCtab) + 7u) >> 3] == 6u &&
+                 sj_slab_cls2sz[node_cls] == nsz,
+                 "bad stub TDUP hash");
+      emit_call(as, lj_vm_tdup_hash_fast);
+      emit_loadi(as, RID_EDX, (int32_t)packed);
+      emit_loada(as, RID_ECX, kt);
     }
-    checkmclim(as);
   }
+}
 
-  /* --- Fast path: initialize GCtab header & GC bookkeeping --- */
-  /* freetop = &g->nilnode, asize = asize, hmask = 0, node = &g->nilnode */
-  emit_movtomro(as, tmp|REX_64, dest, (int32_t)offsetof(GCtab, freetop));
-  emit_i32(as, (int32_t)asize);
-  emit_rmro(as, XO_MOVmi, REX_64, dest, (int32_t)offsetof(GCtab, asize));
-  emit_movtomro(as, tmp|REX_64, dest, (int32_t)offsetof(GCtab, node));
-  emit_rmro(as, XO_LEA, tmp|REX_64, RID_DISPATCH, nilnode_ofs);
-  /* metatable = NULL */
-  emit_i32(as, 0);
-  emit_rmro(as, XO_MOVmi, REX_64, dest, (int32_t)offsetof(GCtab, metatable));
-  /* array = asize ? dest + 64 : NULL */
-  if (asize == 0) {
-    emit_i32(as, 0);
-    emit_rmro(as, XO_MOVmi, REX_64, dest, (int32_t)offsetof(GCtab, array));
+/* Shared register-preserving DynASM stub call for IR_NEWREF with const string key.
+** Clobbers ONLY RID_RET (rax), RID_ECX (rcx), RID_EDX (rdx); preserves ALL XMMs.
+*/
+static void asm_newref_str_stub(ASMState *as, IRIns *ir)
+{
+  GCstr *kstr = ir_kstr(IR(ir->op2));
+  IRIns *irtab = IR(ir->op1);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  asm_snap_prep(as);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub NEWREF scratch regs not free");
+  checkmclim(as);
+  asm_guardcc(as, CC_E);
+  emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
+  emit_call(as, lj_vm_newref_str_fast);
+  emit_loada(as, RID_EDX, kstr);
+  if (irref_isk(ir->op1)) {
+    emit_loada(as, RID_ECX, ir_kgc(irtab));
+  } else if (ra_hasreg(irtab->r)) {
+    ra_noweak(as, irtab->r);
+    emit_movrr(as, irtab, RID_ECX, irtab->r);
   } else {
-    emit_movtomro(as, tmp|REX_64, dest, (int32_t)offsetof(GCtab, array));
-    emit_rmro(as, XO_LEA, tmp|REX_64, dest, (int32_t)sizeof(GCtab));
+    ra_allocref(as, ir->op1, RID2RSET(RID_ECX));
   }
-  checkmclim(as);
-
-  /* sj_fb_slot = 0, sj_fb_gen = 0, sj_fb_voted = 0 */
-  emit_movmroi(as, dest, (int32_t)offsetof(GCtab, sj_fb_slot), 0);
-  /* marked = currentwhite & 3, gct = ~LJ_TTAB, nomm = SJ_TAB_NOMM_INIT, colo = asize */
-  hdr = ((uint32_t)(uint8_t)(~LJ_TTAB) << 8) |
-        ((uint32_t)SJ_TAB_NOMM_INIT << 16) |
-        ((uint32_t)asize << 24);
-  emit_movtomro(as, tmp, dest, (int32_t)offsetof(GCtab, marked));
-  emit_gri(as, XG_ARITHi(XOg_OR), tmp, (int32_t)hdr);
-  emit_gri(as, XG_ARITHi(XOg_AND), tmp, LJ_GC_WHITES);
-  emit_rmro(as, XO_MOVZXb, tmp, RID_DISPATCH, white_ofs);
-  /* g->gcgen.young_objs++, g->gc.total += size */
-  emit_gmroi(as, XG_ARITHi(XOg_ADD), RID_DISPATCH, young_ofs, 1);
-  if (checki8((int32_t)size)) {
-    emit_i8(as, (int32_t)size);
-    emit_rmro(as, XO_ARITHi8, (Reg)XOg_ADD | REX_64, RID_DISPATCH, total_ofs);
-  } else {
-    emit_i32(as, (int32_t)size);
-    emit_rmro(as, XO_ARITHi, (Reg)XOg_ADD | REX_64, RID_DISPATCH, total_ofs);
-  }
-  /* t->nextgc = g->gc.root; g->gc.root = t */
-  emit_movtomro(as, dest|REX_64, RID_DISPATCH, root_ofs);
-  emit_movtomro(as, tmp|REX_64, dest, (int32_t)offsetof(GCtab, nextgc));
-  emit_rmro(as, XO_MOV, tmp|REX_64, RID_DISPATCH, root_ofs);
-  l_init = emit_label(as);
-  checkmclim(as);
-
-  /* --- Fast path 2: slab bump allocation (falls through to l_init) --- */
-  emit_movtomro(as, tmp|REX_64, RID_DISPATCH,
-                bin_ofs + (int32_t)offsetof(SJSlabBin, bump));
-  emit_rmro(as, XO_LEA, tmp|REX_64, dest, slot_sz);
-  emit_jcc(as, CC_AE, l_slow);
-  emit_rmro(as, XO_CMP, dest|REX_64, RID_DISPATCH,
-            bin_ofs + (int32_t)offsetof(SJSlabBin, bump_end));
-  emit_rmro(as, XO_MOV, dest|REX_64, RID_DISPATCH,
-            bin_ofs + (int32_t)offsetof(SJSlabBin, bump));
-  l_bump = emit_label(as);
-  checkmclim(as);
-
-  /* --- Fast path 1: slab freelist pop (jumps to l_init) --- */
-  emit_jmp(as, l_init);
-  emit_gmroi(as, XG_ARITHi(XOg_SUB), RID_DISPATCH,
-             bin_ofs + (int32_t)offsetof(SJSlabBin, free_cnt), 1);
-  emit_movtomro(as, tmp|REX_64, RID_DISPATCH,
-                bin_ofs + (int32_t)offsetof(SJSlabBin, freelist));
-  emit_rmro(as, XO_MOV, tmp|REX_64, dest, 0);
-  emit_sjcc(as, CC_E, l_bump);
-  emit_rr(as, XO_TEST, dest|REX_64, dest);
-  emit_rmro(as, XO_MOV, dest|REX_64, RID_DISPATCH,
-            bin_ofs + (int32_t)offsetof(SJSlabBin, freelist));
-  checkmclim(as);
-
-  /* --- Entry: check allocation profiler flag --- */
-  emit_jcc(as, CC_NE, l_slow);
-  emit_i8(as, 0);
-  emit_rmro(as, XO_ARITHib, XOg_CMP, RID_DISPATCH, prof_ofs);
-  checkmclim(as);
 }
 #endif
 

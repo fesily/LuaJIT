@@ -1565,6 +1565,36 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
   if (tref_istab(tab)) {
     RecordIndex ix;
     cTValue *keyv;
+#ifdef STARVEJIT
+    /* Fuse `if next(t) == nil` / `next(t) ~= nil` when the returned key slot
+    ** is a provably dead expression temporary (`bc_a(BC_JMP) <= dst`): avoids
+    ** key-type guard exits across heterogeneous key types (INT/STR/TAB/FUNC).
+    */
+    if (tref_isnil(J->base[1]) && J->framedepth && frame_islua(J->L->base - 1)) {
+      const BCIns *retpc = frame_pc(J->L->base - 1);
+      BCIns callins = retpc[-1];
+      if (bc_op(callins) == BC_CALL && bc_b(callins) == 2) {
+        BCReg dst = bc_a(callins);
+        BCIns cmpins = retpc[0];
+        BCOp cmpop = bc_op(cmpins);
+        if ((cmpop == BC_ISEQP || cmpop == BC_ISNEP) &&
+            bc_a(cmpins) == dst && bc_d(cmpins) == 0 &&
+            bc_op(retpc[1]) == BC_JMP && bc_a(retpc[1]) <= dst) {
+          int32_t empty = lj_tab_isempty(tabV(&rd->argv[0]));
+          TRef tr = lj_ir_call(J, IRCALL_lj_tab_isempty, tab);
+          if (empty) {
+            emitir(IRTGI(IR_NE), tr, lj_ir_kint(J, 0));
+            J->base[0] = TREF_NIL;
+          } else {
+            emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
+            J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
+          }
+          rd->nres = 1;
+          return;
+        }
+      }
+    }
+#endif
     ix.tab = tab;
     if (tref_isnil(J->base[1])) {  /* Shortcut for start of traversal. */
       ix.key = lj_ir_kint(J, 0);

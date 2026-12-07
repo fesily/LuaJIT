@@ -104,6 +104,14 @@ LJ_ASMF int lj_vm_errno(void);
 LJ_ASMF TValue *lj_vm_next(GCtab *t, uint32_t idx);
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
 LJ_ASMF void lj_vm_tnew_slow(void);
+LJ_ASMF void lj_vm_tnew_arr_fast(void);
+LJ_ASMF void lj_vm_tnew_hcolo_fast(void);
+LJ_ASMF void lj_vm_tnew_hash_fast(void);
+LJ_ASMF void lj_vm_tnew_mixed_fast(void);
+LJ_ASMF void lj_vm_tdup_arr_fast(void);
+LJ_ASMF void lj_vm_tdup_hcolo_fast(void);
+LJ_ASMF void lj_vm_tdup_hash_fast(void);
+LJ_ASMF void lj_vm_newref_str_fast(void);
 #endif
 #endif
 

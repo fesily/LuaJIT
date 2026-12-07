@@ -1159,7 +1159,9 @@ static void asm_snew(ASMState *as, IRIns *ir)
 }
 
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-static void asm_tnew_inline(ASMState *as, IRIns *ir);
+static void asm_tnew_stub(ASMState *as, IRIns *ir);
+static void asm_tdup_stub(ASMState *as, IRIns *ir);
+static void asm_newref_str_stub(ASMState *as, IRIns *ir);
 #endif
 
 static void asm_tnew(ASMState *as, IRIns *ir)
@@ -1167,8 +1169,8 @@ static void asm_tnew(ASMState *as, IRIns *ir)
   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_new1];
   IRRef args[2];
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  if (ir->op2 == 0 && ir->op1 <= LJ_MAX_COLOSIZE) {
-    asm_tnew_inline(as, ir);
+  if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_TNEW_FB_MAX_HBITS) {
+    asm_tnew_stub(as, ir);
     return;
   }
 #endif
@@ -1185,6 +1187,17 @@ static void asm_tdup(ASMState *as, IRIns *ir)
 {
   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_dup];
   IRRef args[2];
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  if (irref_isk(ir->op1)) {
+    const GCtab *kt = ir_ktab(IR(ir->op1));
+    if ((kt->asize <= LJ_MAX_COLOSIZE && kt->hmask == 0) ||
+        (kt->asize == 0 && kt->hmask > 0 &&
+         kt->hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u))) {
+      asm_tdup_stub(as, ir);
+      return;
+    }
+  }
+#endif
   asm_snap_prep(as);
   args[0] = ASMREF_L;  /* lua_State *L    */
   args[1] = ir->op1;   /* const GCtab *kt */
@@ -1383,6 +1396,12 @@ static void asm_newref(ASMState *as, IRIns *ir)
   IRRef args[3];
   if (ir->r == RID_SINK)
     return;
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  if (irref_isk(ir->op2) && irt_isstr(IR(ir->op2)->t)) {
+    asm_newref_str_stub(as, ir);
+    return;
+  }
+#endif
   asm_snap_prep(as);
   args[0] = ASMREF_L;     /* lua_State *L */
   args[1] = ir->op1;      /* GCtab *t     */

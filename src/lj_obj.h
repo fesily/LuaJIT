@@ -555,6 +555,14 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #endif
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
+#if defined(STARVEJIT) && LJ_GC64
+/* Bit 6 of GCtab.colo marks colocated GCtab + Node[1<<hbits] (hbits = 1..3 -> 112/160/256B).
+** Bit 7 (sign bit, colo < 0) marks separated hash part, matching array-colocation convention.
+*/
+#define SJ_TAB_COLO_HASH	0x40
+#define SJ_TAB_COLO_HASH_MAX	3u
+#define sizetabcolohash(hbits)	(((size_t)1u << (hbits))*sizeof(Node) + sizeof(GCtab))
+#endif
 #define tabref(r)	((GCtab *)gcref((r)))
 #define noderef(r)	(mref((r), Node))
 #define nextnode(n)	(mref((n)->next, Node))
@@ -750,7 +758,8 @@ typedef struct SJProtoTpl {
   uint8_t  hbits;        /* 1..6 */
   uint8_t  nchains;      /* Non-NULL collision chain count (0..32) */
   uint8_t  nomm_safe;    /* 1 if zero fast-metamethod keys -> cloned t->nomm = 0xff */
-  uint8_t  pad;
+  uint8_t  fb_gen;       /* SJTNewFB generation tag (for post-template growth voting). */
+  uint16_t fb_slot;      /* SJTNewFB slot + 1 (0 = untracked, for hbits < MAX growth). */
   uint8_t  chain_src[SJ_PROTO_TPL_MAX_CHAINS];
   uint8_t  chain_dst[SJ_PROTO_TPL_MAX_CHAINS];
 } SJProtoTpl;
@@ -858,6 +867,7 @@ typedef struct global_State {
   uint32_t sj_ccall_poly_ext_cap; /* Capacity of sj_ccall_poly_ext. */
   uint8_t sj_prof_alloc_on;       /* Mirrored sj_prof_alloc_flag for inline JIT TNEW check. */
   uint8_t sj_gc_defer_streak;     /* Consecutive heavy frames with deferred GC (0..12). */
+  int64_t sj_prof_alloc_countdown;/* Per-state byte countdown for inline JIT/C alloc sampling. */
 #if LJ_GC64
   uint8_t sj_tnew_presize;        /* Adaptive TNEW(0,0) pre-sizing enabled flag. */
   uint8_t sj_tnew_presize_locked; /* Set if STARVEJIT_TNEW_PRESIZE=0 overrides API. */
