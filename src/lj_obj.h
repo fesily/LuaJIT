@@ -584,11 +584,11 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
 #if defined(STARVEJIT) && LJ_GC64
-/* Bit 6 of GCtab.colo marks colocated GCtab + Node[1<<hbits] (hbits = 1..5 -> 112/160/256/448/832B).
+/* Bit 6 of GCtab.colo marks colocated GCtab + Node[1<<hbits] (hbits = 1..6 -> 112/160/256/448/832/1600B).
 ** Bit 7 (sign bit, colo < 0) marks separated hash part, matching array-colocation convention.
 */
 #define SJ_TAB_COLO_HASH	0x40
-#define SJ_TAB_COLO_HASH_MAX	5u
+#define SJ_TAB_COLO_HASH_MAX	6u
 #define sizetabcolohash(hbits)	(((size_t)1u << (hbits))*sizeof(Node) + sizeof(GCtab))
 #endif
 #define tabref(r)	((GCtab *)gcref((r)))
@@ -763,7 +763,8 @@ typedef struct SJUdMtCache {
 /* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (24B/slot, 192KB lazy). */
 #define SJ_TNEW_FB_SLOTS		16384u
 #define SJ_TNEW_FB_MASK			(SJ_TNEW_FB_SLOTS - 1u)
-#define SJ_TNEW_FB_MAX_HBITS		6u	/* 64 nodes = 1536B = SJ_SLAB_MAX_SIZE */
+#define SJ_SLAB_MAX_HBITS		6u	/* 64 nodes = 1536B (+64B GCtab = 1600B = SJ_SLAB_MAX_SIZE) */
+#define SJ_TNEW_FB_MAX_HBITS		9u	/* Presize up to 512 nodes (12KB; hbits 7..9 non-slab!) */
 #define SJ_TNEW_FB_MAX_AIDX		4u	/* array levels {0, 2, 4, 8, 16} */
 
 #define SJ_PROTO_TPL_MAX		2048u
@@ -809,15 +810,16 @@ typedef struct SJTNewFB {
   uint8_t decay_cnt;	/* Allocation counter (decays votes every 64 allocs). */
   uint8_t tpl_state;	/* 0=idle, 1=probing1, 2=probing2, 3=ready, 4=disabled. */
   uint8_t alloc_cnt;	/* Saturating allocation counter for template learning. */
-  uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..6). */
+  uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..9). */
+  uint8_t pad[5];
 } SJTNewFB;
-LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 24);
+LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 32);
 #endif
 
 #if !defined(LUAJIT_USE_VALGRIND)
 #define SJ_USE_SLAB		1
-#define SJ_SLAB_NCLASSES	24u
-#define SJ_SLAB_MAX_SIZE	1536u
+#define SJ_SLAB_NCLASSES	25u
+#define SJ_SLAB_MAX_SIZE	1600u
 
 typedef struct SJSlabChunk {
   struct SJSlabChunk *next;
@@ -835,7 +837,6 @@ typedef struct SJSlabBin {
 
 typedef struct SJSlabState {
   SJSlabBin bins[SJ_SLAB_NCLASSES];
-  SJSlabChunk *chunks[SJ_SLAB_NCLASSES];
 } SJSlabState;
 
 #if LJ_64

@@ -2710,6 +2710,34 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov PC, [BASE-8]			// Fetch FRAME_CP + delta!
   |  mov MULTRES, RDd
   |  jmp ->vm_return
+  |
+  |->vm_mjit_direct_call_varg:
+  |  // Direct native Tier-2 -> Tier-1 vararg bridge trampoline (FRAME_CP + FRAME_VARG pre-built!).
+  |  // (lua_State *L, TValue *varg_base, int nres1, void *entry)
+  |  endbr
+  |  saveregs
+  |  mov SAVE_ERRF, 0
+  |  mov SAVE_NRES, CARG3d
+  |  mov SAVE_L, CARG1
+  |  mov r15, CARG1			// r15 = L (Tier-1 ABI)
+  |  mov rbx, CARG2			// rbx = varg_base (Tier-1 BASE)
+  |  mov r14, L:r15->glref		// r14 = DISPATCH
+  |  mov rax, L:r15->cframe
+  |  mov SAVE_CFRAME, rax
+  |  mov SAVE_PC, r15
+  |  add r14, GG_G2DISP
+  |  mov L:r15->cframe, rsp
+  |  mov [r14+DISPATCH_GL(cur_L)], r15
+  |  set_vmstate INTERP
+  |  mov L:r15->base, rbx
+  |  mov edx, 256			// Fixargs already copied + HASARG nil slot set!
+  |  call CARG4				// Direct native call to vararg pt->sj_mjit_entry!
+  |  // e_emit_return(is_vararg=1) already stripped FRAME_VARG -> rbx=c_base, [rbx-8]=FRAME_CP!
+  |  mov BASE, rbx
+  |  mov L:r15->base, BASE
+  |  mov PC, [BASE-8]
+  |  mov MULTRES, RDd
+  |  jmp ->vm_return
   |.endif
 #endif
   |
@@ -4107,8 +4135,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  jnz >2
   |  mov r8d, 1
   |2:					// r8 = tag
-  |  lea r10, [r9+r9*2]
-  |  shl r10, 3
+  |  mov r10d, r9d
+  |  shl r10, 5				// sizeof(SJTNewFB) == 32
   |  add r10, rax			// r10 = SJTNewFB *fb
   |  cmp r8, qword [r10+(int)offsetof(SJTNewFB, tag)]
   |  jne >8
@@ -4157,14 +4185,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >7
   |  jmp >6
   |2:
-  |  cmp ecx, SJ_TNEW_FB_MAX_HBITS
+  |  cmp ecx, SJ_SLAB_MAX_HBITS
   |  ja >8
   |  mov edx, 24
   |  shl edx, cl
   |  shl edx, 16
   |  mov r8d, ecx			// r8d = hbits (1..6)
-  |  // Exact slab class per hbits (1..5 colocated 112/160/256/448/832 -> 11/13/15/18/21; 6 split 1536 -> 23)
-  |  mov64 rax, 0x001715120f0d0b00ULL
+  |  // Exact colocated slab class per hbits (1..6 -> 112/160/256/448/832/1600 -> 11/13/15/18/21/24)
+  |  mov64 rax, 0x001815120f0d0b00ULL
   |  shl ecx, 3
   |  shr rax, cl
   |  movzx eax, al
@@ -4338,11 +4366,13 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov dword TAB:rax->sj_freetop_ofs, edx
   |  mov edx, dword [rcx+(int)offsetof(SJProtoTpl, str_bloom)]
   |  mov dword TAB:rax->sj_str_bloom, edx
-  |  // Branchless 1-load-per-node skeleton copy (val=-1, next=0, load only key;
-  |  // 3x less read bandwidth than full-node copy and zero XMM save/restore overhead!).
+  |  // Skeleton node copy: ERMS `rep movsb` for hbits == 6 (1536B, -13% on GC-warm h6!),
+  |  // branchless 1-load-per-node scalar loop for hbits 1..5 (48..768B, 3x less read BW).
   |  mov r10, rcx			// r10 = ptpl
   |  push rsi
   |  mov rsi, [r10+(int)offsetof(SJProtoTpl, raw_nodes)]
+  |  cmp r9d, 1536
+  |  jae >6
   |  mov rcx, r8			// dst cursor
   |  lea rdx, [r8+r9]			// dst end
   |5:
@@ -4359,6 +4389,15 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp rcx, rdx
   |  jb <5
   |  pop rsi
+  |  jmp >7
+  |6:
+  |  push rdi
+  |  mov rdi, r8
+  |  mov ecx, r9d
+  |  rep; movsb
+  |  pop rdi
+  |  pop rsi
+  |7:
   |  // Relocate 0..nchains collision chain links directly
   |  movzx edx, byte [r10+(int)offsetof(SJProtoTpl, nchains)]
   |  test edx, edx

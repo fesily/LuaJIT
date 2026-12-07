@@ -3241,7 +3241,7 @@ static void asm_tnew_stub(ASMState *as, IRIns *ir)
     uint32_t nsz = (1u << hbits) * (uint32_t)sizeof(Node);
     uint32_t node_cls = sj_slab_sz2cls[(nsz + 7u) >> 3];
     uint32_t packed = hbits | (node_cls << 8) | (nsz << 16);
-    lj_assertA(hbits > SJ_TAB_COLO_HASH_MAX && hbits <= SJ_TNEW_FB_MAX_HBITS &&
+    lj_assertA(hbits > SJ_TAB_COLO_HASH_MAX && hbits <= SJ_SLAB_MAX_HBITS &&
                sj_slab_sz2cls[(sizeof(GCtab) + 7u) >> 3] == 6u &&
                sj_slab_cls2sz[node_cls] == nsz,
                "bad stub TNEW hash");
@@ -3259,7 +3259,7 @@ static void asm_tnew_stub(ASMState *as, IRIns *ir)
                       (node_cls << 12) | ((tab_slot_sz >> 3) << 17) |
                       ((nsz >> 4) << 22);
     lj_assertA(asize >= 1 && asize <= LJ_MAX_COLOSIZE &&
-               hbits >= 1 && hbits <= SJ_TNEW_FB_MAX_HBITS &&
+               hbits >= 1 && hbits <= SJ_SLAB_MAX_HBITS &&
                tab_cls <= 15u && node_cls <= 31u &&
                (tab_slot_sz & 7u) == 0 && (tab_slot_sz >> 3) <= 31u &&
                (nsz & 15u) == 0 && (nsz >> 4) <= 127u &&
@@ -3328,7 +3328,7 @@ static void asm_tdup_stub(ASMState *as, IRIns *ir)
       uint32_t node_cls = sj_slab_sz2cls[(nsz + 7u) >> 3];
       uint32_t packed = hbits | (node_cls << 8) | (nsz << 16);
       lj_assertA(kt->asize == 0 && hbits > SJ_TAB_COLO_HASH_MAX &&
-                 hbits <= SJ_TNEW_FB_MAX_HBITS &&
+                 hbits <= SJ_SLAB_MAX_HBITS &&
                  sj_slab_sz2cls[(sizeof(GCtab) + 7u) >> 3] == 6u &&
                  sj_slab_cls2sz[node_cls] == nsz,
                  "bad stub TDUP hash");

@@ -455,13 +455,35 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
 
-    /* Fixed-arg Tier-1 callees use the direct native trampoline (bypasses vm_pcall + BC_JFUNCF);
-    ** vararg callees use lj_vm_pcall so BC_FUNCV rearranges the vararg frame. */
-    if (!(pt->flags & PROTO_VARARG))
+    /* Fixed-arg and non-NEEDSARG vararg Tier-1 callees use the direct native trampoline
+    ** (bypasses vm_pcall + BC_FUNCV); NEEDSARG vararg callees fall back to lj_vm_pcall. */
+    if (!(pt->flags & PROTO_VARARG)) {
       err = lj_vm_mjit_direct_call(L, c_base, is_multres ? 0 : (int)(nwant + 1u),
                                    pt->sj_mjit_entry);
-    else
+    } else if (!(pt->sj_flags & SJ_PROTO_NEEDSARG) &&
+               c_base + nargs + (1u + LJ_FR2) + pt->framesize + LUA_MINSTACK + 16u < tvref(L->maxstack)) {
+      TValue *varg_base = c_base + nargs + 1u + LJ_FR2;
+      uint32_t np = pt->numparams;
+      uint32_t j;
+      c_base[-1].ftsz = ((char *)c_base - (char *)jit_base) + FRAME_CP;
+      for (j = 0; j < np; j++) {
+        if (j < nargs) {
+          varg_base[j] = c_base[j];
+          setnilV(&c_base[j]);
+        } else {
+          setnilV(&varg_base[j]);
+        }
+      }
+      if ((pt->sj_flags & SJ_PROTO_HASARG))
+        setnilV(&varg_base[np]);
+      setfuncV(L, varg_base - (1u + LJ_FR2), fn);
+      varg_base[-1].ftsz = ((char *)varg_base - (char *)c_base) + FRAME_VARG;
+      L->top = varg_base + np + ((pt->sj_flags & SJ_PROTO_HASARG) ? 1u : 0u);
+      err = lj_vm_mjit_direct_call_varg(L, varg_base, is_multres ? 0 : (int)(nwant + 1u),
+                                        pt->sj_mjit_entry);
+    } else {
       err = lj_vm_pcall(L, c_base, is_multres ? 0 : (int)(nwant + 1u), 0);
+    }
 
     cur_stack = tvref(L->stack);
     res_top = L->top;

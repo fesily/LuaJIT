@@ -33,6 +33,7 @@
 #include "lj_prng.h"
 #ifdef STARVEJIT
 #include "sj_profiler.h"
+#include "lj_mjit.h"
 #endif
 #include <stdlib.h>
 
@@ -276,6 +277,10 @@ static void trace_unpatch(jit_State *J, GCtrace *T)
     if (bc_d(*pc) != T->traceno) return;
     lj_assertJ(op == BC_FUNCF, "bad original bytecode %d", op);
     *pc = T->startins;
+#if SJ_HAS_MJIT
+    if (gcref(T->startpt))
+      gco2pt(gcref(T->startpt))->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_T15_DIRECT;
+#endif
     break;
   default:  /* Already unpatched. */
     break;
@@ -2023,6 +2028,21 @@ static void trace_stop(jit_State *J)
     /* Patch bytecode of starting instruction in root trace. */
     setbc_op(pc, (int)op+(int)BC_JLOOP-(int)BC_LOOP);
     setbc_d(pc, traceno);
+#if SJ_HAS_MJIT
+    /* Small non-looping root BC_JFUNCF traces (e.g. LoadComponent, HasTag,
+    ** GetTime, IsValid): let Tier-1.5 callers call pt->sj_mjit_entry directly
+    ** (~8ns) instead of ~100ns lj_vm_call -> BC_JFUNCF -> LJ_TRLINK_RETURN
+    ** round-trips, while keeping BC_JFUNCF intact for Tier-2 inlining! */
+    if (J->parent == 0 &&
+        (J->cur.linktype == LJ_TRLINK_RETURN || J->cur.linktype == LJ_TRLINK_STITCH) &&
+        (J->cur.nins - REF_FIRST) <= 120 &&
+        !(pt->flags & PROTO_NOJIT) &&
+        !(pt->sj_mjit_flags & (SJ_MJIT_F_DISABLED | SJ_MJIT_F_FAILED))) {
+      pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_T15_DIRECT;
+    } else {
+      pt->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_T15_DIRECT;
+    }
+#endif
   addroot:
     /* Add to root trace chain in prototype. */
     J->cur.nextroot = pt->trace;

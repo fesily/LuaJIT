@@ -108,6 +108,11 @@ typedef struct GG_State {
 #endif
   ASMFunction dispatch[GG_LEN_DISP];	/* Instruction dispatch tables. */
   BCIns bcff[GG_NUM_ASMFF];		/* Bytecode for ASM fast functions. */
+#ifdef SJ_USE_SLAB
+  /* Cold chunk lists live after bcff to keep GG_State.J well within the
+  ** 10-bit lj_ir_ggfload FOLD key limit (4092B). */
+  SJSlabChunk *sj_slab_chunks[SJ_SLAB_NCLASSES];
+#endif
 } GG_State;
 
 #define GG_OFS(field)	((int)offsetof(GG_State, field))

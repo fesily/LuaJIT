@@ -2140,11 +2140,11 @@ void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 /* -- Allocator ----------------------------------------------------------- */
 
 #ifdef SJ_USE_SLAB
-/* 24-class segregated slab allocator with intrusive freelists (<= 1536B).
-** Includes exact 448B (hbits=4) and 832B (hbits=5) colocated hash-table bins. */
+/* 25-class segregated slab allocator with intrusive freelists (<= 1600B).
+** Includes exact 448B (hbits=4), 832B (hbits=5), and 1600B (hbits=6) colocated bins. */
 LJ_DATADEF const uint16_t sj_slab_cls2sz[SJ_SLAB_NCLASSES] = {
   16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96,
-  112, 128, 160, 192, 256, 320, 384, 448, 512, 768, 832, 1024, 1536
+  112, 128, 160, 192, 256, 320, 384, 448, 512, 768, 832, 1024, 1536, 1600
 };
 
 LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
@@ -2180,7 +2180,9 @@ LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
   23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
   23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
   23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
-  23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23
+  23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+  /* 193..200 (1537..1600B) */
+  24, 24, 24, 24, 24, 24, 24, 24
 };
 
 LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
@@ -2215,10 +2217,10 @@ LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
     g->allocf(g->allocd, chunk, csz, 0);
     return NULL;
   }
-  chunk->next = g->sj_slab.chunks[cls];
+  chunk->next = G2GG(g)->sj_slab_chunks[cls];
   chunk->chunk_size = csz;
   chunk->total_slots = nslots;
-  g->sj_slab.chunks[cls] = chunk;
+  G2GG(g)->sj_slab_chunks[cls] = chunk;
   bin->nchunks++;
   slots = (char *)chunk + sizeof(SJSlabChunk);
   bin->bump = slots + slot_sz;
@@ -2310,7 +2312,7 @@ void sj_slab_trim(global_State *g)
         cap = SJ_SLAB_TRIM_STACK;
       }
     }
-    for (ch = g->sj_slab.chunks[cls]; ch != NULL && n < cap; ch = ch->next) {
+    for (ch = G2GG(g)->sj_slab_chunks[cls]; ch != NULL && n < cap; ch = ch->next) {
       uintptr_t lo = (uintptr_t)((char *)ch + sizeof(SJSlabChunk));
       uintptr_t hi = lo + (uintptr_t)ch->total_slots * slot_sz;
       ents[n].lo = lo;
@@ -2395,7 +2397,7 @@ void sj_slab_trim(global_State *g)
       if (ents[i].empty)
         ents[i].chunk->total_slots = 0;
     }
-    pp = &g->sj_slab.chunks[cls];
+    pp = &G2GG(g)->sj_slab_chunks[cls];
     while ((ch = *pp) != NULL) {
       if (ch->total_slots == 0) {
         *pp = ch->next;
@@ -2416,7 +2418,7 @@ void sj_slab_destroy(global_State *g)
   uint32_t cls;
   for (cls = 0; cls < SJ_SLAB_NCLASSES; cls++) {
     SJSlabBin *bin = &g->sj_slab.bins[cls];
-    SJSlabChunk *ch = g->sj_slab.chunks[cls];
+    SJSlabChunk *ch = G2GG(g)->sj_slab_chunks[cls];
 #ifdef LUA_USE_ASSERT
     {
       uint32_t slot_sz = sj_slab_cls2sz[cls];
@@ -2444,7 +2446,7 @@ void sj_slab_destroy(global_State *g)
       g->allocf(g->allocd, ch, ch->chunk_size, 0);
       ch = next;
     }
-    g->sj_slab.chunks[cls] = NULL;
+    G2GG(g)->sj_slab_chunks[cls] = NULL;
     bin->freelist = NULL;
     bin->bump = NULL;
     bin->bump_end = NULL;

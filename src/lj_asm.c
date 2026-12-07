@@ -1173,7 +1173,7 @@ static void asm_tnew(ASMState *as, IRIns *ir)
   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_tab_new1];
   IRRef args[2];
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_TNEW_FB_MAX_HBITS) {
+  if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_SLAB_MAX_HBITS) {
     asm_tnew_stub(as, ir);
     return;
   }
@@ -1196,7 +1196,7 @@ static void asm_tdup(ASMState *as, IRIns *ir)
     const GCtab *kt = ir_ktab(IR(ir->op1));
     if ((kt->asize <= LJ_MAX_COLOSIZE && kt->hmask == 0) ||
         (kt->asize == 0 && kt->hmask > 0 &&
-         kt->hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u))) {
+         kt->hmask <= ((1u << SJ_SLAB_MAX_HBITS) - 1u))) {
       asm_tdup_stub(as, ir);
       return;
     }
@@ -2476,7 +2476,7 @@ static void asm_setup_regsp(ASMState *as)
     case IR_TNEW:
       ir->prev = REGSP_HINT(RID_RET);
       if (inloop) {
-	if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_TNEW_FB_MAX_HBITS)
+	if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_SLAB_MAX_HBITS)
 	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX));
 	else
 	  as->modset |= RSET_SCRATCH;
@@ -2488,7 +2488,7 @@ static void asm_setup_regsp(ASMState *as)
 	const GCtab *kt = irref_isk(ir->op1) ? ir_ktab(IR(ir->op1)) : NULL;
 	if (kt && ((kt->asize <= LJ_MAX_COLOSIZE && kt->hmask == 0) ||
 		   (kt->asize == 0 && kt->hmask > 0 &&
-		    kt->hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u))))
+		    kt->hmask <= ((1u << SJ_SLAB_MAX_HBITS) - 1u))))
 	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
 	else
 	  as->modset |= RSET_SCRATCH;

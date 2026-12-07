@@ -94,7 +94,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 #if defined(STARVEJIT) && defined(SJ_USE_SLAB) && LJ_GC64
   global_State *g = G(L);
   if (LJ_LIKELY(!g->sj_prof_alloc_on && asize <= LJ_MAX_COLOSIZE &&
-                hbits <= SJ_TNEW_FB_MAX_HBITS)) {
+                hbits <= SJ_SLAB_MAX_HBITS)) {
     if (asize == 0 && hbits >= 1u && hbits <= SJ_TAB_COLO_HASH_MAX) {
       uint32_t hsize = 1u << hbits;
       GCSize totalsz = (GCSize)sizetabcolohash(hbits);
@@ -652,12 +652,12 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
           SJTplProbe *pr = &g->sj_tpl_probes[pidx];
           GCtab *t1 = pr->tab;
           if (fb->asize_idx != 0 || t1->asize != 0 ||
-              t1->hmask > (1u << SJ_TNEW_FB_MAX_HBITS) - 1u) {
+              t1->hmask > (1u << SJ_SLAB_MAX_HBITS) - 1u) {
             fb->tpl_state = 4;
             fb->tpl_id = 0xffffu;
             fb->probe_idx = 0;
             sj_tpl_release_probe(g, pidx);
-          } else if (fb->hbits < 1u || fb->hbits > SJ_TNEW_FB_MAX_HBITS ||
+          } else if (fb->hbits < 1u || fb->hbits > SJ_SLAB_MAX_HBITS ||
                      t1->hmask != (1u << fb->hbits) - 1u) {
             fb->tpl_state = 0;
             fb->probe_idx = 0;
@@ -708,12 +708,12 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
           SJTplProbe *pr = &g->sj_tpl_probes[pidx];
           GCtab *t2 = pr->tab;
           if (fb->asize_idx != 0 || t2->asize != 0 ||
-              t2->hmask > (1u << SJ_TNEW_FB_MAX_HBITS) - 1u) {
+              t2->hmask > (1u << SJ_SLAB_MAX_HBITS) - 1u) {
             fb->tpl_state = 4;
             fb->tpl_id = 0xffffu;
             fb->probe_idx = 0;
             sj_tpl_release_probe(g, pidx);
-          } else if (fb->hbits < 1u || fb->hbits > SJ_TNEW_FB_MAX_HBITS ||
+          } else if (fb->hbits < 1u || fb->hbits > SJ_SLAB_MAX_HBITS ||
                      t2->hmask != (1u << fb->hbits) - 1u) {
             fb->tpl_state = 0;
             fb->probe_idx = 0;
@@ -759,7 +759,7 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
           fb->probe_idx = 0;
         }
       } else if (fb->tpl_state == 0u && fb->asize_idx == 0u &&
-                 fb->hbits >= 1u && fb->hbits <= SJ_TNEW_FB_MAX_HBITS &&
+                 fb->hbits >= 1u && fb->hbits <= SJ_SLAB_MAX_HBITS &&
                  fb->alloc_cnt >= 4u &&
                  g->sj_tpl_count < SJ_PROTO_TPL_MAX) {
         int pidx = sj_tpl_alloc_probe(g);
@@ -1014,7 +1014,7 @@ GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt)
   GCSize tsz = asize > 0 ? sizetabcolo(asize) : (GCSize)sizeof(GCtab);
   GCtab *t;
   lj_assertL((asize <= LJ_MAX_COLOSIZE && hmask == 0) ||
-             (asize == 0 && hmask > 0 && hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u)),
+             (asize == 0 && hmask > 0 && hmask <= ((1u << SJ_SLAB_MAX_HBITS) - 1u)),
              "bad lj_tab_dup_slab_slow template");
   if (hmask > 0) {
     uint32_t hsize = hmask + 1u;
@@ -1513,8 +1513,10 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
       fb = &g->sj_tnew_fb[fb_slot - 1u];
       if (fb_gen == fb->gen) {
 	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
-	uint8_t voted_h = t->sj_fb_voted & 0x07u;
-	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x07u;
+	uint8_t vidx = (uint8_t)((t->sj_fb_voted & 0x07u) |
+				 (((t->sj_fb_voted >> 4) & 0x07u) << 3));
+	uint8_t voted_h = (uint8_t)(vidx % 10u);
+	uint8_t voted_a = (uint8_t)(vidx / 10u);
 	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 3u);
 	uint8_t a_thresh = (fb->tpl_state == 3u) ? 10u : (fb->asize_idx == 0u ? 1u : 5u);
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
@@ -1526,9 +1528,10 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	      fb->hbits = (uint8_t)lvl;
 	      fb->h_lvl_votes[lvl - 1u] = 0;
 	      if (fb->tpl_state == 3u) {
-	        /* Upgrade proto-template to larger hbits: re-probe once at new size. */
-	        fb->tpl_state = 0;
-	        fb->tpl_id = 0;
+	        /* Upgrade proto-template to larger hbits: re-probe once at new size
+	        ** (or disable template if hbits > SJ_SLAB_MAX_HBITS). */
+	        fb->tpl_state = (fb->hbits <= SJ_SLAB_MAX_HBITS) ? 0u : 4u;
+	        fb->tpl_id = (fb->hbits <= SJ_SLAB_MAX_HBITS) ? 0u : 0xffffu;
 	        fb->probe_idx = 0;
 	      }
 	    }
@@ -1549,7 +1552,8 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	    }
 	  }
 	}
-	t->sj_fb_voted = (uint8_t)(flags | (voted_a << 4) | voted_h);
+	vidx = (uint8_t)(voted_h + voted_a * 10u);
+	t->sj_fb_voted = (uint8_t)(flags | (vidx & 0x07u) | ((vidx & 0x38u) << 1));
       } else {
 	t->sj_fb_slot = 0;
       }
@@ -1912,7 +1916,7 @@ need_rehash:
     na = bestasize(bins, &asize);
     total -= na;
     hbits = hsize2hbits(total);
-    if (asize != t->asize || hbits == 0 || hbits > SJ_TNEW_FB_MAX_HBITS)
+    if (asize != t->asize || hbits == 0 || hbits > SJ_SLAB_MAX_HBITS)
       return NULL;
     hsize = 1u << hbits;
     nsz = (GCSize)hsize * (GCSize)sizeof(Node);
@@ -2073,7 +2077,7 @@ need_rehash:
     na = bestasize(bins, &asize);
     total -= na;
     hbits = hsize2hbits(total);
-    if (asize != t->asize || hbits == 0 || hbits > SJ_TNEW_FB_MAX_HBITS)
+    if (asize != t->asize || hbits == 0 || hbits > SJ_SLAB_MAX_HBITS)
       return NULL;
     hsize = 1u << hbits;
     nsz = (GCSize)hsize * (GCSize)sizeof(Node);

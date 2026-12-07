@@ -1366,32 +1366,71 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     J->needsnap = 1;  /* Stop catching on-trace errors. */
   }
   /* Return to lower frame via interpreter for unhandled cases. */
-  if (J->framedepth == 0 && J->pt && bc_isret(bc_op(*J->pc)) &&
-       (!frame_islua(frame) ||
-	(J->parent == 0 && J->exitno == 0 &&
-	 !bc_isret(bc_op(J->cur.startins)))
+  if (J->framedepth == 0 && J->pt && bc_isret(bc_op(*J->pc))) {
+    int sj_stop_ret = 0;
 #ifdef STARVEJIT
-	|| (J->parent != 0 &&
-	    J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 700 : 1500))
-#endif
-       )) {
-#ifdef STARVEJIT
-    /* A loop root trace (e.g. _is_a's while loop) that returns out of the
-    ** function must abort with LLEAVE rather than emitting a bogus
-    ** LJ_TRLINK_RETURN BC_JLOOP that blocks outer loops from inlining it.
-    */
-    if (J->parent == 0 && J->exitno == 0) {
-      BCOp sop = bc_op(J->cur.startins);
-      if (sop == BC_LOOP || sop == BC_FORL || sop == BC_ITERL || sop == BC_ITERN)
-        lj_trace_err(J, LJ_TRERR_LLEAVE);
+    /* P3a: Prevent a non-Lua root call (e.g. C++/pcall entry into recursive
+    ** BehaviourNode:Stop) from poisoning a loop root's return exit with an
+    ** unconditional LJ_TRLINK_RETURN side trace! Abort so the next recursive
+    ** Lua-to-Lua return compiles IR_RETF -> direct jump back into the loop. */
+    if (J->parent != 0 && J->parent == J->cur.root && !frame_islua(frame) &&
+        J->retdepth == 0) {
+      GCtrace *R = traceref(J, J->cur.root);
+      if (R && J->pt == &gcref(R->startpt)->pt) {
+        BCOp rop = bc_op(R->startins);
+        if (rop == BC_LOOP || rop == BC_FORL || rop == BC_ITERL || rop == BC_ITERN)
+          lj_trace_err(J, LJ_TRERR_NYIRETL);
+      }
     }
+    if (!frame_islua(frame) ||
+        (J->parent == 0 && J->exitno == 0 &&
+         !bc_isret(bc_op(J->cur.startins)))) {
+      sj_stop_ret = 1;
+    } else if (J->parent != 0 &&
+               (J->retdepth >= 2 ||
+                J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 350 : 1500))) {
+      /* P4: Cap side-trace return cascades unless returning directly into
+      ** the root trace's own loop proto (keeps recursive tree walks linked!). */
+      int to_root_loop = 0;
+      if (J->cur.root) {
+        GCtrace *R = traceref(J, J->cur.root);
+        BCIns callins = *(frame_pc(frame) - 1);
+        BCReg cbase = bc_a(callins);
+        GCproto *rpt = funcproto(frame_func(frame - (cbase + 1 + LJ_FR2)));
+        if (R && rpt == &gcref(R->startpt)->pt) {
+          BCOp rop = bc_op(R->startins);
+          if (rop == BC_LOOP || rop == BC_FORL || rop == BC_ITERL || rop == BC_ITERN)
+            to_root_loop = 1;
+        }
+      }
+      if (!to_root_loop)
+        sj_stop_ret = 1;
+    }
+#else
+    if (!frame_islua(frame) ||
+        (J->parent == 0 && J->exitno == 0 &&
+         !bc_isret(bc_op(J->cur.startins))))
+      sj_stop_ret = 1;
 #endif
-    /* NYI: specialize to frame type and return directly, not via RET*. */
-    for (i = 0; i < (ptrdiff_t)rbase; i++)
-      J->base[i] = 0;  /* Purge dead slots. */
-    J->maxslot = rbase + (BCReg)gotresults;
-    lj_record_stop(J, LJ_TRLINK_RETURN, 0);  /* Return to interpreter. */
-    return;
+    if (sj_stop_ret) {
+#ifdef STARVEJIT
+      /* A loop root trace (e.g. _is_a's while loop) that returns out of the
+      ** function must abort with LLEAVE rather than emitting a bogus
+      ** LJ_TRLINK_RETURN BC_JLOOP that blocks outer loops from inlining it.
+      */
+      if (J->parent == 0 && J->exitno == 0) {
+        BCOp sop = bc_op(J->cur.startins);
+        if (sop == BC_LOOP || sop == BC_FORL || sop == BC_ITERL || sop == BC_ITERN)
+          lj_trace_err(J, LJ_TRERR_LLEAVE);
+      }
+#endif
+      /* NYI: specialize to frame type and return directly, not via RET*. */
+      for (i = 0; i < (ptrdiff_t)rbase; i++)
+        J->base[i] = 0;  /* Purge dead slots. */
+      J->maxslot = rbase + (BCReg)gotresults;
+      lj_record_stop(J, LJ_TRLINK_RETURN, 0);  /* Return to interpreter. */
+      return;
+    }
   }
   if (frame_isvarg(frame)) {
     BCReg cbase = (BCReg)frame_delta(frame);
@@ -2167,11 +2206,6 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
            ) {
           sj_poly_mm = 1;
         } else if (!tref_isk(getcurrf(J))) {
-          /* Polymorphic OOP receiver (`self` in a polymorphic closure whose
-          ** dynamic metatable was loaded in this trace, or a PROTO_CLC_POLY
-          ** constructor like class.lua operating on per-closure tables):
-          ** avoid monomorphic EQ(hmask) + HREFK that causes N-way side-trace
-          ** chains across subclasses with different field counts! */
           if (J->pt->flags >= PROTO_CLC_POLY) {
             sj_poly_mm = 1;
           } else {
@@ -3008,7 +3042,14 @@ static void rec_func_setup(jit_State *J)
   /* Fill up missing parameters with nil. */
   for (s = J->maxslot; s < numparams; s++)
     J->base[s] = TREF_NIL;
-  /* The remaining slots should never be read before they are written. */
+  /* The remaining slots should never be read before they are written
+  ** (except Lua 5.1 implicit local 'arg' at slot numparams when HASARG is set). */
+#ifdef STARVEJIT
+  if ((pt->sj_flags & SJ_PROTO_HASARG)) {
+    J->base[numparams] = TREF_NIL;
+    J->maxslot = numparams + 1;
+  } else
+#endif
   J->maxslot = numparams;
 }
 
@@ -3864,8 +3905,8 @@ void lj_record_ins(jit_State *J)
     */
     if (J->parent != 0 && op == BC_CALL) {
       IRRef cut_lim = J2G(J)->sj_mjit_enabled
-        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1100)
-        : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
+        ? (IRRef)(J->retdepth > 0 ? 400 : 1100)
+        : (IRRef)(J->retdepth > 0 ? 400 : 1500);
       if (J->cur.nins >= REF_FIRST + cut_lim) {
         lj_record_stop(J, LJ_TRLINK_INTERP, 0);
         return;
@@ -3881,7 +3922,7 @@ void lj_record_ins(jit_State *J)
   case BC_CALLT:
 #ifdef STARVEJIT
     if (J->parent != 0 && op == BC_CALLT &&
-        J->cur.nins >= REF_FIRST + (J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500)) {
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 400 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }

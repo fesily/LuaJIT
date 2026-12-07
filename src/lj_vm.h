@@ -66,6 +66,7 @@ LJ_ASMF char lj_vm_exit_interp[];
 LJ_ASMF void lj_vm_mjit_osr_exit(void);
 #if !LJ_DUALNUM
 LJ_ASMF int lj_vm_mjit_direct_call(lua_State *L, TValue *base, int nres1, void *entry);
+LJ_ASMF int lj_vm_mjit_direct_call_varg(lua_State *L, TValue *varg_base, int nres1, void *entry);
 #endif
 #endif
 
