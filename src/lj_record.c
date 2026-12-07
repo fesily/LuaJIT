@@ -669,12 +669,7 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
       if ((ev != LOOPEV_ENTERLO &&
 	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0) {
 #ifdef STARVEJIT
-	/* Only bridge to Tier-1.5 when loopunroll is actually exhausted
-	** (a genuine multi-iteration loop), NOT when a tiny 1-2 iteration
-	** helper like RemoveByValue merely exceeded 24 IR in a root trace.
-	*/
-	if (J->loopunroll < 0 &&
-	    J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
 	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
 	  J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
 	  J->pt->sj_mjit_t2_cnt = 0;
@@ -732,6 +727,8 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   uint32_t i, cnt = 0;
   if (J->framedepth <= 0 || J->sj_itern_unroll <= 0)
     return 0;
+  if (!tref_isk(getcurrf(J)))
+    return 0;
   if (J->cur.nins >= REF_FIRST + 700)
     return 0;
   if (ira < 2)
@@ -740,7 +737,7 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   if (nextop != BC_ITERL && nextop != BC_IITERL && nextop != BC_JITERL)
     return 0;
   ofs = bc_j(pc[1]) + 2;
-  if (ofs >= 0 || ofs < -16)
+  if (ofs >= 0 || ofs < -10)
     return 0;
   for (p = pc + ofs; p < pc; p++) {
     BCOp bop = bc_op(*p);
@@ -3984,30 +3981,14 @@ void lj_record_ins(jit_State *J)
     break;
 
 #ifdef STARVEJIT
-  case BC_IFORL: {
-    LoopEvent ev = rec_for(J, pc+((ptrdiff_t)rc-BCBIAS_J), 1);
-    if (ev != LOOPEV_LEAVE) {
-      if ((J->framedepth > 0 || J->parent != 0) && pc != J->startpc &&
-          J->cur.nins < REF_FIRST + 700 && J->sj_itern_unroll > 0) {
-        J->sj_itern_unroll--;
-      } else {
-        lj_trace_err(J, LJ_TRERR_BLACKL);
-      }
-    }
+  case BC_IFORL:
+    if (rec_for(J, pc+((ptrdiff_t)rc-BCBIAS_J), 1) != LOOPEV_LEAVE)
+      lj_trace_err(J, LJ_TRERR_BLACKL);
     break;
-  }
-  case BC_IITERL: {
-    LoopEvent ev = rec_iterl(J, *pc);
-    if (ev != LOOPEV_LEAVE) {
-      if ((J->framedepth > 0 || J->parent != 0) && pc != J->startpc &&
-          J->cur.nins < REF_FIRST + 700 && J->sj_itern_unroll > 0) {
-        J->sj_itern_unroll--;
-      } else {
-        lj_trace_err(J, LJ_TRERR_BLACKL);
-      }
-    }
+  case BC_IITERL:
+    if (rec_iterl(J, *pc) != LOOPEV_LEAVE)
+      lj_trace_err(J, LJ_TRERR_BLACKL);
     break;
-  }
 #else
   case BC_IFORL:
   case BC_IITERL:
@@ -4261,7 +4242,12 @@ void lj_record_setup(jit_State *J)
   J->cur.nk = REF_TRUE;
 
   J->startpc = J->pc;
+#ifdef STARVEJIT
+  if (J->pt)
+    setmref(J->cur.startpc, J->pc);
+#else
   setmref(J->cur.startpc, J->pc);
+#endif
   if (J->parent) {  /* Side trace. */
     GCtrace *T = traceref(J, J->parent);
     TraceNo root = T->root ? T->root : J->parent;
@@ -4270,7 +4256,7 @@ void lj_record_setup(jit_State *J)
     /* Check whether we could at least potentially form an extra loop. */
     if (J->exitno == 0 && T->snap[0].nent == 0) {
       /* We can narrow a FORL for some side traces, too. */
-      if (J->pc > proto_bc(J->pt) && bc_op(J->pc[-1]) == BC_JFORI &&
+      if (J->pt && J->pc > proto_bc(J->pt) && bc_op(J->pc[-1]) == BC_JFORI &&
 	  bc_d(J->pc[bc_j(J->pc[-1])-1]) == root) {
 	lj_snap_add(J);
 	rec_for_loop(J, J->pc-1, &J->scev, 1);

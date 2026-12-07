@@ -1729,8 +1729,18 @@ setpenalty:
 static void trace_start(jit_State *J)
 {
   TraceNo traceno;
-
+  GCproto *start_pt = J->pt;
+#ifdef STARVEJIT
+  if (!start_pt && J->parent != 0 && bc_op(*J->pc) == BC_FUNCC &&
+      frame_islua(J->L->base - 1)) {
+    TValue *pframe = frame_prevl(J->L->base - 1);
+    if (pframe > tvref(J->L->stack) && isluafunc(frame_func(pframe)))
+      start_pt = funcproto(frame_func(pframe));
+  }
+  if (!start_pt || (start_pt->flags & PROTO_NOJIT)) {  /* JIT disabled for this proto? */
+#else
   if ((J->pt->flags & PROTO_NOJIT)) {  /* JIT disabled for this proto? */
+#endif
     if (J->parent == 0 && J->exitno == 0 && bc_op(*J->pc) != BC_ITERN) {
       /* Lazy bytecode patching to disable hotcount events. */
       lj_assertJ(bc_op(*J->pc) == BC_FORL || bc_op(*J->pc) == BC_ITERL ||
@@ -1790,7 +1800,11 @@ static void trace_start(jit_State *J)
 #ifdef STARVEJIT
   J->sj_tc_rec_len = 0;
 #endif
-  setgcref(J->cur.startpt, obj2gco(J->pt));
+  setgcref(J->cur.startpt, obj2gco(start_pt));
+#ifdef STARVEJIT
+  if (!J->pt && frame_islua(J->L->base - 1))
+    setmref(J->cur.startpc, frame_pc(J->L->base - 1) - 1);
+#endif
 
   lj_vmevent_send_(J2G(J), TRACE,
     TValue savetv = J2G(J)->tmptv;
@@ -1800,7 +1814,7 @@ static void trace_start(jit_State *J)
     setstrV(V, V->top++, lj_str_newlit(V, "start"));
     setintV(V->top++, traceno);
     setfuncV(V, V->top++, J->fn);
-    setintV(V->top++, proto_bcpos(J->pt, J->pc));
+    setintV(V->top++, J->pt ? (int32_t)proto_bcpos(J->pt, J->pc) : -1);
     if (J->parent) {
       setintV(V->top++, J->parent);
       setintV(V->top++, J->exitno);
@@ -2641,7 +2655,13 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
   if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
     return;
   if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
+#ifdef STARVEJIT
+      (isluafunc(curr_func(J->L)) ||
+       (bc_op(*pc) == BC_FUNCC && J->L->base > tvref(J->L->stack) + 1 &&
+        frame_islua(J->L->base - 1))) &&
+#else
       isluafunc(curr_func(J->L)) &&
+#endif
       snap->count != SNAPCOUNT_DONE &&
       ++snap->count >= J->param[JIT_P_hotexit]) {
     lj_assertJ(J->state == LJ_TRACE_IDLE, "hot side exit while recording");

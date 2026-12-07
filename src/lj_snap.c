@@ -334,6 +334,9 @@ static BCReg snap_usedef_frame(jit_State *J, GCproto *pt, TValue *fbase,
 static BCReg snap_usedef(jit_State *J, uint8_t *udf,
 			 const BCIns *pc, BCReg maxslot)
 {
+#ifdef STARVEJIT
+  if (!J->pt) return maxslot;
+#endif
   return snap_usedef_frame(J, J->pt, J->L->base, udf, pc, maxslot);
 }
 
@@ -367,6 +370,9 @@ void lj_snap_purge(jit_State *J)
 {
   uint8_t udf[SNAP_USEDEF_SLOTS];
   BCReg s, maxslot = J->maxslot;
+#ifdef STARVEJIT
+  if (!J->pt) return;
+#endif
   if (bc_op(*J->pc) == BC_FUNCV && maxslot > J->pt->numparams)
     maxslot = J->pt->numparams;
   s = snap_usedef(J, udf, J->pc, maxslot);

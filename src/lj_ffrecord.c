@@ -1178,9 +1178,13 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   if (!e || (e->flags & SJ_CCALL_BLACKLIST))
     goto fallback;
 
-  /* Check for host-registered direct-to-native C++ intrinsic match. */
+  /* Check for host-registered direct-to-native C++ intrinsic match.
+  ** Skip Direct-Bridge on the entry BC_FUNCC of a side trace (J->parent != 0
+  ** && J->cur.nsnap == 1): the parent already tried Direct-Bridge and deopted
+  ** here, so emit in-trace sj_jit_ccall instead and continue in Tier-2! */
   de = sj_direct_lookup(g, J->fn);
-  if (de && sj_direct_check_pre(J, rd, de, nargs, nwant))
+  if (de && !(J->parent != 0 && J->cur.nsnap == 1) &&
+      sj_direct_check_pre(J, rd, de, nargs, nwant))
     J->sj_direct_match = de;
 
   /* Take pre-call snapshot at BC_FUNCC (re-executes cleanly if stack tight or throw). */
