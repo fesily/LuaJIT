@@ -1468,9 +1468,11 @@ static int mjit_try_ff_fast(lua_State *L, TValue *base, GCfunc *fn, TValue *args
       if (tvistab(&args[1])) {
         GCtab *nmt = tabV(&args[1]);
         setgcref(t->metatable, obj2gco(nmt));
+        sj_tab_clear_nometa_index(t);
         lj_gc_objbarriert(L, t, nmt);
       } else {
         setgcrefnull(t->metatable);
+        sj_tab_clear_nometa_index(t);
       }
       copyTV(L, &res[0], &args[0]);
       mjit_store_res(L, base, dst, nres1, res, 1u);
@@ -1745,6 +1747,7 @@ enum {
 
 #define OFS_TAB_MARKED	((int32_t)offsetof(GCtab, marked))
 #define OFS_TAB_NOMM	((int32_t)offsetof(GCtab, nomm))
+#define OFS_TAB_SJFLAGS	((int32_t)offsetof(GCtab, sj_fb_voted))
 #define OFS_TAB_FBSLOT	((int32_t)offsetof(GCtab, sj_fb_slot))
 #define OFS_TAB_FBGEN	((int32_t)offsetof(GCtab, sj_fb_gen))
 #define OFS_TAB_ARRAY	((int32_t)offsetof(GCtab, array))
@@ -1840,6 +1843,8 @@ LJ_STATIC_ASSERT(sizeof(Node) == 24);
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_tpl_clock))
 #define OFS_DISP_PROP_OK \
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_prop_builtins_ok))
+#define OFS_DISP_MT2_EPOCH \
+  (GG_DISP2G + (int32_t)offsetof(global_State, sj_mt2_index_epoch))
 #define OFS_DISP_PROP_PKEY \
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_prop_pkey))
 #define OFS_DISP_PROP_SRG \
@@ -2113,6 +2118,11 @@ static void e_mov64_mi32_sib(MjitCtx *c, int base, int idx, int scale, int32_t d
 static void e_mov8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
 {
   m_rex(c, 0, 0, 0, base); m_u8(c, 0xc6); m_modrm_disp(c, 0, base, disp); m_u8(c, imm);
+}
+
+static void e_or8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
+{
+  m_rex(c, 0, 0, 0, base); m_u8(c, 0x80); m_modrm_disp(c, 1, base, disp); m_u8(c, imm);
 }
 
 static void e_lea(MjitCtx *c, int dst, int base, int32_t disp)
@@ -2411,7 +2421,11 @@ static void e_align16(MjitCtx *c)
 ** rawget/rawset/getmetatable on _G from Tier-1 STUB_GSET / STUB_TSETS / STUB_TSETV. */
 static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
 {
-  uint32_t j_notenv, j_m1, j_m2, j_nomatch;
+  uint32_t j_notenv, j_m1, j_m2, j_nomatch, j_nomt2;
+  e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_IS_MT2);
+  j_nomt2 = e_jcc_rel32(c, CC_E);
+  e_mov8_mi(c, R_DISP, OFS_DISP_MT2_EPOCH, 1);
+  e_patch_here(c, j_nomt2);
   e_cmp_rm(c, tab_reg, R_DISP, OFS_DISP_PROP_ENV);
   j_notenv = e_jcc_rel32(c, CC_NE);
   e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_PROP_SRG);
@@ -2931,19 +2945,31 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       e_patch_here(c, j_mt_bloom0);
       e_patch_here(c, j_mt_miss);
       e_patch_here(c, j_mt_nil);
-      e_mov_rm(c, X_R8, X_R8, OFS_TAB_MT);
-      e_test_rr(c, X_R8, X_R8);
+      e_mov_rm(c, X_R10, X_R8, OFS_TAB_MT);
+      e_test_rr(c, X_R10, X_R10);
       j_mt_end = e_jcc_rel32(c, CC_E);
-      e_test8_mi(c, X_R8, OFS_TAB_NOMM, (uint8_t)(1u << MM_index));
+      e_test8_mi(c, X_R10, OFS_TAB_NOMM, (uint8_t)(1u << MM_index));
       j_mt_nomm = e_jcc_rel32(c, CC_NE);
+      e_mov_rr(c, X_R8, X_R10);
       e_test8_mi(c, X_R8, OFS_TAB_NOMM, (uint8_t)SJ_TAB_SELFIDX_BIT);
       j_mt_parent = e_jcc_rel32(c, CC_E);
       e_sub32_ri(c, R_KBASE, 1);
       j_mt_depth = e_jcc_rel32(c, CC_E);
       { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp_mt); }
 
-      e_patch_here(c, j_mt_end);
       e_patch_here(c, j_mt_nomm);
+      {
+        uint32_t j_already, j_dirty;
+        e_test8_mi(c, X_R8, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_NOMETA_INDEX);
+        j_already = e_jcc_rel32(c, CC_NE);
+        e_cmp8_mi(c, R_DISP, OFS_DISP_MT2_EPOCH, 0);
+        j_dirty = e_jcc_rel32(c, CC_NE);
+        e_or8_mi(c, X_R10, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_IS_MT2);
+        e_or8_mi(c, X_R8, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_NOMETA_INDEX);
+        e_patch_here(c, j_already);
+        e_patch_here(c, j_dirty);
+      }
+      e_patch_here(c, j_mt_end);
       e_patch_here(c, j_nomt);
       e_patch_here(c, j_nomm);
       e_mov32_rr(c, X_RAX, X_RDI);

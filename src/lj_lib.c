@@ -85,6 +85,7 @@ void lj_lib_register(lua_State *L, const char *libname,
   /* Avoid barriers further down. */
   lj_gc_anybarriert(L, tab);
   tab->nomm = 0;
+  sj_tab_check_mt2_write(G(L), tab);
 
   for (;;) {
     uint32_t tag = *p++;

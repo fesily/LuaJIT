@@ -192,8 +192,10 @@ IRFPMDEF(FPMENUM)
 /* FLOAD fields. */
 #if defined(STARVEJIT) && LJ_GC64
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, sj_str_bloom)
+#define SJ_IRFL_TAB_SJFLAGS_OFS	offsetof(GCtab, sj_fb_voted)
 #else
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, hmask)
+#define SJ_IRFL_TAB_SJFLAGS_OFS	offsetof(GCtab, nomm)
 #endif
 
 #define IRFLDEF(_) \
@@ -210,6 +212,7 @@ IRFPMDEF(FPMENUM)
   _(TAB_ASIZE,	offsetof(GCtab, asize)) \
   _(TAB_HMASK,	offsetof(GCtab, hmask)) \
   _(TAB_NOMM,	offsetof(GCtab, nomm)) \
+  _(TAB_SJFLAGS, SJ_IRFL_TAB_SJFLAGS_OFS) \
   _(TAB_BLOOM,	SJ_IRFL_TAB_BLOOM_OFS) \
   _(UDATA_META,	offsetof(GCudata, metatable)) \
   _(UDATA_UDTYPE, offsetof(GCudata, udtype)) \

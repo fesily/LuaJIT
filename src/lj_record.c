@@ -669,7 +669,12 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
       if ((ev != LOOPEV_ENTERLO &&
 	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0) {
 #ifdef STARVEJIT
-	if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	/* Only bridge to Tier-1.5 when loopunroll is actually exhausted
+	** (a genuine multi-iteration loop), NOT when a tiny 1-2 iteration
+	** helper like RemoveByValue merely exceeded 24 IR in a root trace.
+	*/
+	if (J->loopunroll < 0 &&
+	    J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
 	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
 	  J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
 	  J->pt->sj_mjit_t2_cnt = 0;
@@ -727,8 +732,6 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   uint32_t i, cnt = 0;
   if (J->framedepth <= 0 || J->sj_itern_unroll <= 0)
     return 0;
-  if (!tref_isk(getcurrf(J)))
-    return 0;
   if (J->cur.nins >= REF_FIRST + 700)
     return 0;
   if (ira < 2)
@@ -737,7 +740,7 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   if (nextop != BC_ITERL && nextop != BC_IITERL && nextop != BC_JITERL)
     return 0;
   ofs = bc_j(pc[1]) + 2;
-  if (ofs >= 0 || ofs < -10)
+  if (ofs >= 0 || ofs < -16)
     return 0;
   for (p = pc + ofs; p < pc; p++) {
     BCOp bop = bc_op(*p);
@@ -1552,6 +1555,36 @@ int lj_record_mm_lookup(jit_State *J, RecordIndex *ix, MMS mm)
   GCtab *mt;
   if (tref_istab(ix->tab)) {
     mt = tabref(tabV(&ix->tabv)->metatable);
+#if defined(STARVEJIT) && LJ_GC64
+    /* Fast 1-load negative check for Class metatable chains (mt -> mt2={__call}):
+    ** Replaces 2 dependent loads (mt->meta -> mt2->nomm, 3rd cache line) with
+    ** a single `test byte [mt+15], 0x80` on the already-hot mt header cache line
+    ** plus a LICM-hoisted 1-byte global epoch guard. */
+    if (mm == MM_index && mt != NULL && !tref_isk(ix->tab) &&
+	J2G(J)->sj_mt2_index_epoch == 0) {
+      cTValue *mo2 = lj_tab_getstr(mt, mmname_str(J2G(J), MM_index));
+      if (!mo2 || tvisnil(mo2)) {
+	TRef fl = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_SJFLAGS);
+	if (IR(tref_ref(fl))->o == IR_FLOAD) {
+	  global_State *g = J2G(J);
+	  GCtab *t = tabV(&ix->tabv);
+	  TRef ep, bit;
+	  mt->nomm |= (uint8_t)(1u << MM_index);
+	  mt->sj_fb_voted |= (uint8_t)SJ_TAB_IS_MT2;
+	  t->sj_fb_voted |= (uint8_t)SJ_TAB_NOMETA_INDEX;
+	  ep = emitir(IRT(IR_XLOAD, IRT_U8),
+		      lj_ir_kptr(J, &g->sj_mt2_index_epoch), 0);
+	  emitir(IRTGI(IR_EQ), ep, lj_ir_kint(J, 0));
+	  bit = emitir(IRTI(IR_BAND), fl, lj_ir_kint(J, (int32_t)SJ_TAB_NOMETA_INDEX));
+	  emitir(IRTGI(IR_NE), bit, lj_ir_kint(J, 0));
+	  ix->mt = TREF_NIL;
+	  ix->mtv = mt;
+	  ix->mobj = TREF_NIL;
+	  return 0;
+	}
+      }
+    }
+#endif
     mix.tab = emitir(IRT(IR_FLOAD, IRT_TAB), ix->tab, IRFL_TAB_META);
   } else if (tref_isudata(ix->tab)) {
     int udtype = udataV(&ix->tabv)->udtype;
@@ -2128,9 +2161,26 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
       if (ix->idxchain > 0 && ix->idxchain < LJ_MAX_IDXCHAIN) {
         sj_poly_mm = 1;
       } else {
-        IRIns *tir = IR(tref_ref(ix->tab));
-        if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META)
+        IRRef tabref = tref_ref(ix->tab);
+        IRIns *tir = IR(tabref);
+        if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META) {
           sj_poly_mm = 1;
+        } else if (!tref_isk(getcurrf(J))) {
+          /* Polymorphic OOP receiver (`self` in a polymorphic closure whose
+          ** dynamic metatable was loaded in this trace): avoid monomorphic
+          ** EQ(hmask) + HREFK that causes N-way side-trace chains across
+          ** subclasses with different field counts! */
+          IRRef fref = J->chain[IR_FLOAD];
+          int lim = 32;
+          while (fref > tabref && --lim >= 0) {
+            IRIns *fir = IR(fref);
+            if (fir->op2 == IRFL_TAB_META && fir->op1 == tabref) {
+              sj_poly_mm = 1;
+              break;
+            }
+            fref = fir->prev;
+          }
+        }
       }
     }
 #endif
@@ -2176,6 +2226,28 @@ static int nommstr(jit_State *J, TRef key)
 }
 
 #ifdef STARVEJIT
+#if LJ_GC64
+/* Maintain 100% soundness of SJ_TAB_NOMETA_INDEX across Tier-2 table stores
+** that may write "__index" into an SJ_TAB_IS_MT2 table. */
+static void rec_check_mt2_write(jit_State *J, const RecordIndex *ix)
+{
+  global_State *g = J2G(J);
+  if (!tref_isstr(ix->key)) return;
+  if (tref_isk(ix->key) && strV(&ix->keyv) != mmname_str(g, MM_index))
+    return;
+  if ((tabV(&ix->tabv)->sj_fb_voted & SJ_TAB_IS_MT2) == 0) {
+    TRef fl = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_SJFLAGS);
+    TRef bit = emitir(IRTI(IR_BAND), fl, lj_ir_kint(J, (int32_t)SJ_TAB_IS_MT2));
+    emitir(IRTGI(IR_EQ), bit, lj_ir_kint(J, 0));
+  } else {
+    emitir(IRT(IR_XSTORE, IRT_U8),
+	   lj_ir_kptr(J, &g->sj_mt2_index_epoch), lj_ir_kint(J, 1));
+  }
+}
+#else
+#define rec_check_mt2_write(J, ix)	((void)0)
+#endif
+
 /* Maintain 100% soundness of g->sj_prop_builtins_ok across Tier-2 table stores. */
 static void rec_invalidate_prop_env(jit_State *J, const RecordIndex *ix)
 {
@@ -2256,8 +2328,21 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	  }
 	  if (ok) {
 	    TRef ok_tr, p_href, ptab_tr, pmt_tr;
-	    /* Guard metamethod identity & 1-byte global builtins flag (2 IR, CSE'd!). */
-	    emitir(IRTG(IR_EQ, IRT_FUNC), ix->mobj, lj_ir_kfunc(J, mmfn));
+	    /* Guard metamethod identity & 1-byte global builtins flag (CSE'd!).
+	    ** When >= PROTO_CLC_POLY closures share this property-proxy proto
+	    ** (e.g. Class(props) factories), guard func.pc + func.env instead of
+	    ** monomorphic closure identity to avoid N-way side-trace chains! */
+	    if (funcproto(mmfn)->flags >= PROTO_CLC_POLY) {
+	      GCproto *mmpt = funcproto(mmfn);
+	      TRef trpt = emitir(IRT(IR_FLOAD, IRT_PGC), ix->mobj, IRFL_FUNC_PC);
+	      TRef trenv;
+	      emitir(IRTG(IR_EQ, IRT_PGC), trpt, lj_ir_kptr(J, proto_bc(mmpt)));
+	      (void)lj_ir_kgc(J, obj2gco(mmpt), IRT_PROTO);
+	      trenv = emitir(IRT(IR_FLOAD, IRT_TAB), ix->mobj, IRFL_FUNC_ENV);
+	      emitir(IRTG(IR_EQ, IRT_TAB), trenv, lj_ir_ktab(J, env));
+	    } else {
+	      emitir(IRTG(IR_EQ, IRT_FUNC), ix->mobj, lj_ir_kfunc(J, mmfn));
+	    }
 	    ok_tr = emitir(IRT(IR_XLOAD, IRT_U8),
 			   lj_ir_kptr(J, &J2G(J)->sj_prop_builtins_ok), 0);
 	    emitir(IRTGI(IR_NE), ok_tr, lj_ir_kint(J, 0));
@@ -2267,9 +2352,14 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	    pmt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), ptab_tr, IRFL_TAB_META);
 	    emitir(IRTG(IR_EQ, IRT_TAB), pmt_tr, lj_ir_knull(J, IRT_TAB));
 	    if (ok == 1) {
-	      /* Guard ptab[k] == nil (2-insn bloom check when bit is 0, else poly IR_HREF). */
+	      /* Guard ptab[k] == nil:
+	      ** Use polymorphic HLOAD(IRT_NIL, HREF(ptab, k)) when the proxy
+	      ** proto is shared across multiple classes (PROTO_CLC_POLY) —
+	      ** asm_href already emits a 6-byte inline bloom fast-path AND
+	      ** handles bloom false positives without spawning side traces! */
 	      uint32_t kbit = 1u << (ks->sid & 31u);
-	      if (tref_isk(ix->key) && (ptab->sj_str_bloom & kbit) == 0) {
+	      if (funcproto(mmfn)->flags < PROTO_CLC_POLY &&
+		  tref_isk(ix->key) && (ptab->sj_str_bloom & kbit) == 0) {
 		TRef bl = emitir(IRTI(IR_FLOAD), ptab_tr, IRFL_TAB_BLOOM);
 		TRef bm = emitir(IRTI(IR_BAND), bl, lj_ir_kint(J, (int32_t)kbit));
 		emitir(IRTGI(IR_EQ), bm, lj_ir_kint(J, 0));
@@ -2280,7 +2370,8 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	      if (!is_ni) {
 		GCstr *mmts = mmname_str(J2G(J), MM_metatable);
 		uint32_t mbit = 1u << (mmts->sid & 31u);
-		if ((mt->sj_str_bloom & mbit) == 0) {
+		if (funcproto(mmfn)->flags < PROTO_CLC_POLY &&
+		    (mt->sj_str_bloom & mbit) == 0) {
 		  TRef bl = emitir(IRTI(IR_FLOAD), ix->mt, IRFL_TAB_BLOOM);
 		  TRef bm = emitir(IRTI(IR_BAND), bl, lj_ir_kint(J, (int32_t)mbit));
 		  emitir(IRTGI(IR_EQ), bm, lj_ir_kint(J, 0));
@@ -2435,6 +2526,7 @@ retry_table_idx:
         if (!nommstr(J, ix->key)) {
           TRef fref = emitir(IRT(IR_FREF, IRT_PGC), ix->tab, IRFL_TAB_NOMM);
           emitir(IRT(IR_FSTORE, IRT_U8), fref, lj_ir_kint(J, 0));
+          rec_check_mt2_write(J, ix);
         }
         rec_invalidate_prop_env(J, ix);
         J->needsnap = 1;
@@ -2521,6 +2613,9 @@ retry_table_idx:
     if (!nommstr(J, ix->key)) {
       TRef fref = emitir(IRT(IR_FREF, IRT_PGC), ix->tab, IRFL_TAB_NOMM);
       emitir(IRT(IR_FSTORE, IRT_U8), fref, lj_ir_kint(J, 0));
+#ifdef STARVEJIT
+      rec_check_mt2_write(J, ix);
+#endif
     }
 #ifdef STARVEJIT
     rec_invalidate_prop_env(J, ix);
@@ -3889,14 +3984,30 @@ void lj_record_ins(jit_State *J)
     break;
 
 #ifdef STARVEJIT
-  case BC_IFORL:
-    if (rec_for(J, pc+((ptrdiff_t)rc-BCBIAS_J), 1) != LOOPEV_LEAVE)
-      lj_trace_err(J, LJ_TRERR_BLACKL);
+  case BC_IFORL: {
+    LoopEvent ev = rec_for(J, pc+((ptrdiff_t)rc-BCBIAS_J), 1);
+    if (ev != LOOPEV_LEAVE) {
+      if ((J->framedepth > 0 || J->parent != 0) && pc != J->startpc &&
+          J->cur.nins < REF_FIRST + 700 && J->sj_itern_unroll > 0) {
+        J->sj_itern_unroll--;
+      } else {
+        lj_trace_err(J, LJ_TRERR_BLACKL);
+      }
+    }
     break;
-  case BC_IITERL:
-    if (rec_iterl(J, *pc) != LOOPEV_LEAVE)
-      lj_trace_err(J, LJ_TRERR_BLACKL);
+  }
+  case BC_IITERL: {
+    LoopEvent ev = rec_iterl(J, *pc);
+    if (ev != LOOPEV_LEAVE) {
+      if ((J->framedepth > 0 || J->parent != 0) && pc != J->startpc &&
+          J->cur.nins < REF_FIRST + 700 && J->sj_itern_unroll > 0) {
+        J->sj_itern_unroll--;
+      } else {
+        lj_trace_err(J, LJ_TRERR_BLACKL);
+      }
+    }
     break;
+  }
 #else
   case BC_IFORL:
   case BC_IITERL:

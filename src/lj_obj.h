@@ -568,6 +568,16 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #define SJ_TAB_SELFIDX_BIT	0x80u
 #define SJ_TAB_PROP_PROXY_BIT	0x40u
 #define SJ_TAB_NOMM_INIT	((uint8_t)~(SJ_TAB_SELFIDX_BIT | SJ_TAB_PROP_PROXY_BIT))
+#if LJ_GC64
+/* Free bits in GCtab.sj_fb_voted (votes use bits 0..2 and 4..6 only):
+**   bit 7 (0x80): SJ_TAB_NOMETA_INDEX — t->metatable (mt2) has no __index.
+**   bit 3 (0x08): SJ_TAB_IS_MT2       — t is cached as an mt2; any write sets
+**                                       g->sj_mt2_index_epoch = 1.
+*/
+#define SJ_TAB_IS_MT2		0x08u
+#define SJ_TAB_NOMETA_INDEX	0x80u
+#define SJ_TAB_FB_VOTED_FLAGS	(SJ_TAB_IS_MT2 | SJ_TAB_NOMETA_INDEX)
+#endif
 #else
 #define SJ_TAB_NOMM_INIT	((uint8_t)~0u)
 #endif
@@ -916,6 +926,7 @@ typedef struct global_State {
   uint16_t sj_mjit_t2_hotfunc;    /* Tier-1 calls before Tier-2 func promotion (0=off). */
   uint8_t sj_rec_prop_bypass;     /* Lockstep counter: Tier-2 bypassed prop-proxy metamethod. */
   uint8_t sj_prop_builtins_ok;    /* 1 iff sj_prop_env has unmodified rawget/rawset/getmetatable. */
+  uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
   /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */
@@ -1380,6 +1391,23 @@ LJ_DATA const char *const lj_obj_itypename[~LJ_TNUMX+1];
 /* Compare two objects without calling metamethods. */
 LJ_FUNC int LJ_FASTCALL lj_obj_equal(cTValue *o1, cTValue *o2);
 LJ_FUNC const void * LJ_FASTCALL lj_obj_ptr(global_State *g, cTValue *o);
+
+#if defined(STARVEJIT) && LJ_GC64
+static LJ_AINLINE void sj_tab_check_mt2_write(global_State *g, GCtab *t)
+{
+  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_IS_MT2)) {
+    t->sj_fb_voted &= (uint8_t)~SJ_TAB_IS_MT2;
+    g->sj_mt2_index_epoch = 1;
+  }
+}
+static LJ_AINLINE void sj_tab_clear_nometa_index(GCtab *t)
+{
+  t->sj_fb_voted &= (uint8_t)~SJ_TAB_NOMETA_INDEX;
+}
+#else
+#define sj_tab_check_mt2_write(g, t)	do { UNUSED(g); UNUSED(t); } while (0)
+#define sj_tab_clear_nometa_index(t)	do { UNUSED(t); } while (0)
+#endif
 
 #if LJ_ABI_PAUTH
 #if LJ_TARGET_ARM64

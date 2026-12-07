@@ -475,9 +475,18 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
     if (LJ_LIKELY(tvistab(o))) {
       GCtab *t = tabV(o);
       cTValue *tv = lj_tab_get(L, t, k);
-      if (!tvisnil(tv) ||
-	  !(mo = lj_meta_fast(L, tabref(t->metatable), MM_index)))
+      if (!tvisnil(tv))
 	return tv;
+      if (!(mo = lj_meta_fast(L, tabref(t->metatable), MM_index))) {
+#if defined(STARVEJIT) && LJ_GC64
+	GCtab *mt2 = tabref(t->metatable);
+	if (mt2 != NULL && G(L)->sj_mt2_index_epoch == 0) {
+	  mt2->sj_fb_voted |= (uint8_t)SJ_TAB_IS_MT2;
+	  t->sj_fb_voted |= (uint8_t)SJ_TAB_NOMETA_INDEX;
+	}
+#endif
+	return tv;
+      }
 #if defined(STARVEJIT) && LJ_FR2
       if (tvisfunc(mo)) {
 	GCtab *mt = tabref(t->metatable);
@@ -519,6 +528,7 @@ static TValue *sj_meta_tsetv_core(lua_State *L, cTValue *o, cTValue *k,
       cTValue *tv = lj_tab_get(L, t, k);
       if (LJ_LIKELY(!tvisnil(tv))) {
 	t->nomm = 0;  /* Invalidate negative metamethod cache. */
+	sj_tab_check_mt2_write(G(L), t);
 #ifdef STARVEJIT
 	if (LJ_UNLIKELY(t == G(L)->sj_prop_env && tvisstr(k))) {
 	  GCstr *ks = strV(k);
@@ -550,6 +560,7 @@ static TValue *sj_meta_tsetv_core(lua_State *L, cTValue *o, cTValue *k,
 #endif
 	if (!mo) {
 	  t->nomm = 0;  /* Invalidate negative metamethod cache. */
+	  sj_tab_check_mt2_write(G(L), t);
 	  if (tv != niltv(L)) {
 	    /* Recycled nil slot (may be hash tombstone with GC key). */
 	    if (v) {

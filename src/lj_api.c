@@ -1297,6 +1297,7 @@ static int api_setmetatable(lua_State *L, int idx)
   g = G(L);
   if (tvistab(o)) {
     setgcref(tabV(o)->metatable, obj2gco(mt));
+    sj_tab_clear_nometa_index(tabV(o));
     if (mt)
       lj_gc_objbarriert(L, tabV(o), mt);
   } else if (tvisudata(o)) {
@@ -1356,6 +1357,7 @@ LUALIB_API void luaL_setmetatable(lua_State *L, const char *tname)
 	  lj_gc_objbarrier(L, udataV(o), mt);
 	} else {
 	  setgcref(tabV(o)->metatable, obj2gco(mt));
+	  sj_tab_clear_nometa_index(tabV(o));
 	  lj_gc_objbarriert(L, tabV(o), mt);
 	}
 	return;

@@ -1514,6 +1514,19 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
     fref = emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_META);
     mtref = tref_isnil(mt) ? lj_ir_knull(J, IRT_TAB) : mt;
     emitir(IRT(IR_FSTORE, IRT_TAB), fref, mtref);
+#if defined(STARVEJIT) && LJ_GC64
+    {
+      IRIns *tir = IR(tref_ref(tr));
+      if (tir->o != IR_TNEW && tir->o != IR_TDUP &&
+          !(tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit)) {
+        TRef sfref = emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_SJFLAGS);
+        TRef oldf = emitir(IRT(IR_FLOAD, IRT_U8), tr, IRFL_TAB_SJFLAGS);
+        TRef newf = emitir(IRTI(IR_BAND), oldf,
+                           lj_ir_kint(J, (int32_t)(uint8_t)~SJ_TAB_NOMETA_INDEX));
+        emitir(IRT(IR_FSTORE, IRT_U8), sfref, newf);
+      }
+    }
+#endif
     if (!tref_isnil(mt))
       emitir(IRT(IR_TBAR, IRT_NIL), tr, mt);
     J->base[0] = tr;
@@ -1861,6 +1874,76 @@ static void LJ_FASTCALL recff_getfenv(jit_State *J, RecordFFData *rd)
   recff_nyiu(J, rd);
 }
 
+#ifdef STARVEJIT
+/* Compile-time proof that table `tabref` has at least one non-nil entry
+** (so `lj_tab_isempty(tab) == 0`), avoiding an IRCALL_lj_tab_isempty stub call.
+** Walks backward over the current linear trace, stopping at any instruction
+** that could delete an entry (nil ASTORE/HSTORE) or trigger GC/arbitrary calls.
+*/
+static int sj_tab_proven_nonempty(jit_State *J, IRRef tabref)
+{
+  IRRef ref;
+  int limit = 128;
+  if (tabref == 0) return 0;
+  for (ref = J->cur.nins - 1; ref >= REF_FIRST && --limit >= 0; ref--) {
+    IRIns *ir = IR(ref);
+    IROp o = (IROp)ir->o;
+    if (o == IR_ALOAD || o == IR_HLOAD) {
+      if (irt_isguard(ir->t) && irt_type(ir->t) != IRT_NIL) {
+        IRIns *href = IR(ir->op1);
+        IRRef tref = 0;
+        if (o == IR_ALOAD && href->o == IR_AREF) {
+          IRIns *arr = IR(href->op1);
+          if (arr->o == IR_FLOAD && arr->op2 == IRFL_TAB_ARRAY)
+            tref = arr->op1;
+        } else if (o == IR_HLOAD) {
+          if (href->o == IR_HREF || href->o == IR_NEWREF) {
+            tref = href->op1;
+          } else if (href->o == IR_HREFK) {
+            IRIns *node = IR(href->op1);
+            if (node->o == IR_FLOAD && node->op2 == IRFL_TAB_NODE)
+              tref = node->op1;
+          }
+        }
+        if (tref == tabref) return 1;
+      }
+    } else if (o == IR_ASTORE || o == IR_HSTORE) {
+      IRIns *val = IR(ir->op2);
+      if (irt_isnil(val->t)) {
+        return 0;
+      } else {
+        IRIns *href = IR(ir->op1);
+        IRRef tref = 0;
+        if (o == IR_ASTORE && href->o == IR_AREF) {
+          IRIns *arr = IR(href->op1);
+          if (arr->o == IR_FLOAD && arr->op2 == IRFL_TAB_ARRAY)
+            tref = arr->op1;
+        } else if (o == IR_HSTORE) {
+          if (href->o == IR_HREF || href->o == IR_NEWREF) {
+            tref = href->op1;
+          } else if (href->o == IR_HREFK) {
+            IRIns *node = IR(href->op1);
+            if (node->o == IR_FLOAD && node->op2 == IRFL_TAB_NODE)
+              tref = node->op1;
+          }
+        }
+        if (tref == tabref) return 1;
+      }
+    } else if (o == IR_CALLL && ir->op2 == IRCALL_lj_tab_isempty) {
+      /* Pure read-only emptiness check: cannot mutate tables or trigger GC. */
+      continue;
+    } else if (o == IR_CALLS || o == IR_CALLXS || o == IR_CALLA ||
+               o == IR_CALLL || o == IR_CALLN ||
+               o == IR_TNEW || o == IR_TDUP || o == IR_SNEW ||
+               o == IR_CNEW || o == IR_NEWREF ||
+               o == IR_GCSTEP || o == IR_RETF) {
+      return 0;
+    }
+  }
+  return 0;
+}
+#endif
+
 static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
 {
 #if LJ_BE
@@ -1911,13 +1994,17 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
           }
           if (ok) {
             int32_t empty = lj_tab_isempty(t);
-            TRef tr = lj_ir_call(J, IRCALL_lj_tab_isempty, tab);
-            if (empty) {
-              emitir(IRTGI(IR_NE), tr, lj_ir_kint(J, 0));
-              J->base[0] = TREF_NIL;
-            } else {
-              emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
+            if (!empty && sj_tab_proven_nonempty(J, tref_ref(tab))) {
               J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
+            } else {
+              TRef tr = lj_ir_call(J, IRCALL_lj_tab_isempty, tab);
+              if (empty) {
+                emitir(IRTGI(IR_NE), tr, lj_ir_kint(J, 0));
+                J->base[0] = TREF_NIL;
+              } else {
+                emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
+                J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
+              }
             }
             rd->nres = 1;
             return;

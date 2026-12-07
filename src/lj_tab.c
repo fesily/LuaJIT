@@ -1503,8 +1503,9 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
       }
       fb = &g->sj_tnew_fb[fb_slot - 1u];
       if (fb_gen == fb->gen) {
-	uint8_t voted_h = t->sj_fb_voted & 0x0fu;
-	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x0fu;
+	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
+	uint8_t voted_h = t->sj_fb_voted & 0x07u;
+	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x07u;
 	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 2u);
 	uint8_t a_thresh = (fb->tpl_state == 3u) ? 8u : (fb->asize_idx == 0u ? 1u : 2u);
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
@@ -1539,7 +1540,7 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	    }
 	  }
 	}
-	t->sj_fb_voted = (uint8_t)((voted_a << 4) | voted_h);
+	t->sj_fb_voted = (uint8_t)(flags | (voted_a << 4) | voted_h);
       } else {
 	t->sj_fb_slot = 0;
       }
@@ -1665,6 +1666,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
     GCstr *s = strV(key);
     uint32_t hmask = t->hmask;
     sj_check_invalidate_prop_env(G(L), t, s);
+    sj_tab_check_mt2_write(G(L), t);
     if (LJ_LIKELY(hmask != 0)) {
       Node *nodebase = noderef(t->node);
       n = &nodebase[s->sid & hmask];
@@ -2174,6 +2176,7 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 #ifdef STARVEJIT
   t->nomm = 0;  /* Invalidate negative metamethod & self-index cache. */
   sj_check_invalidate_prop_env(G(L), t, key);
+  sj_tab_check_mt2_write(G(L), t);
 #if LJ_GC64
   if ((t->sj_str_bloom & (1u << (key->sid & 31u))))
 #endif
@@ -2201,6 +2204,7 @@ TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
 {
   Node *n;
   t->nomm = 0;  /* Invalidate negative metamethod cache. */
+  sj_tab_check_mt2_write(G(L), t);
   if (tvisstr(key)) {
     return lj_tab_setstr(L, t, strV(key));
   } else if (tvisint(key)) {

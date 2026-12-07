@@ -153,7 +153,8 @@ TRef LJ_FASTCALL lj_ir_emit(jit_State *J)
     IRRef v = fins->op2;
     if (v >= REF_FIRST && J->sj_esc_cnt <= SJ_ESC_TRACK_MAX) {
       IROp vo = IR(v)->o;
-      if (vo == IR_TNEW || vo == IR_TDUP || vo == IR_CNEW) {
+      if (vo == IR_TNEW || vo == IR_TDUP || vo == IR_CNEW ||
+          (vo == IR_CALLA && IR(v)->op2 == IRCALL_lj_tab_new_fb_jit)) {
         uint32_t i, cnt = J->sj_esc_cnt;
         for (i = 0; i < cnt; i++) {
           if (J->sj_esc_alloc[i] == (IRRef1)v)

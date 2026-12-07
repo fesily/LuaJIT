@@ -5850,8 +5850,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test TAB:TMPR, TAB:TMPR
     |  jz <2				// No metatable: done.
     |  test byte TAB:TMPR->nomm, 1<<MM_index
-    |  jnz <2				// 'no __index' flag set: done.
-    |  jmp ->vmeta_tgets		// Caveat: preserve STR:RC.
+    |  jz ->vmeta_tgets		// Caveat: preserve STR:RC.
+#if defined(STARVEJIT) && LJ_GC64
+    |  test byte TAB:RB->sj_fb_voted, SJ_TAB_NOMETA_INDEX
+    |  jnz <2
+    |  cmp byte [DISPATCH+DISPATCH_GL(sj_mt2_index_epoch)], 0
+    |  jne <2
+    |  or byte TAB:TMPR->sj_fb_voted, SJ_TAB_IS_MT2
+    |  or byte TAB:RB->sj_fb_voted, SJ_TAB_NOMETA_INDEX
+#endif
+    |  jmp <2				// 'no __index' flag set: done.
     break;
   case BC_TGETB:
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
@@ -5987,6 +5995,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |1:
     |  mov byte [DISPATCH+DISPATCH_GL(sj_prop_builtins_ok)], 0
     |9:
+#if LJ_GC64
+    |  test byte TAB:RB->sj_fb_voted, SJ_TAB_IS_MT2
+    |  jz >9
+    |  mov byte [DISPATCH+DISPATCH_GL(sj_mt2_index_epoch)], 1
+    |9:
+#endif
 #endif
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
