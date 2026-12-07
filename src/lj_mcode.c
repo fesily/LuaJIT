@@ -408,12 +408,16 @@ typedef struct MCSlab {
 
 static void mcode_slab_protect(jit_State *J, MCSlab *slab, int prot)
 {
+#if LUAJIT_SECURITY_MCODE != 0
   if (slab->prot != prot) {
     mcode_setprot(J, slab->area, slab->size, prot);
     slab->prot = prot;
     if (slab->area == J->mcarea)
       J->mcprot = prot;
   }
+#else
+  UNUSED(J); UNUSED(slab); UNUSED(prot);
+#endif
 }
 
 static void mcode_slab_recalc_max(MCSlab *slab)
@@ -866,6 +870,10 @@ void lj_mcode_abort(jit_State *J)
 /* Set/reset protection to allow patching of MCode areas. */
 MCode *lj_mcode_patch(jit_State *J, MCode *ptr, int finish)
 {
+#if LUAJIT_SECURITY_MCODE == 0
+  UNUSED(J); UNUSED(ptr); UNUSED(finish);
+  return NULL;
+#else
   MCSlab *slab;
   if (finish) {
     if (J->sj_mcres_slab && J->sj_mcres_slab->area == ptr)
@@ -897,6 +905,7 @@ MCode *lj_mcode_patch(jit_State *J, MCode *ptr, int finish)
     lj_assertJ(0, "broken MCode area chain");
     return NULL;
   }
+#endif
 }
 
 /* Limit of MCode reservation reached. */

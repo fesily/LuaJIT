@@ -129,6 +129,48 @@ TRef LJ_FASTCALL lj_ir_emit(jit_State *J)
   ir->op1 = fins->op1;
   ir->op2 = fins->op2;
   J->guardemit.irt |= fins->t.irt;
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(op == IR_CALLS)) {
+    IRRef id = fins->op2;
+    if (id == IRCALL_sj_jit_ccall) {
+      J->sj_last_ccall_ref = ref;
+      J->sj_last_uv_barrier_ref = ref;
+      J->sj_last_tab_mut_ref = ref;
+    } else if (id == IRCALL_lj_func_closeuv) {
+      J->sj_last_uv_barrier_ref = ref;
+      J->sj_last_closeuv_ref = ref;
+    } else if (id == IRCALL_lj_tab_clear) {
+      J->sj_last_tab_clear_ref = ref;
+      J->sj_last_tab_mut_ref = ref;
+    } else if (id == IRCALL_lj_tab_reasize) {
+      J->sj_last_tab_mut_ref = ref;
+    } else if (id == IRCALL_lj_tab_remove_shift) {
+      J->sj_last_tab_shift_ref = ref;
+      J->sj_last_tab_mut_ref = ref;
+    }
+  } else if (op == IR_ASTORE || op == IR_HSTORE ||
+             op == IR_USTORE || op == IR_FSTORE) {
+    IRRef v = fins->op2;
+    if (v >= REF_FIRST && J->sj_esc_cnt <= SJ_ESC_TRACK_MAX) {
+      IROp vo = IR(v)->o;
+      if (vo == IR_TNEW || vo == IR_TDUP || vo == IR_CNEW) {
+        uint32_t i, cnt = J->sj_esc_cnt;
+        for (i = 0; i < cnt; i++) {
+          if (J->sj_esc_alloc[i] == (IRRef1)v)
+            goto esc_done;
+        }
+        if (cnt < SJ_ESC_TRACK_MAX) {
+          J->sj_esc_alloc[cnt] = (IRRef1)v;
+          J->sj_esc_store[cnt] = (IRRef1)ref;
+          J->sj_esc_cnt = (uint8_t)(cnt + 1u);
+        } else {
+          J->sj_esc_cnt = (uint8_t)(SJ_ESC_TRACK_MAX + 1u);
+        }
+      esc_done:;
+      }
+    }
+  }
+#endif
   return TREF(ref, irt_t((ir->t = fins->t)));
 }
 
@@ -482,6 +524,52 @@ void lj_ir_rollback(jit_State *J, IRRef ref)
     J->chain[ir->o] = ir->prev;
   }
   J->cur.nins = nins;
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(J->sj_last_ccall_ref >= ref ||
+                  J->sj_last_uv_barrier_ref >= ref ||
+                  J->sj_last_closeuv_ref >= ref ||
+                  J->sj_last_tab_mut_ref >= ref ||
+                  J->sj_last_tab_shift_ref >= ref ||
+                  J->sj_last_tab_clear_ref >= ref)) {
+    IRRef cref;
+    J->sj_last_ccall_ref = 0;
+    J->sj_last_uv_barrier_ref = 0;
+    J->sj_last_closeuv_ref = 0;
+    J->sj_last_tab_mut_ref = 0;
+    J->sj_last_tab_shift_ref = 0;
+    J->sj_last_tab_clear_ref = 0;
+    for (cref = J->chain[IR_CALLS]; cref; cref = IR(cref)->prev) {
+      IRRef id = IR(cref)->op2;
+      if (id == IRCALL_sj_jit_ccall) {
+        if (!J->sj_last_ccall_ref) J->sj_last_ccall_ref = cref;
+        if (!J->sj_last_uv_barrier_ref) J->sj_last_uv_barrier_ref = cref;
+        if (!J->sj_last_tab_mut_ref) J->sj_last_tab_mut_ref = cref;
+      } else if (id == IRCALL_lj_func_closeuv) {
+        if (!J->sj_last_uv_barrier_ref) J->sj_last_uv_barrier_ref = cref;
+        if (!J->sj_last_closeuv_ref) J->sj_last_closeuv_ref = cref;
+      } else if (id == IRCALL_lj_tab_clear) {
+        if (!J->sj_last_tab_clear_ref) J->sj_last_tab_clear_ref = cref;
+        if (!J->sj_last_tab_mut_ref) J->sj_last_tab_mut_ref = cref;
+      } else if (id == IRCALL_lj_tab_reasize) {
+        if (!J->sj_last_tab_mut_ref) J->sj_last_tab_mut_ref = cref;
+      } else if (id == IRCALL_lj_tab_remove_shift) {
+        if (!J->sj_last_tab_shift_ref) J->sj_last_tab_shift_ref = cref;
+        if (!J->sj_last_tab_mut_ref) J->sj_last_tab_mut_ref = cref;
+      }
+    }
+  }
+  if (J->sj_esc_cnt > 0 && J->sj_esc_cnt <= SJ_ESC_TRACK_MAX) {
+    uint32_t i, dst = 0, cnt = J->sj_esc_cnt;
+    for (i = 0; i < cnt; i++) {
+      if (J->sj_esc_store[i] < ref && J->sj_esc_alloc[i] < ref) {
+        J->sj_esc_alloc[dst] = J->sj_esc_alloc[i];
+        J->sj_esc_store[dst] = J->sj_esc_store[i];
+        dst++;
+      }
+    }
+    J->sj_esc_cnt = (uint8_t)dst;
+  }
+#endif
 }
 
 #undef IR

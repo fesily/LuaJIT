@@ -1473,6 +1473,25 @@ static void LJ_FASTCALL recff_ipairs_aux(jit_State *J, RecordFFData *rd)
     ix.val = 0; ix.idxchain = 0;
     ix.key = lj_opt_narrow_toint(J, J->base[1]);
     J->base[0] = ix.key = emitir(IRTI(IR_ADD), ix.key, lj_ir_kint(J, 1));
+#ifdef STARVEJIT
+    /* Fast termination for pure-array ipairs (hmask == 0, idx >= asize):
+    ** avoids converting idx to double + 40-cycle hardware DIV in IR_HREF.
+    */
+    {
+      GCtab *t = tabV(&ix.tabv);
+      int32_t k = numberVint(&rd->argv[1]) + 1;
+      if (t->hmask == 0 && k > 0 && (MSize)k >= t->asize) {
+        TRef asizeref = emitir(IRTI(IR_FLOAD), ix.tab, IRFL_TAB_ASIZE);
+        TRef hmaskref;
+        emitir(IRTGI(IR_ULE), asizeref, ix.key);
+        hmaskref = emitir(IRTI(IR_FLOAD), ix.tab, IRFL_TAB_HMASK);
+        emitir(IRTGI(IR_EQ), hmaskref, lj_ir_kint(J, 0));
+        J->base[1] = TREF_NIL;
+        rd->nres = 0;
+        return;
+      }
+    }
+#endif
     J->base[1] = lj_record_idx(J, &ix);
     rd->nres = tref_isnil(J->base[1]) ? 0 : 2;
   }  /* else: Interpreter will throw. */

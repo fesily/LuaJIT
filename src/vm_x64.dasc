@@ -2977,7 +2977,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov qword TAB:rax->asize, rcx	// asize = ecx, hmask = 0
   |  lea rdx, [DISPATCH+DISPATCH_GL(nilnode)]
   |  mov TAB:rax->node, rdx
-  |  mov TAB:rax->freetop, rdx
+  |  mov qword TAB:rax->sj_freetop_ofs, 0	// sj_freetop_ofs = 0, sj_str_bloom = 0
   |  test ecx, ecx
   |  jz >4
   |  lea rdx, [rax+#TAB]
@@ -3064,7 +3064,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov TAB:rax->node, rdx
   |  mov rcx, rdx
   |  add rdx, r8
-  |  mov TAB:rax->freetop, rdx
+  |  mov qword TAB:rax->sj_freetop_ofs, r8	// sj_freetop_ofs = nsz, sj_str_bloom = 0
   |5:
   |  mov qword NODE:rcx->val, LJ_TNIL
   |  mov qword NODE:rcx->key, LJ_TNIL
@@ -3158,7 +3158,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  sub edx, 1
   |  mov dword TAB:rax->hmask, edx
   |  lea rdx, [r8+r9]
-  |  mov TAB:rax->freetop, rdx
+  |  mov qword TAB:rax->sj_freetop_ofs, r9	// sj_freetop_ofs = nsz, sj_str_bloom = 0
   |  // Clear Node[0..hsize-1]
   |  mov rcx, r8
   |5:
@@ -3281,7 +3281,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov dword TAB:rax->hmask, edx
   |  mov TAB:rax->node, r8
   |  lea rdx, [r8+r9]
-  |  mov TAB:rax->freetop, rdx
+  |  mov qword TAB:rax->sj_freetop_ofs, r9	// sj_freetop_ofs = nsz, sj_str_bloom = 0
   |  mov rcx, r8
   |6:
   |  mov qword NODE:rcx->val, LJ_TNIL
@@ -3420,7 +3420,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov qword TAB:rax->asize, rdx	// asize = edx, hmask = 0
   |  lea r8, [DISPATCH+DISPATCH_GL(nilnode)]
   |  mov TAB:rax->node, r8
-  |  mov TAB:rax->freetop, r8
+  |  mov qword TAB:rax->sj_freetop_ofs, 0	// sj_freetop_ofs = 0, sj_str_bloom = 0
   |  test edx, edx
   |  jz >4
   |  lea r8, [rax+#TAB]
@@ -3512,9 +3512,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov r10, TAB:rcx->node		// src_node
   |  mov r11, r8
   |  sub r11, r10			// r11 = dst_node - src_node
-  |  mov rdx, TAB:rcx->freetop
-  |  add rdx, r11
-  |  mov TAB:rax->freetop, rdx
+  |  mov rdx, qword TAB:rcx->sj_freetop_ofs
+  |  mov qword TAB:rax->sj_freetop_ofs, rdx	// copies sj_freetop_ofs + sj_str_bloom
   |  // Copy Node[0..hmask] with LJ_TTAB->LJ_TNIL & next relocation
   |  mov rcx, r8			// dst cursor
   |  lea rdx, [r8+r9]			// dst end
@@ -3631,9 +3630,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov r10, TAB:rcx->node		// src_node
   |  mov r11, r8
   |  sub r11, r10			// r11 = dst_node - src_node
-  |  mov rdx, TAB:rcx->freetop
-  |  add rdx, r11
-  |  mov TAB:rax->freetop, rdx
+  |  mov rdx, qword TAB:rcx->sj_freetop_ofs
+  |  mov qword TAB:rax->sj_freetop_ofs, rdx	// copies sj_freetop_ofs + sj_str_bloom
   |  // Copy Node[0..hmask] with LJ_TTAB->LJ_TNIL & next relocation
   |  mov rcx, r8			// dst cursor
   |  lea rdx, [r8+r9]			// dst end
@@ -3708,6 +3706,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  jne >1
   |  cmp qword NODE:rax->key, LJ_TNIL
   |  jne >9
+  |  mov r8d, STR:rdx->sid
+  |  and r8d, 31
+  |  bts dword TAB:rcx->sj_str_bloom, r8d
   |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r8
   |  mov NODE:rax->key, rdx
@@ -3728,18 +3729,23 @@ static void build_subroutines(BuildCtx *ctx)
   |  test r9d, dword TAB:rcx->hmask
   |  jnz >8
   |  // Same mainpos (true hash collision): chain-insert at empty freenode, no Brent move.
-  |  mov r8, TAB:rcx->freetop
+  |  mov r8d, TAB:rcx->sj_freetop_ofs
   |  mov r9, TAB:rcx->node
   |2:
-  |  cmp r8, r9
-  |  jbe >8
-  |  sub r8, #NODE
-  |  cmp qword NODE:r8->key, LJ_TNIL
+  |  test r8d, r8d
+  |  jz >8
+  |  sub r8d, #NODE
+  |  cmp qword [r9+r8+(int)offsetof(Node, key)], LJ_TNIL
   |  jne <2
-  |  mov TAB:rcx->freetop, r8
+  |  mov dword TAB:rcx->sj_freetop_ofs, r8d
+  |  add r8, r9
   |  mov r9, NODE:rax->next
   |  mov NODE:r8->next, r9
   |  mov NODE:rax->next, r8
+  |  mov r9d, STR:rdx->sid
+  |  mov eax, TAB:rcx->sj_str_bloom
+  |  bts eax, r9d
+  |  mov dword TAB:rcx->sj_str_bloom, eax
   |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r9
   |  mov NODE:r8->key, rdx

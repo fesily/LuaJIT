@@ -690,6 +690,61 @@ static void rec_loop_jit(jit_State *J, TraceNo lnk, LoopEvent ev)
   }  /* Side trace continues across a loop that's left or not entered. */
 }
 
+#ifdef STARVEJIT
+/* Check whether an inlined (framedepth > 0) BC_ITERN / BC_JLOOP(ITERN) is
+** iterating a small table (<= 12 live entries, asize <= 4, hmask <= 15) and
+** can be safely unrolled inline instead of linking to a root loop trace.
+*/
+static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
+{
+  const TValue *tv;
+  const BCIns *pc = J->pc;
+  const BCIns *p;
+  ptrdiff_t ofs;
+  BCOp nextop;
+  GCtab *t;
+  uint32_t i, cnt = 0;
+  if (J->framedepth <= 0 || J->sj_itern_unroll <= 0)
+    return 0;
+  if (J->cur.nins >= REF_FIRST + 700)
+    return 0;
+  if (ira < 2)
+    return 0;
+  nextop = bc_op(pc[1]);
+  if (nextop != BC_ITERL && nextop != BC_IITERL && nextop != BC_JITERL)
+    return 0;
+  ofs = bc_j(pc[1]) + 2;
+  if (ofs >= 0 || ofs < -10)
+    return 0;
+  for (p = pc + ofs; p < pc; p++) {
+    BCOp bop = bc_op(*p);
+    if (bop >= BC_CALLM || bop == BC_FNEW || bop == BC_CAT)
+      return 0;
+  }
+  tv = &J->L->base[ira - 2];
+  if (!tvistab(tv))
+    return 0;
+  t = tabV(tv);
+  if (t->asize > 4 || t->hmask > 15)
+    return 0;
+  if (t->asize > 0) {
+    cTValue *array = tvref(t->array);
+    for (i = 0; i < t->asize; i++) {
+      if (!tvisnil(&array[i]) && ++cnt > 12)
+        return 0;
+    }
+  }
+  if (t->hmask > 0) {
+    Node *node = noderef(t->node);
+    for (i = 0; i <= t->hmask; i++) {
+      if (!tvisnil(&node[i].val) && ++cnt > 12)
+        return 0;
+    }
+  }
+  return 1;
+}
+#endif
+
 /* Record ITERN. */
 static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
 {
@@ -1255,7 +1310,8 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 	(J->parent == 0 && J->exitno == 0 &&
 	 !bc_isret(bc_op(J->cur.startins)))
 #ifdef STARVEJIT
-	|| (J->parent != 0 && J->cur.nins >= REF_FIRST + 1500)
+	|| (J->parent != 0 &&
+	    J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 700 : 1500))
 #endif
        )) {
 #ifdef STARVEJIT
@@ -3441,8 +3497,11 @@ void lj_record_ins(jit_State *J)
     /* fallthrough */
   case BC_CALL:
 #ifdef STARVEJIT
-    /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV. */
-    if (J->parent != 0 && op == BC_CALL && J->cur.nins >= REF_FIRST + 1500) {
+    /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV.
+    ** Up-returned side traces (retdepth > 0) at framedepth == 0 cut earlier at 700 IR.
+    */
+    if (J->parent != 0 && op == BC_CALL &&
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
@@ -3455,7 +3514,8 @@ void lj_record_ins(jit_State *J)
     /* fallthrough */
   case BC_CALLT:
 #ifdef STARVEJIT
-    if (J->parent != 0 && op == BC_CALLT && J->cur.nins >= REF_FIRST + 1500) {
+    if (J->parent != 0 && op == BC_CALLT &&
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
@@ -3501,7 +3561,8 @@ void lj_record_ins(jit_State *J)
 
   case BC_FORL:
 #ifdef STARVEJIT
-    if (J->parent != 0 && J->cur.nins >= REF_FIRST + 1500) {
+    if (J->parent != 0 &&
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 350 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
@@ -3510,7 +3571,8 @@ void lj_record_ins(jit_State *J)
     break;
   case BC_ITERL:
 #ifdef STARVEJIT
-    if (J->parent != 0 && J->cur.nins >= REF_FIRST + 1500) {
+    if (J->parent != 0 &&
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 350 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
@@ -3518,11 +3580,25 @@ void lj_record_ins(jit_State *J)
     rec_loop_interp(J, pc, rec_iterl(J, *pc));
     break;
   case BC_ITERN:
+#ifdef STARVEJIT
+    if (J->parent != 0 && J->retdepth > 0 && J->cur.nins >= REF_FIRST + 350) {
+      J->maxslot = ra;
+      lj_record_stop(J, LJ_TRLINK_INTERP, 0);
+      return;
+    }
+    if (sj_can_unroll_small_itern(J, ra)) {
+      LoopEvent ev = rec_itern(J, ra, rb);
+      if (ev != LOOPEV_LEAVE)
+        J->sj_itern_unroll--;
+      break;
+    }
+#endif
     rec_loop_interp(J, pc, rec_itern(J, ra, rb));
     break;
   case BC_LOOP:
 #ifdef STARVEJIT
-    if (J->parent != 0 && J->cur.nins >= REF_FIRST + 1500) {
+    if (J->parent != 0 &&
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 350 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
@@ -3537,6 +3613,24 @@ void lj_record_ins(jit_State *J)
     rec_loop_jit(J, rc, rec_iterl(J, traceref(J, rc)->startins));
     break;
   case BC_JLOOP:
+#ifdef STARVEJIT
+    {
+      BCIns startins = traceref(J, rc)->startins;
+      if (bc_op(startins) == BC_ITERN && J->patchpc == NULL &&
+          sj_can_unroll_small_itern(J, bc_a(startins))) {
+        BCReg ira = bc_a(startins), irb = bc_b(startins);
+        LoopEvent ev = rec_itern(J, ira, irb);
+        if (ev != LOOPEV_LEAVE)
+          J->sj_itern_unroll--;
+        if (J->state == LJ_TRACE_RECORD) {
+          J->patchins = *pc;
+          J->patchpc = (BCIns *)pc;
+          *J->patchpc = startins;
+        }
+        break;
+      }
+    }
+#endif
     rec_loop_jit(J, rc, rec_loop(J, ra,
 				 !bc_isret(bc_op(traceref(J, rc)->startins)) &&
 				 bc_op(traceref(J, rc)->startins) != BC_ITERN));
@@ -3747,6 +3841,14 @@ void lj_record_setup(jit_State *J)
   memset(J->sj_preclosed_uv, 0, sizeof(J->sj_preclosed_uv));
   J->sj_pic_entry_fn_ref = 0;
   J->sj_ret_pt = NULL;
+  J->sj_last_ccall_ref = 0;
+  J->sj_last_uv_barrier_ref = 0;
+  J->sj_last_closeuv_ref = 0;
+  J->sj_last_tab_mut_ref = 0;
+  J->sj_last_tab_shift_ref = 0;
+  J->sj_last_tab_clear_ref = 0;
+  J->sj_esc_cnt = 0;
+  J->sj_itern_unroll = 16;
 #endif
   J->scev.idx = REF_NIL;
   setmref(J->scev.pc, NULL);

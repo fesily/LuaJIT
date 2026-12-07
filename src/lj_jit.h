@@ -576,6 +576,7 @@ typedef struct jit_State {
   int32_t framedepth;	/* Current frame depth. */
   int32_t retdepth;	/* Return frame depth (count of RETF). */
 #ifdef STARVEJIT
+#define SJ_ESC_TRACK_MAX	64
   uint8_t sj_tc_rec_slot[8]; /* Active tail-call baseslots during recording. */
   uint8_t sj_tc_rec_cnt[8];  /* Active tail-call counts during recording. */
   uint8_t sj_tc_rec_len;     /* Number of active tail-call entries. */
@@ -584,6 +585,16 @@ typedef struct jit_State {
   uintptr_t sj_exit_pic_key; /* Exact failing PIC key captured from ExitState. */
   GCRef sj_exit_pic_anchor;  /* GC anchor (GCproto* or GCfunc*) for sj_exit_pic_key. */
   uint8_t sj_exit_pic_is_lua;/* 1 if sj_exit_pic_key is proto_bc(pt), 0 if GCfunc*. */
+  IRRef sj_last_ccall_ref;   /* Most recent IR_CALLS(sj_jit_ccall), or 0. */
+  IRRef sj_last_uv_barrier_ref; /* Most recent IR_CALLS(sj_jit_ccall|closeuv), or 0. */
+  IRRef sj_last_closeuv_ref; /* Most recent IR_CALLS(lj_func_closeuv), or 0. */
+  IRRef sj_last_tab_mut_ref; /* Most recent IR_CALLS(clear|reasize|shift|ccall), or 0. */
+  IRRef sj_last_tab_shift_ref; /* Most recent IR_CALLS(lj_tab_remove_shift), or 0. */
+  IRRef sj_last_tab_clear_ref; /* Most recent IR_CALLS(lj_tab_clear), or 0. */
+  IRRef1 sj_esc_alloc[SJ_ESC_TRACK_MAX]; /* Escaped TNEW/TDUP/CNEW refs. */
+  IRRef1 sj_esc_store[SJ_ESC_TRACK_MAX]; /* First store ref where alloc escaped. */
+  uint8_t sj_esc_cnt;        /* Count of tracked escapes (>MAX = overflow). */
+  int32_t sj_itern_unroll;   /* Budget for inline small-table pairs() unrolling. */
 #endif
 
 #if LJ_K32__USED

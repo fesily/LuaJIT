@@ -533,7 +533,10 @@ typedef struct GCtab {
   MRef node;		/* Hash part. */
   uint32_t asize;	/* Size of array part (keys [0, asize-1]). */
   uint32_t hmask;	/* Hash part mask (size of hash part - 1). */
-#if LJ_GC64
+#if defined(STARVEJIT) && LJ_GC64
+  uint32_t sj_freetop_ofs; /* Byte offset of freetop from t->node (0 when hmask==0). */
+  uint32_t sj_str_bloom;   /* 32-bit bloom filter of string keys (1u << (sid & 31)). */
+#elif LJ_GC64
   MRef freetop;		/* Top of free elements. */
 #endif
 } GCtab;
@@ -566,7 +569,11 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #define tabref(r)	((GCtab *)gcref((r)))
 #define noderef(r)	(mref((r), Node))
 #define nextnode(n)	(mref((n)->next, Node))
-#if LJ_GC64
+#if defined(STARVEJIT) && LJ_GC64
+#define getfreetop(t, n)	((Node *)((char *)(n) + (t)->sj_freetop_ofs))
+#define setfreetop(t, n, v)	((t)->sj_freetop_ofs = (uint32_t)((char *)(v) - (char *)(n)))
+#define sj_tab_bloom_add(t, s)	((t)->sj_str_bloom |= (1u << ((s)->sid & 31u)))
+#elif LJ_GC64
 #define getfreetop(t, n)	(noderef((t)->freetop))
 #define setfreetop(t, n, v)	(setmref((t)->freetop, (v)))
 #else
@@ -755,6 +762,7 @@ typedef struct SJProtoTpl {
   Node    *raw_nodes;    /* Pre-baked Node[hsize] with val = LJ_TNIL and next = NULL */
   uint16_t hsize;        /* 1 << hbits (2..64) */
   uint16_t freetop_i;    /* Index of freetop in raw_nodes[] */
+  uint32_t str_bloom;    /* Precomputed 32-bit string-key bloom filter */
   uint8_t  hbits;        /* 1..6 */
   uint8_t  nchains;      /* Non-NULL collision chain count (0..32) */
   uint8_t  nomm_safe;    /* 1 if zero fast-metamethod keys -> cloned t->nomm = 0xff */

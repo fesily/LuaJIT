@@ -52,6 +52,9 @@ static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
   node = lj_mem_newvec_t(L, hsize, Node, SJ_PROF_ALLOC_TAB_DATA);
   setmref(t->node, node);
   setfreetop(t, node, &node[hsize]);
+#if defined(STARVEJIT) && LJ_GC64
+  t->sj_str_bloom = 0;
+#endif
   t->hmask = hsize-1;
 }
 
@@ -119,6 +122,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       node = (Node *)((char *)t + sizeof(GCtab));
       setmref(t->node, node);
       setfreetop(t, node, &node[hsize]);
+      t->sj_str_bloom = 0;
       return t;
     }
     GCSize tsz = (LJ_MAX_COLOSIZE != 0 && asize > 0)
@@ -154,6 +158,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       t->hmask = hsize - 1u;
       setmref(t->node, node);
       setfreetop(t, node, &node[hsize]);
+      t->sj_str_bloom = 0;
       return t;
     } else {
       Node *nilnode = &g->nilnode;
@@ -173,7 +178,8 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       t->asize = asize;
       t->hmask = 0;
       setmref(t->node, nilnode);
-      setmref(t->freetop, nilnode);
+      t->sj_freetop_ofs = 0;
+      t->sj_str_bloom = 0;
       return t;
     }
   }
@@ -198,6 +204,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     node = (Node *)((char *)t + sizeof(GCtab));
     setmref(t->node, node);
     setfreetop(t, node, &node[hsize]);
+    t->sj_str_bloom = 0;
     return t;
   }
 #endif
@@ -220,7 +227,10 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t->hmask = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
-#if LJ_GC64
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
+#elif LJ_GC64
     setmref(t->freetop, nilnode);
 #endif
   } else {  /* Otherwise separately allocate the array part. */
@@ -240,7 +250,10 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t->hmask = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
-#if LJ_GC64
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
+#elif LJ_GC64
     setmref(t->freetop, nilnode);
 #endif
     if (asize > 0) {
@@ -340,6 +353,7 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
     setmref(t->node, node);
     t->hmask = (uint32_t)ptpl->hsize - 1u;
     setfreetop(t, node, &node[ptpl->freetop_i]);
+    t->sj_str_bloom = ptpl->str_bloom;
   } else
 #endif
   {
@@ -364,6 +378,7 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
       setmref(t->node, node);
       t->hmask = (uint32_t)ptpl->hsize - 1u;
       setfreetop(t, node, &node[ptpl->freetop_i]);
+      t->sj_str_bloom = ptpl->str_bloom;
     } else {
       Node *nilnode = &g->nilnode;
       t = lj_mem_newobj_t(L, GCtab, SJ_PROF_ALLOC_TAB);
@@ -384,11 +399,13 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
       t->asize = 0;
       t->hmask = 0;
       setmref(t->node, nilnode);
-      setmref(t->freetop, nilnode);
+      t->sj_freetop_ofs = 0;
+      t->sj_str_bloom = 0;
       node = lj_mem_newvec_t(L, ptpl->hsize, Node, SJ_PROF_ALLOC_TAB_DATA);
       setmref(t->node, node);
       t->hmask = (uint32_t)ptpl->hsize - 1u;
       setfreetop(t, node, &node[ptpl->freetop_i]);
+      t->sj_str_bloom = ptpl->str_bloom;
     }
   }
   memcpy(node, ptpl->raw_nodes, node_sz);
@@ -526,6 +543,7 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   ptpl->raw_nodes = raw_nodes;
   ptpl->hsize = (uint16_t)hsize;
   ptpl->freetop_i = (uint16_t)(getfreetop(gc_tpl, gnode) - gnode);
+  ptpl->str_bloom = gc_tpl->sj_str_bloom;
   ptpl->hbits = (uint8_t)hbits;
   ptpl->nchains = nchains;
   ptpl->nomm_safe = nomm_safe;
@@ -865,6 +883,7 @@ GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t ahsize)
     node = (Node *)((char *)t + sizeof(GCtab));
     setmref(t->node, node);
     setfreetop(t, node, &node[hsize]);
+    t->sj_str_bloom = 0;
     clearhpart(t);
     sj_prof_on_alloc(L, (size_t)totalsz, SJ_PROF_ALLOC_TAB);
     return t;
@@ -902,6 +921,7 @@ GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t ahsize)
     t->hmask = hsize - 1u;
     setmref(t->node, node);
     setfreetop(t, node, &node[hsize]);
+    t->sj_str_bloom = 0;
     if (asize > 0) clearapart(t);
     clearhpart(t);
     sj_prof_on_alloc(L, (size_t)(tsz + nsz), SJ_PROF_ALLOC_TAB);
@@ -924,7 +944,8 @@ GCtab * LJ_FASTCALL lj_tab_new1_slab_slow(lua_State *L, uint32_t ahsize)
   t->hmask = 0;
   nilnode = &g->nilnode;
   setmref(t->node, nilnode);
-  setmref(t->freetop, nilnode);
+  t->sj_freetop_ofs = 0;
+  t->sj_str_bloom = 0;
   if (asize > 0)
     clearapart(t);
   sj_prof_on_alloc(L, (size_t)tsz, SJ_PROF_ALLOC_TAB);
@@ -992,7 +1013,8 @@ GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt)
     setmref(t->node, node);
     knode = noderef(kt->node);
     d = (char *)node - (char *)knode;
-    setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
+    t->sj_freetop_ofs = kt->sj_freetop_ofs;
+    t->sj_str_bloom = kt->sj_str_bloom;
     for (i = 0; i <= hmask; i++) {
       Node *kn = &knode[i];
       Node *n = &node[i];
@@ -1027,7 +1049,8 @@ GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt)
     t->asize = asize;
     t->hmask = 0;
     setmref(t->node, nilnode);
-    setmref(t->freetop, nilnode);
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
     if (asize > 0) {
       TValue *array = tvref(t->array);
       TValue *karray = tvref(kt->array);
@@ -1078,7 +1101,12 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
     Node *node = noderef(t->node);
     Node *knode = noderef(kt->node);
     ptrdiff_t d = (char *)node - (char *)knode;
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_freetop_ofs = kt->sj_freetop_ofs;
+    t->sj_str_bloom = kt->sj_str_bloom;
+#else
     setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
+#endif
     for (i = 0; i <= hmask; i++) {
       Node *kn = &knode[i];
       Node *n = &node[i];
@@ -1103,6 +1131,9 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
   }
 #ifdef STARVEJIT
   t->nomm = SJ_TAB_NOMM_INIT;
+#if LJ_GC64
+  t->sj_str_bloom = 0;
+#endif
 #endif
 }
 
@@ -1155,6 +1186,9 @@ static LJ_AINLINE int tab_rehash_insert_str(GCtab *t, cTValue *key, cTValue *val
   if (LJ_LIKELY(tvisnil(&n->val))) {
     n->key.u64 = key->u64;
     n->val.u64 = val->u64;
+#if LJ_GC64
+    sj_tab_bloom_add(t, strV(key));
+#endif
     return 1;
   } else {
     Node *collide, *freenode = getfreetop(t, nodebase);
@@ -1180,6 +1214,9 @@ static LJ_AINLINE int tab_rehash_insert_str(GCtab *t, cTValue *key, cTValue *val
       freenode->key.u64 = key->u64;
       freenode->val.u64 = val->u64;
     }
+#if LJ_GC64
+    sj_tab_bloom_add(t, strV(key));
+#endif
     return 1;
   }
 }
@@ -1230,7 +1267,10 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   } else {
     global_State *g = G(L);
     setmref(t->node, &g->nilnode);
-#if LJ_GC64
+#if defined(STARVEJIT) && LJ_GC64
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
+#elif LJ_GC64
     setmref(t->freetop, &g->nilnode);
 #endif
     t->hmask = 0;
@@ -1501,6 +1541,18 @@ cTValue * LJ_FASTCALL lj_tab_getinth(GCtab *t, int32_t key)
 
 cTValue *lj_tab_getstr(GCtab *t, const GCstr *key)
 {
+#if defined(STARVEJIT) && LJ_GC64
+  if (!(t->sj_str_bloom & (1u << (key->sid & 31u)))) {
+#ifdef LUA_USE_ASSERT
+    Node *an = hashstr(t, key);
+    uint64_t aktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
+    do {
+      lj_assertX(an->key.u64 != aktv, "sj_str_bloom false negative");
+    } while ((an = nextnode(an)));
+#endif
+    return NULL;
+  }
+#endif
   Node *n = hashstr(t, key);
 #if LJ_GC64
   uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
@@ -1565,6 +1617,9 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
       n = &nodebase[s->sid & hmask];
       if (LJ_LIKELY(tvisnil(&n->val))) {
         n->key.u64 = key->u64;
+#if LJ_GC64
+        sj_tab_bloom_add(t, s);
+#endif
         lj_gc_objbarriert(L, t, s);
         lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
         return &n->val;
@@ -1648,6 +1703,10 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   n->key.u64 = key->u64;
   if (LJ_UNLIKELY(tvismzero(&n->key)))
     n->key.u64 = 0;
+#if defined(STARVEJIT) && LJ_GC64
+  if (tvisstr(key))
+    sj_tab_bloom_add(t, strV(key));
+#endif
   lj_gc_barriert(L, t, key);
   lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
   return &n->val;
@@ -1661,6 +1720,8 @@ static LJ_AINLINE int tab_rehash_insert_any(GCtab *t, cTValue *key, cTValue *val
   if (LJ_LIKELY(tvisnil(&n->val))) {
     n->key.u64 = key->u64;
     n->val.u64 = val->u64;
+    if (tvisstr(key))
+      sj_tab_bloom_add(t, strV(key));
     return 1;
   } else {
     Node *collide, *freenode = getfreetop(t, nodebase);
@@ -1686,6 +1747,8 @@ static LJ_AINLINE int tab_rehash_insert_any(GCtab *t, cTValue *key, cTValue *val
       freenode->key.u64 = key->u64;
       freenode->val.u64 = val->u64;
     }
+    if (tvisstr(key))
+      sj_tab_bloom_add(t, strV(key));
     return 1;
   }
 }
@@ -1707,6 +1770,7 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
     Node *n = &nodebase[key->sid & hmask];
     if (tvisnil(&n->val)) {
       n->key.u64 = ktv.u64;
+      sj_tab_bloom_add(t, key);
       lj_gc_objbarriert(L, t, key);
       lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
       return &n->val;
@@ -1763,6 +1827,7 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
         n = freenode;
       }
       n->key.u64 = ktv.u64;
+      sj_tab_bloom_add(t, key);
       lj_gc_objbarriert(L, t, key);
       lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
       return &n->val;
@@ -1798,6 +1863,7 @@ need_rehash:
       setmref(t->node, newnode);
       t->hmask = hsize - 1u;
       setfreetop(t, newnode, &newnode[hsize]);
+      t->sj_str_bloom = 0;
       if (old_colo_hash)
         t->colo = (int8_t)(t->colo | (int8_t)0x80);
       clearhpart(t);
@@ -1842,6 +1908,7 @@ need_rehash:
         }
       }
       n->key.u64 = ktv.u64;
+      sj_tab_bloom_add(t, key);
       lj_gc_objbarriert(L, t, key);
       lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
       return &n->val;
@@ -1866,22 +1933,27 @@ TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 {
   TValue k;
-  Node *n = hashstr(t, key);
 #ifdef STARVEJIT
   t->nomm = 0;  /* Invalidate negative metamethod & self-index cache. */
-#endif
 #if LJ_GC64
-  uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
-  do {
-    if (n->key.u64 == ktv)
-      return &n->val;
-  } while ((n = nextnode(n)));
-#else
-  do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
+  if ((t->sj_str_bloom & (1u << (key->sid & 31u))))
 #endif
+#endif
+  {
+    Node *n = hashstr(t, key);
+#if LJ_GC64
+    uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
+    do {
+      if (n->key.u64 == ktv)
+        return &n->val;
+    } while ((n = nextnode(n)));
+#else
+    do {
+      if (tvisstr(&n->key) && strV(&n->key) == key)
+        return &n->val;
+    } while ((n = nextnode(n)));
+#endif
+  }
   setstrV(L, &k, key);
   return lj_tab_newkey(L, t, &k);
 }

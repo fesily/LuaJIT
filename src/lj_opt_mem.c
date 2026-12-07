@@ -44,6 +44,47 @@ typedef enum {
 static AliasRet aa_escape(jit_State *J, IRIns *ir, IRIns *stop)
 {
   IRRef ref = (IRRef)(ir - J->cur.ir);  /* The ref that might be stored. */
+#ifdef STARVEJIT
+  IRRef stop_ref = (IRRef)(stop - J->cur.ir);
+  if (ref + 1 >= stop_ref)
+    return ALIAS_NO;
+  if (J->sj_esc_cnt <= SJ_ESC_TRACK_MAX) {
+    uint32_t i, cnt = J->sj_esc_cnt;
+    AliasRet res = ALIAS_NO;
+    for (i = 0; i < cnt; i++) {
+      if (J->sj_esc_alloc[i] == (IRRef1)ref) {
+        IRRef sref = J->sj_esc_store[i];
+        if (sref >= stop_ref) {
+          res = ALIAS_NO;
+          goto verify_esc;
+        }
+        if (IR(sref)->o != IR_NOP) {
+          res = ALIAS_MAY;
+          goto verify_esc;
+        }
+        goto slow_esc;  /* First escape was NOP'd by DSE: use exact scan. */
+      }
+    }
+  verify_esc:
+#ifdef LUA_USE_ASSERT
+    {
+      IRIns *p;
+      AliasRet exact = ALIAS_NO;
+      for (p = ir + 1; p < stop; p++) {
+        if (p->op2 == ref &&
+            (p->o == IR_ASTORE || p->o == IR_HSTORE ||
+             p->o == IR_USTORE || p->o == IR_FSTORE)) {
+          exact = ALIAS_MAY;
+          break;
+        }
+      }
+      lj_assertJ(res == exact, "aa_escape cache mismatch (%d vs %d)", res, exact);
+    }
+#endif
+    return res;
+  }
+slow_esc:
+#endif
   for (ir++; ir < stop; ir++)
     if (ir->op2 == ref &&
 	(ir->o == IR_ASTORE || ir->o == IR_HSTORE ||
@@ -59,6 +100,10 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
   int newa, newb;
   lj_assertJ(ta != tb, "bad usage");
   lj_assertJ(irt_istab(taba->t) && irt_istab(tabb->t), "bad usage");
+#ifdef STARVEJIT
+  if (irref_isk(ta) && irref_isk(tb))
+    return ALIAS_NO;  /* Two different constant tables never alias. */
+#endif
   /* Disambiguate new allocations. */
   newa = (taba->o == IR_TNEW || taba->o == IR_TDUP);
   newb = (tabb->o == IR_TNEW || tabb->o == IR_TDUP);
@@ -66,43 +111,92 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
     return ALIAS_NO;  /* Two different allocations never alias. */
   if (newb) {  /* At least one allocation? */
     IRIns *tmp = taba; taba = tabb; tabb = tmp;
+#ifdef STARVEJIT
+    { IRRef tref = ta; ta = tb; tb = tref; }
+#endif
   } else if (!newa) {
     return ALIAS_MAY;  /* Anything else: we just don't know. */
   }
+#ifdef STARVEJIT
+  if (tb <= ta)
+    return ALIAS_NO;  /* tabb existed before taba was allocated. */
+  /* Fresh TNEW/TDUP cannot alias a closure's env unless a C call (setfenv)
+  ** ran after the allocation.
+  */
+  if (tabb->o == IR_FLOAD && tabb->op2 == IRFL_FUNC_ENV &&
+      J->sj_last_ccall_ref <= ta)
+    return ALIAS_NO;
+  /* Fresh TNEW/TDUP cannot alias a loaded metatable unless a C call or an
+  ** FSTORE(IRFL_TAB_META) stored it between ta and tb.
+  */
+  if (tabb->o == IR_FLOAD && tabb->op2 == IRFL_TAB_META &&
+      J->sj_last_ccall_ref <= ta) {
+    IRRef fref = J->chain[IR_FSTORE];
+    while (fref > ta) {
+      if (fref < tb) {
+        IRIns *st = IR(fref);
+        if (st->op2 == ta && IR(st->op1)->op2 == IRFL_TAB_META)
+          return ALIAS_MAY;
+      }
+      fref = IR(fref)->prev;
+    }
+    return ALIAS_NO;
+  }
+#endif
   return aa_escape(J, taba, tabb);
 }
 
 #ifdef STARVEJIT
 /* Return ref of most recent sj_jit_ccall above lim, or lim if none. */
-static IRRef sj_last_ccall(jit_State *J, IRRef lim)
+static LJ_AINLINE IRRef sj_last_ccall(jit_State *J, IRRef lim)
 {
-  IRRef ref = J->chain[IR_CALLS];
-  while (ref > lim) {
-    if (IR(ref)->op2 == IRCALL_sj_jit_ccall)
-      return ref;
-    ref = IR(ref)->prev;
+  IRRef res = J->sj_last_ccall_ref > lim ? J->sj_last_ccall_ref : lim;
+#ifdef LUA_USE_ASSERT
+  {
+    IRRef ref = J->chain[IR_CALLS], exact = lim;
+    while (ref > lim) {
+      if (IR(ref)->op2 == IRCALL_sj_jit_ccall) { exact = ref; break; }
+      ref = IR(ref)->prev;
+    }
+    lj_assertJ(res == exact, "sj_last_ccall cache mismatch (%d vs %d)", res, exact);
   }
-  return lim;
+#endif
+  return res;
 }
 
 /* Return ref of most recent sj_jit_ccall or lj_func_closeuv above lim. */
-static IRRef sj_last_uv_barrier(jit_State *J, IRRef lim)
+static LJ_AINLINE IRRef sj_last_uv_barrier(jit_State *J, IRRef lim)
 {
-  IRRef ref = J->chain[IR_CALLS];
-  while (ref > lim) {
-    IRRef op2 = IR(ref)->op2;
-    if (op2 == IRCALL_sj_jit_ccall || op2 == IRCALL_lj_func_closeuv)
-      return ref;
-    ref = IR(ref)->prev;
+  IRRef res = J->sj_last_uv_barrier_ref > lim ? J->sj_last_uv_barrier_ref : lim;
+#ifdef LUA_USE_ASSERT
+  {
+    IRRef ref = J->chain[IR_CALLS], exact = lim;
+    while (ref > lim) {
+      IRRef op2 = IR(ref)->op2;
+      if (op2 == IRCALL_sj_jit_ccall || op2 == IRCALL_lj_func_closeuv) {
+        exact = ref;
+        break;
+      }
+      ref = IR(ref)->prev;
+    }
+    lj_assertJ(res == exact, "sj_last_uv_barrier cache mismatch (%d vs %d)", res, exact);
   }
-  return lim;
+#endif
+  return res;
 }
 #endif
 
 /* Check whether there's no aliasing table.clear (or table reasize). */
 static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
+#ifdef STARVEJIT
+  IRRef ref;
+  if (J->sj_last_tab_mut_ref <= lim)
+    return 1;
+  ref = J->sj_last_tab_mut_ref;
+#else
   IRRef ref = J->chain[IR_CALLS];
+#endif
   while (ref > lim) {
     IRIns *calls = IR(ref);
     if (calls->op2 == IRCALL_lj_tab_clear &&
@@ -209,9 +303,9 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
   /* Search for conflicting stores. */
 #ifdef STARVEJIT
   lim = sj_last_ccall(J, lim);
-  if (fins->o == IR_ALOAD) {
+  if (fins->o == IR_ALOAD && J->sj_last_tab_shift_ref > lim) {
     IRRef ta = IR(xr->op1)->op1;
-    IRRef cref = J->chain[IR_CALLS];
+    IRRef cref = J->sj_last_tab_shift_ref;
     while (cref > lim) {
       IRIns *calls = IR(cref);
       if (calls->op2 == IRCALL_lj_tab_remove_shift) {
@@ -424,9 +518,9 @@ TRef LJ_FASTCALL lj_opt_dse_ahstore(jit_State *J)
   IRRef ref = *refp;
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, xref);
-  if (fins->o == IR_ASTORE) {
+  if (fins->o == IR_ASTORE && J->sj_last_tab_shift_ref > lim) {
     IRRef ta = IR(xr->op1)->op1;
-    IRRef cref = J->chain[IR_CALLS];
+    IRRef cref = J->sj_last_tab_shift_ref;
     while (cref > lim) {
       IRIns *calls = IR(cref);
       if (calls->op2 == IRCALL_lj_tab_remove_shift) {
@@ -722,8 +816,8 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
     lim = sj_last_uv_barrier(J, lim);
   else
     lim = sj_last_ccall(J, lim);
-  if (fid == IRFL_TAB_NOMM) {
-    IRRef cref = J->chain[IR_CALLS];
+  if (fid == IRFL_TAB_NOMM && J->sj_last_tab_clear_ref > lim) {
+    IRRef cref = J->sj_last_tab_clear_ref;
     while (cref > lim) {
       IRIns *calls = IR(cref);
       if (calls->op2 == IRCALL_lj_tab_clear &&
@@ -768,8 +862,8 @@ TRef LJ_FASTCALL lj_opt_dse_fstore(jit_State *J)
   IRRef ref = *refp;
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, fref);
-  if (xr->op2 == IRFL_TAB_NOMM) {
-    IRRef cref = J->chain[IR_CALLS];
+  if (xr->op2 == IRFL_TAB_NOMM && J->sj_last_tab_clear_ref > lim) {
+    IRRef cref = J->sj_last_tab_clear_ref;
     while (cref > lim) {
       IRIns *calls = IR(cref);
       if (calls->op2 == IRCALL_lj_tab_clear &&
@@ -1119,9 +1213,9 @@ int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
   IRRef ref = J->chain[loadop+IRDELTA_L2S];
 #ifdef STARVEJIT
   IRRef lim = sj_last_ccall(J, xref);
-  if (loadop == IR_ALOAD) {
+  if (loadop == IR_ALOAD && J->sj_last_tab_shift_ref > lim) {
     IRRef ta = IR(IR(xref)->op1)->op1;
-    IRRef cref = J->chain[IR_CALLS];
+    IRRef cref = J->sj_last_tab_shift_ref;
     while (cref > lim) {
       IRIns *calls = IR(cref);
       if (calls->op2 == IRCALL_lj_tab_remove_shift) {

@@ -1238,6 +1238,9 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   Reg key = RID_NONE, tmp = RID_NONE;
   uint32_t khash;
   MCLabel l_end, l_loop, l_next;
+#if defined(STARVEJIT) && LJ_GC64
+  MCLabel l_niltv;
+#endif
 
   if (!isk) {
     rset_clear(allow, tab);
@@ -1273,6 +1276,9 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     emit_loada(as, dest, niltvg(J2G(as->J)));
 #endif
   }
+#if defined(STARVEJIT) && LJ_GC64
+  l_niltv = emit_label(as);
+#endif
 
   /* Follow hash chain until the end. */
   l_loop = emit_sjcc_label(as, CC_NZ);
@@ -1442,6 +1448,24 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
       }
     }
   }
+#if defined(STARVEJIT) && LJ_GC64
+  /* 32-bit string-key bloom filter bypass (emitted last -> executes first):
+  ** if (tab->sj_str_bloom & (1 << (sid & 31))) == 0, key cannot be in tab;
+  ** skip hmask/node/ktv loads and hash probe completely!
+  */
+  if (isk && irt_isstr(kt)) {
+    uint32_t bit = ir_kstr(irkey)->sid & 31u;
+    checkmclim(as);
+    if (merge == IR_NE) {
+      asm_guardcc(as, CC_Z);
+    } else {
+      emit_sjcc(as, CC_Z, (merge == IR_EQ && !destused) ? l_end : l_niltv);
+    }
+    emit_i8(as, (int32_t)(1u << (bit & 7u)));
+    emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
+              (int32_t)(offsetof(GCtab, sj_str_bloom) + (bit >> 3)));
+  }
+#endif
 }
 
 static void asm_hrefk(ASMState *as, IRIns *ir)
@@ -3033,7 +3057,8 @@ LJ_STATIC_ASSERT(offsetof(GCtab, metatable) == 32);
 LJ_STATIC_ASSERT(offsetof(GCtab, node) == 40);
 LJ_STATIC_ASSERT(offsetof(GCtab, asize) == 48);
 LJ_STATIC_ASSERT(offsetof(GCtab, hmask) == 52);
-LJ_STATIC_ASSERT(offsetof(GCtab, freetop) == 56);
+LJ_STATIC_ASSERT(offsetof(GCtab, sj_freetop_ofs) == 56);
+LJ_STATIC_ASSERT(offsetof(GCtab, sj_str_bloom) == 60);
 LJ_STATIC_ASSERT(sizeof(GCSize) == 8);
 
 /* Shared register-preserving DynASM slab stub call for IR_TNEW.

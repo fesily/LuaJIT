@@ -765,8 +765,15 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #endif
 
 #ifndef LUAJIT_SECURITY_MCODE
+#if defined(STARVEJIT) && !defined(STARVEJIT_STRICT_WX)
+/* StarveJIT: use RWX MCode slabs to eliminate per-compile mprotect() multi-core
+** TLB shootdowns. Define STARVEJIT_STRICT_WX (or LUAJIT_SECURITY_MCODE=1) for W^X.
+*/
+#define LUAJIT_SECURITY_MCODE	0
+#else
 /* Machine code page protection: 0 = insecure RWX, 1 = secure RW^X. */
 #define LUAJIT_SECURITY_MCODE	1
+#endif
 #endif
 
 #define LJ_SECURITY_MODE \

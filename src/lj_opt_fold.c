@@ -2189,13 +2189,8 @@ LJFOLDF(cse_uref)
     GCfunc *fn = ir_kfunc(fleft);
     GCupval *uv = gco2uv(gcref(fn->l.uvptr[(fins->op2 >> 8)]));
 #ifdef STARVEJIT
-    if (fins->o == IR_UREFO) {
-      IRRef cref = J->chain[IR_CALLS];
-      while (cref > 0) {
-	if (IR(cref)->op2 == IRCALL_lj_func_closeuv) { lim = cref; break; }
-	cref = IR(cref)->prev;
-      }
-    }
+    if (fins->o == IR_UREFO && J->sj_last_closeuv_ref > lim)
+      lim = J->sj_last_closeuv_ref;
 #endif
     while (ref > lim) {
       IRIns *ir = IR(ref);
@@ -2220,13 +2215,8 @@ LJFOLDF(cse_urefo)
     IRRef lim = fins->op1;
     IRRef2 op12 = (IRRef2)fins->op1 + ((IRRef2)fins->op2 << 16);
 #ifdef STARVEJIT
-    {
-      IRRef cref = J->chain[IR_CALLS];
-      while (cref > lim) {
-	if (IR(cref)->op2 == IRCALL_lj_func_closeuv) { lim = cref; break; }
-	cref = IR(cref)->prev;
-      }
-    }
+    if (J->sj_last_closeuv_ref > lim)
+      lim = J->sj_last_closeuv_ref;
 #endif
     while (ref > lim) {
       IRIns *ir = IR(ref);
