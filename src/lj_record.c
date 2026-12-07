@@ -1369,12 +1369,12 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
   if (J->framedepth == 0 && J->pt && bc_isret(bc_op(*J->pc))) {
     int sj_stop_ret = 0;
 #ifdef STARVEJIT
-    /* P3a/P6: Prevent a non-Lua root call (e.g. C++/pcall entry into recursive
-    ** BehaviourNode:Stop) from poisoning a loop root or descendant side trace's
-    ** return exit with an unconditional LJ_TRLINK_RETURN! Abort ONLY for protos
-    ** that have recorded self-recursion (SJ_PROTO_SELF_REC) so non-recursive
-    ** loops (e.g. FireDetector) never suffer spurious NYIRETL aborts. */
-    if (J->parent != 0 && !frame_islua(frame) &&
+    /* P3a: Prevent a non-Lua root call (e.g. C++/pcall entry into recursive
+    ** BehaviourNode:Stop) from poisoning a loop root's return exit with an
+    ** unconditional LJ_TRLINK_RETURN side trace! Abort ONLY for protos that
+    ** have recorded self-recursion (SJ_PROTO_SELF_REC) so non-recursive loops
+    ** (e.g. FireDetector) never suffer spurious NYIRETL aborts. */
+    if (J->parent != 0 && J->parent == J->cur.root && !frame_islua(frame) &&
         J->retdepth == 0 && (J->pt->sj_flags & SJ_PROTO_SELF_REC)) {
       GCtrace *R = traceref(J, J->cur.root);
       if (R && J->pt == &gcref(R->startpt)->pt) {
@@ -2511,50 +2511,6 @@ retry_table_idx:
     }
   }
 
-#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  /* P4: If target table was loaded from a distinct parent table (e.g. obj._
-  ** in class.lua:185), emit hoistable IR_NE(parent, child) so aa_table proves
-  ** ALIAS_NO and hoists parent->child reload + meta==NULL + sjflags out of loops! */
-  if (ix->val != 0 && !tref_isk(ix->key) && J->sj_child_cnt > 0) {
-    IRRef tref = tref_ref(ix->tab);
-    uint32_t ci;
-    for (ci = 0; ci < J->sj_child_cnt; ci++) {
-      if (J->sj_child_tab[ci] == tref && J->sj_parent_tab[ci] != tref) {
-        emitir(IRTG(IR_NE, IRT_TAB), J->sj_parent_tab[ci], ix->tab);
-        break;
-      }
-    }
-  }
-  /* P1: Fused single-probe dynamic t[k] = non_nil (no metatable, key absent at
-  ** record time): replaces HREF + EQ(niltv) + NEWREF with a single-probe
-  ** lj_vm_hset_str_fast / lj_vm_hset_gc_fast call. Eliminates double hash
-  ** probing AND present/absent side-trace splitting while keeping inline HREF
-  ** (with hoisted t->node/hmask) for overwrite-dominant loops! */
-  if (ix->val != 0 && !tref_isnil(ix->val) && !tref_isk(ix->key) &&
-      (tref_isstr(ix->key) || tref_istab(ix->key) ||
-       tref_isudata(ix->key) || tref_isfunc(ix->key)) &&
-      tabref(tabV(&ix->tabv)->metatable) == NULL) {
-    cTValue *curv = tref_isstr(ix->key)
-      ? lj_tab_getstr(tabV(&ix->tabv), strV(&ix->keyv))
-      : lj_tab_get(J->L, tabV(&ix->tabv), &ix->keyv);
-    int is_absent = tref_isstr(ix->key) ? (curv == NULL) : (curv == niltvg(J2G(J)));
-    if (is_absent) {
-      if (ix->idxchain) {
-        TRef mtref = emitir(IRT(IR_FLOAD, IRT_TAB), ix->tab, IRFL_TAB_META);
-        emitir(IRTG(IR_EQ, IRT_TAB), mtref, lj_ir_knull(J, IRT_TAB));
-      }
-      xref = emitir(IRT(IR_NEWREF, IRT_PGC), ix->tab, ix->key);
-#ifdef LUAJIT_ENABLE_TABLE_BUMP
-      if ((J->flags & JIT_F_OPT_SINK))
-        rec_idx_bump(J, ix);
-#endif
-      loadop = IR_HLOAD;
-      keybarrier = 0;  /* lj_vm_hset_*_fast handles black+white key barrier! */
-      goto do_fused_hstore;
-    }
-  }
-#endif
-
   /* Record the key lookup. */
   xref = rec_idx_key(J, ix, &rbref, &rbguard);
   xrefop = IR(tref_ref(xref))->o;
@@ -2580,27 +2536,6 @@ retry_table_idx:
       }
     } else {
       res = emitir(IRTG(loadop, t), xref, 0);
-#ifdef STARVEJIT
-      /* P4: Record distinct (parent, child) table HLOAD pair for guarded LICM. */
-      if (loadop == IR_HLOAD && t == IRT_TAB &&
-          tref_ref(res) != tref_ref(ix->tab) &&
-          tabV(oldv) != tabV(&ix->tabv) &&
-          J->sj_child_cnt < 8u) {
-        IRRef cref = tref_ref(res), pref = tref_ref(ix->tab);
-        uint32_t ci, found = 0;
-        for (ci = 0; ci < J->sj_child_cnt; ci++) {
-          if (J->sj_child_tab[ci] == cref && J->sj_parent_tab[ci] == pref) {
-            found = 1;
-            break;
-          }
-        }
-        if (!found) {
-          J->sj_child_tab[J->sj_child_cnt] = cref;
-          J->sj_parent_tab[J->sj_child_cnt] = pref;
-          J->sj_child_cnt++;
-        }
-      }
-#endif
     }
     if (tref_ref(res) < rbref) {  /* HREFK + load forwarded? */
       lj_ir_rollback(J, rbref);  /* Rollback to eliminate hmask guard. */
@@ -2715,9 +2650,6 @@ retry_table_idx:
       keybarrier = 0;  /* Previous non-nil value kept the key alive. */
     }
     /* Convert int to number before storing. */
-#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  do_fused_hstore:
-#endif
     if (!LJ_DUALNUM && tref_isinteger(ix->val))
       ix->val = emitir(IRTN(IR_CONV), ix->val, IRCONV_NUM_INT);
 #ifdef STARVEJIT
@@ -3370,18 +3302,9 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
 #endif
   tr = emitir(IRTG(IR_TNEW, IRT_TAB), asize, hbits);
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
-#if defined(STARVEJIT) && LJ_GC64
-  /* Do NOT let rec_idx_bump overwrite shared BC_TNEW(0,0) bytecode with a
-  ** single-trace outlier size when adaptive per-closure TNEW(0,0) feedback
-  ** is active — patching ah!=0 permanently disables SJTNewFB & skeleton
-  ** templates and poisons every closure sharing that GCproto (e.g. class.lua). */
-  if (!(ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb))
-#endif
-  {
-    J->rbchash[(tr & (RBCHASH_SLOTS-1))].ref = tref_ref(tr);
-    setmref(J->rbchash[(tr & (RBCHASH_SLOTS-1))].pc, J->pc);
-    setgcref(J->rbchash[(tr & (RBCHASH_SLOTS-1))].pt, obj2gco(J->pt));
-  }
+  J->rbchash[(tr & (RBCHASH_SLOTS-1))].ref = tref_ref(tr);
+  setmref(J->rbchash[(tr & (RBCHASH_SLOTS-1))].pc, J->pc);
+  setgcref(J->rbchash[(tr & (RBCHASH_SLOTS-1))].pt, obj2gco(J->pt));
 #endif
   return tr;
 }
@@ -4362,7 +4285,6 @@ void lj_record_setup(jit_State *J)
   J->sj_last_tab_shift_ref = 0;
   J->sj_last_tab_clear_ref = 0;
   J->sj_esc_cnt = 0;
-  J->sj_child_cnt = 0;
   J->sj_itern_unroll = 16;
   memset(J->sj_khash, 0, sizeof(J->sj_khash));
 #endif

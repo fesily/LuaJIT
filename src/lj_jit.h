@@ -679,9 +679,6 @@ typedef struct jit_State {
   MCode *sj_estub_end;		/* End of exit-stub slab. */
   size_t sj_estub_size;		/* Size of exit-stub slab in bytes. */
   uint8_t sj_mc_has_empty;	/* Non-zero if at least one regular slab became 100% empty. */
-  IRRef1 sj_child_tab[8];	/* P4: HLOAD child table refs proven != parent at record time. */
-  IRRef1 sj_parent_tab[8];	/* P4: Parent table refs corresponding to sj_child_tab[]. */
-  uint8_t sj_child_cnt;		/* P4: Active entries in sj_child_tab[] (0..8). */
 #endif
 
   TValue errinfo;	/* Additional info element for trace errors. */

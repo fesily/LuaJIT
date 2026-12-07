@@ -2209,53 +2209,6 @@ need_rehash:
     }
   }
 }
-
-/* Non-throwing slow path for fused single-probe dynamic t[str] = val.
-** Checks existing key (or tombstone) first, otherwise delegates to lj_tab_newkey_str_slow. */
-TValue * LJ_FASTCALL lj_tab_hset_str_slow(lua_State *L, GCtab *t, GCstr *key)
-{
-  global_State *g = G(L);
-  uint32_t hmask = t->hmask;
-  if (LJ_LIKELY(hmask != 0)) {
-    Node *n = &noderef(t->node)[key->sid & hmask];
-    do {
-      if (tvisstr(&n->key) && strV(&n->key) == key) {
-        sj_check_invalidate_udmt(g, t);
-        sj_check_invalidate_prop_env(g, t, key);
-        sj_tab_check_mt2_write(g, t);
-        if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
-          key->hashalg |= (uint8_t)SJ_STR_IN_MT;
-        if (tvisnil(&n->val))
-          lj_gc_objbarriert(L, t, key);
-        return &n->val;
-      }
-    } while ((n = nextnode(n)));
-  }
-  return lj_tab_newkey_str_slow(L, t, key);
-}
-
-/* Non-throwing slow path for fused single-probe dynamic t[gcobj] = val.
-** Checks existing key (or tombstone) first, otherwise delegates to lj_tab_newkey_gc_slow. */
-TValue * LJ_FASTCALL lj_tab_hset_gc_slow(lua_State *L, GCtab *t, GCobj *key)
-{
-  global_State *g = G(L);
-  uint32_t hmask = t->hmask;
-  if (LJ_LIKELY(hmask != 0)) {
-    TValue ktv;
-    Node *n;
-    setgcVraw(&ktv, key, ~key->gch.gct);
-    n = hashgcref(t, ktv.gcr);
-    do {
-      if (n->key.u64 == ktv.u64) {
-        sj_check_invalidate_udmt(g, t);
-        if (tvisnil(&n->val))
-          lj_gc_objbarriert(L, t, key);
-        return &n->val;
-      }
-    } while ((n = nextnode(n)));
-  }
-  return lj_tab_newkey_gc_slow(L, t, key);
-}
 #endif
 
 TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)

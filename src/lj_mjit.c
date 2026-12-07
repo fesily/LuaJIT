@@ -2673,9 +2673,10 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
         {
           uint32_t j_inmt = e_jcc_rel32(c, CC_NE);
           e_test8_mi(c, X_R10, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_EVER_MT);
-          j_mo[nmo++] = e_jcc_rel32(c, CC_E);
+          uint32_t j_noemt = e_jcc_rel32(c, CC_E);
           j_skip_bl = e_jmp_rel32(c);
           e_patch_here(c, j_inmt);
+          e_patch_here(c, j_noemt);
         }
         e_mov32_rm(c, X_R11, X_R10, OFS_TAB_BLOOM);
         e_bt32_rr(c, X_R11, X_RAX);

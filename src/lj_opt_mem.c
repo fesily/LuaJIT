@@ -122,18 +122,6 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
     { IRRef tref = ta; ta = tb; tb = tref; }
 #endif
   } else if (!newa) {
-#ifdef STARVEJIT
-    /* P4: Guarded disjoint-table disambiguation — if IR_NE(ta, tb) was emitted
-    ** earlier in this SSA trace (or hoisted before LOOP), ta and tb cannot alias! */
-    IRRef ref = J->chain[IR_NE];
-    int lim = 16;
-    while (ref && --lim >= 0) {
-      IRIns *ne = IR(ref);
-      if ((ne->op1 == ta && ne->op2 == tb) || (ne->op1 == tb && ne->op2 == ta))
-        return ALIAS_NO;
-      ref = ne->prev;
-    }
-#endif
     return ALIAS_MAY;  /* Anything else: we just don't know. */
   }
 #ifdef STARVEJIT

@@ -1404,13 +1404,11 @@ static void asm_newref(ASMState *as, IRIns *ir)
   {
     IRType kt = irt_type(IR(ir->op2)->t);
     if (kt == IRT_STR) {
-      asm_newref_fast_stub(as, ir,
-        irref_isk(ir->op2) ? lj_vm_newref_str_fast : lj_vm_hset_str_fast);
+      asm_newref_fast_stub(as, ir, lj_vm_newref_str_fast);
       return;
     }
     if (kt == IRT_TAB || kt == IRT_UDATA || kt == IRT_FUNC) {
-      asm_newref_fast_stub(as, ir,
-        irref_isk(ir->op2) ? lj_vm_newref_gc_fast : lj_vm_hset_gc_fast);
+      asm_newref_fast_stub(as, ir, lj_vm_newref_gc_fast);
       return;
     }
   }
