@@ -10,7 +10,7 @@
 #include "lj_jit.h"
 
 #ifdef STARVEJIT
-#define SJ_DIRECT_HTSIZE	256u
+#define SJ_DIRECT_HTSIZE	512u
 #define SJ_DIRECT_MT_MAX	64u
 
 typedef struct SJDirectEntry {
