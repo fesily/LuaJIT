@@ -545,6 +545,15 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   ptpl->freetop_i = (uint16_t)(getfreetop(gc_tpl, gnode) - gnode);
   ptpl->str_bloom = gc_tpl->sj_str_bloom;
   ptpl->hbits = (uint8_t)hbits;
+#ifdef SJ_USE_SLAB
+  {
+    size_t bsz = (size_t)hsize * sizeof(Node);
+    if (hbits <= SJ_TAB_COLO_HASH_MAX) bsz += sizeof(GCtab);
+    ptpl->slab_cls = sj_slab_sz2cls[(bsz + 7u) >> 3];
+  }
+#else
+  ptpl->slab_cls = 0;
+#endif
   ptpl->nchains = nchains;
   ptpl->nomm_safe = nomm_safe;
   ptpl->fb_gen = fb->gen;
@@ -622,13 +631,13 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
       }
       return lj_tab_dup_skel(L, &g->sj_tpl_pool[fb->tpl_id - 1u]);
     }
-    if (LJ_UNLIKELY(++fb->decay_cnt >= 64u)) {
+    if (LJ_UNLIKELY(++fb->decay_cnt >= 32u)) {
       uint32_t lv;
       fb->decay_cnt = 0;
       for (lv = fb->hbits; lv < SJ_TNEW_FB_MAX_HBITS; lv++) {
-        if (fb->h_lvl_votes[lv] > 0) fb->h_lvl_votes[lv]--;
+        fb->h_lvl_votes[lv] >>= 1;
       }
-      if (fb->a_votes > 0) fb->a_votes--;
+      fb->a_votes >>= 1;
     }
     if (fb->alloc_cnt < 255u)
       fb->alloc_cnt++;
@@ -751,7 +760,7 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
         }
       } else if (fb->tpl_state == 0u && fb->asize_idx == 0u &&
                  fb->hbits >= 1u && fb->hbits <= SJ_TNEW_FB_MAX_HBITS &&
-                 fb->alloc_cnt >= 1u &&
+                 fb->alloc_cnt >= 4u &&
                  g->sj_tpl_count < SJ_PROTO_TPL_MAX) {
         int pidx = sj_tpl_alloc_probe(g);
         if (pidx >= 0) {
@@ -1506,8 +1515,8 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
 	uint8_t voted_h = t->sj_fb_voted & 0x07u;
 	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x07u;
-	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 2u);
-	uint8_t a_thresh = (fb->tpl_state == 3u) ? 8u : (fb->asize_idx == 0u ? 1u : 2u);
+	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 3u);
+	uint8_t a_thresh = (fb->tpl_state == 3u) ? 10u : (fb->asize_idx == 0u ? 1u : 5u);
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
 	    hbits > voted_h) {
 	  uint32_t top = hbits > SJ_TNEW_FB_MAX_HBITS ? SJ_TNEW_FB_MAX_HBITS : hbits;

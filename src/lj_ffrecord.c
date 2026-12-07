@@ -448,6 +448,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
       checklivetv(L, &c_base[i], "sj_jit_mjit_call arg dead GC object");
 #endif
     }
+    L->base = jit_base;
     L->top = c_base + nargs;
 
     sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 0);

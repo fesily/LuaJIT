@@ -418,7 +418,11 @@ const char *lj_debug_funcname(lua_State *L, cTValue *frame, const char **name)
   if (frame_isvarg(frame))
     frame = frame_prevd(frame);
   pframe = frame_prev(frame);
+  if (pframe <= tvref(L->stack)+LJ_FR2)
+    return NULL;
   fn = frame_func(pframe);
+  if (fn == NULL)
+    return NULL;
   pc = debug_framepc(L, fn, frame);
   if (pc != NO_BCPOS) {
     GCproto *pt = funcproto(fn);

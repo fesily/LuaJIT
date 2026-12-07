@@ -2505,6 +2505,22 @@ LJFOLDF(barrier_tab)
         IR(fins->op1)->op2 == IRCALL_lj_tab_new_fb_jit &&
         fins->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, fins->op1))
       return DROPFOLD;
+    /* If the stored value (op2) is a freshly-allocated white table in the
+    ** current GC-step-free block, TBAR(tab, op2) always fires if tab is black:
+    ** canonicalize to unconditional TBAR(tab, REF_NIL) to skip the val->marked
+    ** check in asm_tbar AND let subsequent TBAR(tab, key) barriers CSE away! */
+    if (fins->op2 != REF_NIL && !irref_isk(fins->op2) &&
+        fins->op2 >= J->chain[IR_LOOP] &&
+        J->chain[IR_CALLS] < fins->op2 && J->chain[IR_CALLXS] < fins->op2) {
+      IRIns *vir = IR(fins->op2);
+      if (vir->o == IR_TNEW || vir->o == IR_TDUP
+#if LJ_GC64
+          || (vir->o == IR_CALLA && vir->op2 == IRCALL_lj_tab_new_fb_jit)
+#endif
+         ) {
+        fins->op2 = REF_NIL;
+      }
+    }
 #endif
     if (fins->op2 != REF_NIL && (J->flags & JIT_F_OPT_CSE)) {
       /* A dominating unconditional TBAR(tab, REF_NIL) or identical TBAR(tab, op2)

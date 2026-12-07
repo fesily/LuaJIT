@@ -2160,22 +2160,31 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
       } else {
         IRRef tabref = tref_ref(ix->tab);
         IRIns *tir = IR(tabref);
-        if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META) {
+        if ((tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META)
+#if LJ_GC64
+            || (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit)
+#endif
+           ) {
           sj_poly_mm = 1;
         } else if (!tref_isk(getcurrf(J))) {
           /* Polymorphic OOP receiver (`self` in a polymorphic closure whose
-          ** dynamic metatable was loaded in this trace): avoid monomorphic
-          ** EQ(hmask) + HREFK that causes N-way side-trace chains across
-          ** subclasses with different field counts! */
-          IRRef fref = J->chain[IR_FLOAD];
-          int lim = 32;
-          while (fref > tabref && --lim >= 0) {
-            IRIns *fir = IR(fref);
-            if (fir->op2 == IRFL_TAB_META && fir->op1 == tabref) {
-              sj_poly_mm = 1;
-              break;
+          ** dynamic metatable was loaded in this trace, or a PROTO_CLC_POLY
+          ** constructor like class.lua operating on per-closure tables):
+          ** avoid monomorphic EQ(hmask) + HREFK that causes N-way side-trace
+          ** chains across subclasses with different field counts! */
+          if (J->pt->flags >= PROTO_CLC_POLY) {
+            sj_poly_mm = 1;
+          } else {
+            IRRef fref = J->chain[IR_FLOAD];
+            int lim = 32;
+            while (fref > tabref && --lim >= 0) {
+              IRIns *fir = IR(fref);
+              if (fir->op2 == IRFL_TAB_META && fir->op1 == tabref) {
+                sj_poly_mm = 1;
+                break;
+              }
+              fref = fir->prev;
             }
-            fref = fir->prev;
           }
         }
       }
@@ -2601,6 +2610,19 @@ retry_table_idx:
     /* Convert int to number before storing. */
     if (!LJ_DUALNUM && tref_isinteger(ix->val))
       ix->val = emitir(IRTN(IR_CONV), ix->val, IRCONV_NUM_INT);
+#ifdef STARVEJIT
+    /* Storing nil into a freshly-allocated unmodified IR_TNEW array slot
+    ** (e.g., `{ nil, v }` table literals) is a semantic no-op because IR_TNEW
+    ** already nil-initializes all array slots and has metatable == NULL. */
+    if (loadop == IR_ALOAD && tref_isnil(ix->val) && !tref_isk(ix->tab)) {
+      IRRef tref = tref_ref(ix->tab);
+      if (IR(tref)->o == IR_TNEW &&
+          J->chain[IR_ASTORE] < tref && J->chain[IR_HSTORE] < tref &&
+          J->chain[IR_CALLS] < tref && J->chain[IR_CALLXS] < tref) {
+        return 0;
+      }
+    }
+#endif
     emitir(IRT(loadop+IRDELTA_L2S, tref_type(ix->val)), xref, ix->val);
     if (tref_isgcv(ix->val))
       emitir(IRT(IR_TBAR, IRT_NIL), ix->tab, ix->val);

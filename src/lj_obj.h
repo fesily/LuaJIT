@@ -584,11 +584,11 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
 #if defined(STARVEJIT) && LJ_GC64
-/* Bit 6 of GCtab.colo marks colocated GCtab + Node[1<<hbits] (hbits = 1..3 -> 112/160/256B).
+/* Bit 6 of GCtab.colo marks colocated GCtab + Node[1<<hbits] (hbits = 1..5 -> 112/160/256/448/832B).
 ** Bit 7 (sign bit, colo < 0) marks separated hash part, matching array-colocation convention.
 */
 #define SJ_TAB_COLO_HASH	0x40
-#define SJ_TAB_COLO_HASH_MAX	3u
+#define SJ_TAB_COLO_HASH_MAX	5u
 #define sizetabcolohash(hbits)	(((size_t)1u << (hbits))*sizeof(Node) + sizeof(GCtab))
 #endif
 #define tabref(r)	((GCtab *)gcref((r)))
@@ -789,6 +789,7 @@ typedef struct SJProtoTpl {
   uint16_t freetop_i;    /* Index of freetop in raw_nodes[] */
   uint32_t str_bloom;    /* Precomputed 32-bit string-key bloom filter */
   uint8_t  hbits;        /* 1..6 */
+  uint8_t  slab_cls;     /* Exact slab bin class (colo total for hbits<=MAX, node for hbits>MAX). */
   uint8_t  nchains;      /* Non-NULL collision chain count (0..32) */
   uint8_t  nomm_safe;    /* 1 if zero fast-metamethod keys -> cloned t->nomm = 0xff */
   uint8_t  fb_gen;       /* SJTNewFB generation tag (for post-template growth voting). */
@@ -815,7 +816,7 @@ LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 24);
 
 #if !defined(LUAJIT_USE_VALGRIND)
 #define SJ_USE_SLAB		1
-#define SJ_SLAB_NCLASSES	22u
+#define SJ_SLAB_NCLASSES	24u
 #define SJ_SLAB_MAX_SIZE	1536u
 
 typedef struct SJSlabChunk {
