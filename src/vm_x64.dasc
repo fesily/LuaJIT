@@ -766,6 +766,38 @@ static void build_subroutines(BuildCtx *ctx)
   |//-- Table indexing metamethods -----------------------------------------
   |
   |->vmeta_tgets:
+#if defined(STARVEJIT) && LJ_GC64
+  |  // R29A-P3.1: 12-instr pure-ASM LJ_TUDATA + SELFIDX fast path (inst.Transform/AnimState/Physics:*)!
+  |  cmp ITYPEd, LJ_TUDATA
+  |  jne >9
+  |  mov TMPR, RB
+  |  cleartp TMPR
+  |  mov TAB:TMPR, [TMPR+(int)offsetof(GCudata, metatable)]
+  |  test TAB:TMPR, TAB:TMPR
+  |  jz >9
+  |  test byte TAB:TMPR->nomm, SJ_TAB_SELFIDX_BIT
+  |  jz >9
+  |  mov ITYPEd, STR:RC->sid
+  |  and ITYPEd, TAB:TMPR->hmask
+  |  imul ITYPEd, #NODE
+  |  add NODE:ITYPE, TAB:TMPR->node
+  |  mov NODE:TMPR, NODE:ITYPE
+  |  settp ITYPE, STR:RC, LJ_TSTR
+  |7:
+  |  cmp NODE:TMPR->key, ITYPE
+  |  je >8
+  |  mov NODE:TMPR, NODE:TMPR->next
+  |  test NODE:TMPR, NODE:TMPR
+  |  jnz <7
+  |  jmp >9
+  |8:
+  |  mov ITYPE, NODE:TMPR->val
+  |  cmp ITYPE, LJ_TNIL
+  |  je >9
+  |  mov [BASE+RA*8], ITYPE
+  |  ins_next
+  |9:
+#endif
   |  settp STR:RC, LJ_TSTR		// STR:RC = GCstr *
   |  mov TMP1, STR:RC
   |  lea RC, TMP1
@@ -3153,6 +3185,19 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >4
   |  lea rdx, [rax+#TAB]
   |  mov TAB:rax->array, rdx
+  |  // R29A-P4.4: Unrolled zero-loop LJ_TNIL init for asize 1..4 (e.g. class.lua:185 {nil, v})!
+  |  cmp ecx, 4
+  |  ja >3
+  |  mov qword [rdx], LJ_TNIL
+  |  cmp ecx, 2
+  |  jb >5
+  |  mov qword [rdx+8], LJ_TNIL
+  |  je >5
+  |  mov qword [rdx+16], LJ_TNIL
+  |  cmp ecx, 4
+  |  jb >5
+  |  mov qword [rdx+24], LJ_TNIL
+  |  jmp >5
   |3:
   |  mov qword [rdx+rcx*8-8], LJ_TNIL
   |  sub ecx, 1
@@ -3197,7 +3242,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov [rdx], r8
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  mov r8d, ecx
-  |  shr r8d, 16			// r8 = nsz (48, 96, 192)
+  |  shr r8d, 16			// r8 = nsz
   |  jmp >2
   |1:
   |  mov rax, [rdx+(int)offsetof(SJSlabBin, bump)]
@@ -3921,6 +3966,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |  call ->vm_mt_gen_bump
   |6:
   |  mov r8, TAB:rcx->metatable
   |  test r8, r8
@@ -3971,6 +4017,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >7
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |  call ->vm_mt_gen_bump
   |7:
   |  mov r9, TAB:rcx->metatable
   |  test r9, r9
@@ -4190,7 +4237,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  endbr
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
   |  je ->vm_tnew_empty_fast
-  |  // R28A-P6A: L1-resident per-closure tpl_id bypass (zero imuls, zero 192KB L2 table miss!).
+  |  // R28A-P6A: L1-resident per-closure tpl_id bypass!
   |  movzx eax, word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)]
   |  test eax, eax
   |  jz >1
@@ -4208,14 +4255,13 @@ static void build_subroutines(BuildCtx *ctx)
   |  imul rax, rax, (int)sizeof(SJProtoTpl)
   |  add rax, [DISPATCH+DISPATCH_GL(sj_tpl_pool)]
   |  cmp byte [rax+(int)offsetof(SJProtoTpl, retired)], 0
-  |  je >3
-  |  mov word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)], 0
-  |  jmp >2
-  |3:
+  |  jne >4
   |  push r10
   |  add dword [DISPATCH+DISPATCH_GL(sj_tpl_clock)], 1
   |  mov rcx, rax
   |  jmp ->vm_tdup_skel_fast_in
+  |4:
+  |  mov word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)], 0
   |2:
   |  pop r9
   |  pop r8
@@ -4373,7 +4419,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  shl r9d, 3				// r9 = nsz = hsize * 24
   |  cmp r11d, SJ_TAB_COLO_HASH_MAX
   |  ja >3
-  |  // Colocated slab (hbits 1..5 -> 112/160/256/448/832B): exact bin in ptpl->slab_cls
+  |  // Colocated slab (hbits 1..6 -> 112..1600B): LIFO freelist-first!
   |  movzx r10d, byte [rcx+(int)offsetof(SJProtoTpl, slab_cls)]
   |  shl r10d, 5
   |  lea r10, [DISPATCH+r10+DISPATCH_GL(sj_slab.bins)]
@@ -4811,6 +4857,100 @@ static void build_subroutines(BuildCtx *ctx)
   |  add edx, r8d
   |  lea rax, NEXT_FAST_RES_PTR
   |  mov qword [rax+qword*1], LJ_TNIL
+  |  pop r9
+  |  pop r8
+  |  ret
+  |
+  |// R29A-P1: All-register-preserving 17-bit MT generation bumper (clobbers flags ONLY!).
+  |->vm_mt_gen_bump:
+  |  endbr
+  |  add dword [DISPATCH+DISPATCH_GL(sj_mt_gen_shifted)+4], 0x8000
+  |  jz >1
+  |  ret
+  |1:
+  |  push rbp
+  |  mov rbp, rsp
+  |  and rsp, -16
+  |  push rax; push rcx; push rdx; push r8; push r9; push r10; push r11
+  |.if X64WIN
+  |  sub rsp, 32 + 6*16 + 8
+  |  movdqa [rsp+32+0*16], xmm0; movdqa [rsp+32+1*16], xmm1
+  |  movdqa [rsp+32+2*16], xmm2; movdqa [rsp+32+3*16], xmm3
+  |  movdqa [rsp+32+4*16], xmm4; movdqa [rsp+32+5*16], xmm5
+  |  lea CARG1, [DISPATCH+GG_DISP2G]
+  |  call extern sj_mt_gen_wrap
+  |  movdqa xmm0, [rsp+32+0*16]; movdqa xmm1, [rsp+32+1*16]
+  |  movdqa xmm2, [rsp+32+2*16]; movdqa xmm3, [rsp+32+3*16]
+  |  movdqa xmm4, [rsp+32+4*16]; movdqa xmm5, [rsp+32+5*16]
+  |  add rsp, 32 + 6*16 + 8
+  |.else
+  |  push rsi; push rdi
+  |  sub rsp, 16*16 + 8
+  |  movdqa [rsp+0*16], xmm0;   movdqa [rsp+1*16], xmm1
+  |  movdqa [rsp+2*16], xmm2;   movdqa [rsp+3*16], xmm3
+  |  movdqa [rsp+4*16], xmm4;   movdqa [rsp+5*16], xmm5
+  |  movdqa [rsp+6*16], xmm6;   movdqa [rsp+7*16], xmm7
+  |  movdqa [rsp+8*16], xmm8;   movdqa [rsp+9*16], xmm9
+  |  movdqa [rsp+10*16], xmm10; movdqa [rsp+11*16], xmm11
+  |  movdqa [rsp+12*16], xmm12; movdqa [rsp+13*16], xmm13
+  |  movdqa [rsp+14*16], xmm14; movdqa [rsp+15*16], xmm15
+  |  lea CARG1, [DISPATCH+GG_DISP2G]
+  |  call extern sj_mt_gen_wrap
+  |  movdqa xmm0, [rsp+0*16];   movdqa xmm1, [rsp+1*16]
+  |  movdqa xmm2, [rsp+2*16];   movdqa xmm3, [rsp+3*16]
+  |  movdqa xmm4, [rsp+4*16];   movdqa xmm5, [rsp+5*16]
+  |  movdqa xmm6, [rsp+6*16];   movdqa xmm7, [rsp+7*16]
+  |  movdqa xmm8, [rsp+8*16];   movdqa xmm9, [rsp+9*16]
+  |  movdqa xmm10, [rsp+10*16]; movdqa xmm11, [rsp+11*16]
+  |  movdqa xmm12, [rsp+12*16]; movdqa xmm13, [rsp+13*16]
+  |  movdqa xmm14, [rsp+14*16]; movdqa xmm15, [rsp+15*16]
+  |  add rsp, 16*16 + 8
+  |  pop rdi; pop rsi
+  |.endif
+  |  pop r11; pop r10; pop r9; pop r8; pop rdx; pop rcx; pop rax
+  |  mov rsp, rbp
+  |  pop rbp
+  |  ret
+  |
+  |// R29A-P1: Shared register-preserving miss handler for SJMtSiteCache v2.
+  |// Input: rax = SJMtSiteEntry *entry, rcx = GCtab *mt, rdx = GCstr *kstr, DISPATCH.
+  |// Output: rax = TValue * (&node->val on hit, or &g->nilnode.val on miss).
+  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL 16 XMMs!
+  |->vm_mtsite_miss:
+  |  endbr
+  |  push r8
+  |  push r9
+  |  push r10
+  |  mov r8, rax			// r8 = SJMtSiteEntry *entry
+  |  mov eax, TAB:rcx->hmask
+  |  and eax, STR:rdx->sid
+  |  lea rax, [rax+rax*2]
+  |  shl rax, 3
+  |  add rax, TAB:rcx->node		// rax = Node *n
+  |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
+  |  or r9, rdx			// r9 = tagged kstr
+  |1:
+  |  cmp NODE:rax->key, r9
+  |  je >2
+  |  mov rax, NODE:rax->next
+  |  test rax, rax
+  |  jnz <1
+  |  lea rax, [DISPATCH+DISPATCH_GL(nilnode.val)]
+  |  mov r10, LJ_TNIL
+  |  jmp >3
+  |2:
+  |  mov r10, [rax]
+  |3:
+  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz >4
+  |  test byte TAB:rcx->marked, LJ_GC_WEAK
+  |  jnz >4
+  |  mov r9, [DISPATCH+DISPATCH_GL(sj_mt_gen_shifted)]
+  |  or r9, rcx
+  |  mov [r8+8], r10
+  |  mov [r8], r9
+  |4:
+  |  pop r10
   |  pop r9
   |  pop r8
   |  ret
@@ -6117,6 +6257,51 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 #ifdef STARVEJIT
     |  test RDd, RDd
     |  jz >4
+#if defined(SJ_USE_SLAB) && LJ_GC64
+    |  // R29A-P3.3: Pure-ASM Tier-0 BC_TNEW small array (hbits==0, asize 1..4) & colocated hash (asize==0, hbits 1..6)!
+    |  mov TMPRd, RDd
+    |  shr TMPRd, 11			// TMPRd = hbits
+    |  jnz >7
+    |  cmp RDd, 4
+    |  ja >8
+    |  // Pure array asize 1..4: slot_sz = 64 + asize*8, cls = asize + 6
+    |  lea ITYPEd, [RDd*8+#TAB]
+    |  shl ITYPEd, 16
+    |  lea rcx, [RDd+6]
+    |  shl ecx, 8
+    |  or ecx, ITYPEd
+    |  or ecx, RDd
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
+    |  call ->vm_tnew_arr_fast		// rax = GCtab * (or NULL on OOM)
+    |  test rax, rax
+    |  jnz >6
+    |  movzx RDd, PC_RD
+    |  jmp >8
+    |7:
+    |  test RDd, 0x7ff
+    |  jnz >8
+    |  cmp TMPRd, SJ_TAB_COLO_HASH_MAX
+    |  ja >8
+    |  // Pure colocated hash hbits 1..6: nsz = 24<<hbits, cls from packed table
+    |  mov ecx, TMPRd
+    |  mov edx, 24
+    |  shl edx, cl
+    |  shl edx, 16
+    |  mov64 rax, 0x001815120f0d0b00ULL
+    |  shl ecx, 3
+    |  shr rax, cl
+    |  movzx eax, al
+    |  shl eax, 8
+    |  or edx, eax
+    |  or edx, TMPRd
+    |  mov ecx, edx
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
+    |  call ->vm_tnew_hcolo_fast		// rax = GCtab * (or NULL on OOM)
+    |  test rax, rax
+    |  jnz >6
+    |  movzx RDd, PC_RD
+    |8:
+#endif
 #endif
     |  mov CARG3d, RDd
     |  and RDd, 0x7ff
@@ -6138,7 +6323,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov RDd, 0x801
     |  jmp <2
 #ifdef STARVEJIT
-    |4:  // TNEW(0,0): adaptive allocation-site pre-sizing feedback.
+    |4:  // TNEW(0,0): pure-ASM adaptive feedback / skeleton fast path!
+#if defined(SJ_USE_SLAB) && LJ_GC64
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
+    |  mov rdx, L:RB->base		// Reload BASE (may be clobbered by lj_gc_step_fixtop at 5:)
+    |  mov rcx, [rdx-16]
+    |  cleartp LFUNC:rcx		// rcx = GCfunc *fn
+    |  mov rdx, PC			// rdx = pc_next (clobbers BASE; restored at <6)
+    |  call ->vm_tnew_fb_fast		// rax = GCtab * (or NULL -> C fallback)
+    |  test rax, rax
+    |  jnz <6
+#endif
     |  mov L:CARG1, L:RB
     |  mov CARG2, PC
     |  call extern lj_tab_new_fb  // (lua_State *L, const BCIns *pc)
@@ -6159,9 +6354,62 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:RB->base, BASE
     |  jae >3
     |2:
+#if defined(SJ_USE_SLAB) && LJ_GC64
+    |  // R29A-P3.3: Pure-ASM Tier-0 BC_TDUP (small array 0..4 or colocated hash hbits 1..6)!
+    |  mov rcx, [KBASE+RD*8]		// rcx = const GCtab *kt
+    |  test word TAB:rcx->sj_fb_slot, 0x8000
+    |  jnz >6
+    |  mov TMPRd, TAB:rcx->hmask
+    |  test TMPRd, TMPRd
+    |  jnz >4
+    |  mov ITYPEd, TAB:rcx->asize
+    |  cmp ITYPEd, 4
+    |  ja >6
+    |  lea edx, [ITYPEd*8+#TAB]
+    |  shl edx, 16
+    |  lea eax, [ITYPEd+6]
+    |  shl eax, 8
+    |  or edx, eax
+    |  or edx, ITYPEd
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
+    |  call ->vm_tdup_arr_fast
+    |  test rax, rax
+    |  jnz >5
+    |  movzx RDd, PC_RD
+    |  not RD
+    |  jmp >6
+    |4:
+    |  cmp dword TAB:rcx->asize, 0
+    |  jne >6
+    |  cmp TMPRd, (1<<SJ_TAB_COLO_HASH_MAX)-1
+    |  ja >6
+    |  bsr TMPRd, TMPRd
+    |  add TMPRd, 1			// TMPRd = hbits (1..6)
+    |  mov ITYPE, rcx
+    |  mov ecx, TMPRd
+    |  mov edx, 24
+    |  shl edx, cl
+    |  shl edx, 16
+    |  mov64 rax, 0x001815120f0d0b00ULL
+    |  shl ecx, 3
+    |  shr rax, cl
+    |  movzx eax, al
+    |  shl eax, 8
+    |  or edx, eax
+    |  or edx, TMPRd
+    |  mov rcx, ITYPE			// restore rcx = kt
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
+    |  call ->vm_tdup_hcolo_fast
+    |  test rax, rax
+    |  jnz >5
+    |  movzx RDd, PC_RD
+    |  not RD
+    |6:
+#endif
     |  mov TAB:CARG2, [KBASE+RD*8]	// Caveat: CARG2 == BASE
     |  mov L:CARG1, L:RB		// Caveat: CARG1 == RA
     |  call extern lj_tab_dup		// (lua_State *L, Table *kt)
+    |5:
     |  // Table * returned in eax (RC).
     |  mov BASE, L:RB->base
     |  movzx RAd, PC_RA
@@ -6247,6 +6495,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov STR:RC, [KBASE+RC*8]
     |  checktab TAB:RB, ->vmeta_tgets
     |->BC_TGETS_Z:	// RB = GCtab *, RC = GCstr *
+#if defined(STARVEJIT) && LJ_GC64
+    |  // R29A-P3.1: 32-bit sj_str_bloom bypass before own-table hash!
+    |  mov TMPRd, STR:RC->sid
+    |  mov ITYPEd, TAB:RB->sj_str_bloom
+    |  bt ITYPEd, TMPRd
+    |  jnc >6
+#endif
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
@@ -6267,7 +6522,8 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov NODE:TMPR, NODE:TMPR->next
     |  test NODE:TMPR, NODE:TMPR
     |  jnz <1
-    |  // End of hash chain: key not found, nil result.
+    |6:
+    |  // End of hash chain (or bloom miss): key not found, nil result.
     |  mov ITYPE, LJ_TNIL
     |
     |5:  // Check for __index if table value is nil.
@@ -6275,7 +6531,34 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test TAB:TMPR, TAB:TMPR
     |  jz <2				// No metatable: done.
     |  test byte TAB:TMPR->nomm, 1<<MM_index
-    |  jz ->vmeta_tgets		// Caveat: preserve STR:RC.
+    |  jnz >9
+#if defined(STARVEJIT) && LJ_GC64
+    |  // R29A-P3.1: Inline SELFIDX metatable probe (avoids C lj_meta_tget on OOP calls!).
+    |  test byte TAB:TMPR->nomm, SJ_TAB_SELFIDX_BIT
+    |  jz ->vmeta_tgets
+    |  mov ITYPEd, STR:RC->sid
+    |  and ITYPEd, TAB:TMPR->hmask
+    |  imul ITYPEd, #NODE
+    |  add NODE:ITYPE, TAB:TMPR->node
+    |  mov NODE:TMPR, NODE:ITYPE
+    |  settp ITYPE, STR:RC, LJ_TSTR
+    |7:
+    |  cmp NODE:TMPR->key, ITYPE
+    |  je >8
+    |  mov NODE:TMPR, NODE:TMPR->next
+    |  test NODE:TMPR, NODE:TMPR
+    |  jnz <7
+    |  mov ITYPE, LJ_TNIL		// Keep ITYPE != LJ_TUDATA before vmeta_tgets!
+    |  jmp ->vmeta_tgets		// Absent in mt -> check base class in C!
+    |8:
+    |  mov ITYPE, NODE:TMPR->val
+    |  cmp ITYPE, LJ_TNIL
+    |  je ->vmeta_tgets		// Nil in mt -> fallback to C!
+    |  jmp <2
+#else
+    |  jmp ->vmeta_tgets		// Caveat: preserve STR:RC.
+#endif
+    |9:
 #if defined(STARVEJIT) && LJ_GC64
     |  test byte TAB:RB->sj_fb_voted, SJ_TAB_NOMETA_INDEX
     |  jnz <2
@@ -6431,6 +6714,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
     |  mov byte TAB:RB->nomm, 0		// Clear metamethod cache.
+#if defined(STARVEJIT) && LJ_GC64
+    |  test byte TAB:RB->sj_fb_voted, SJ_TAB_EVER_MT
+    |  jz >9
+    |  call ->vm_mt_gen_bump
+    |9:
+#endif
     |  add NODE:TMPR, TAB:RB->node
     |  settp ITYPE, STR:RC, LJ_TSTR
     |1:
@@ -6468,6 +6757,24 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:TMPR->nomm, 1<<MM_newindex
     |  jz ->vmeta_tsets			// 'no __newindex' flag NOT set: check.
     |6:
+#if defined(SJ_USE_SLAB) && LJ_GC64
+    |  // R29A-P3.2: Pure-ASM new string-key insert via vm_newref_str_fast!
+    |  mov L:TMPR, SAVE_L
+    |  mov L:TMPR->base, BASE
+    |  mov SAVE_PC, PC
+    |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:TMPR
+    |  mov rdx, STR:RC			// rdx = GCstr *key (clobbers BASE; restored below)
+    |  mov rcx, TAB:RB			// rcx = GCtab *t (clobbers RA; reloaded below)
+    |  call ->vm_newref_str_fast
+    |  mov L:TMPR, SAVE_L
+    |  mov BASE, L:TMPR->base
+    |  test rax, rax
+    |  jz >9				// NULL -> fallback to lj_tab_newkey
+    |  mov TMPR, rax
+    |  movzx RAd, PC_RA
+    |  jmp <2
+    |9:
+#endif
     |  mov TMP1, ITYPE
     |  mov L:CARG1, SAVE_L
     |  mov L:CARG1->base, BASE

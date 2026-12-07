@@ -2482,6 +2482,7 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_EVER_MT);
     j_no_emt = e_jcc_rel32(c, CC_E);
     e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_MT);
+    e_call_abs(c, (const void *)lj_vm_mt_gen_bump);
     e_patch_here(c, j_no_emt);
   }
   e_patch_here(c, j_nomt);

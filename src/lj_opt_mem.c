@@ -131,13 +131,13 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
   ** ran after the allocation.
   */
   if (tabb->o == IR_FLOAD && tabb->op2 == IRFL_FUNC_ENV &&
-      J->sj_last_ccall_ref <= ta)
+      J->sj_last_ccall_ref <= ta && J->sj_last_callxs_mut_ref <= ta)
     return ALIAS_NO;
   /* Fresh TNEW/TDUP cannot alias a loaded metatable unless a C call or an
   ** FSTORE(IRFL_TAB_META) stored it between ta and tb.
   */
   if (tabb->o == IR_FLOAD && tabb->op2 == IRFL_TAB_META &&
-      J->sj_last_ccall_ref <= ta) {
+      J->sj_last_ccall_ref <= ta && J->sj_last_callxs_mut_ref <= ta) {
     IRRef fref = J->chain[IR_FSTORE];
     while (fref > ta) {
       if (fref < tb) {
@@ -154,7 +154,7 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
 }
 
 #ifdef STARVEJIT
-/* Return ref of most recent sj_jit_ccall above lim, or lim if none. */
+/* Return ref of most recent sj_jit_ccall or CALLXS above lim, or lim if none. */
 static LJ_AINLINE IRRef sj_last_ccall(jit_State *J, IRRef lim)
 {
   IRRef res = J->sj_last_ccall_ref > lim ? J->sj_last_ccall_ref : lim;
@@ -168,6 +168,8 @@ static LJ_AINLINE IRRef sj_last_ccall(jit_State *J, IRRef lim)
     lj_assertJ(res == exact, "sj_last_ccall cache mismatch (%d vs %d)", res, exact);
   }
 #endif
+  if (J->sj_last_callxs_mut_ref > res)
+    res = J->sj_last_callxs_mut_ref;
   return res;
 }
 
@@ -198,6 +200,8 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
 #ifdef STARVEJIT
   IRRef ref;
+  if (J->sj_last_callxs_mut_ref > lim)
+    return 0;  /* Lua/table-mutating CALLXS may mutate/rehash any escaped table. */
   if (J->sj_last_tab_mut_ref <= lim)
     return 1;
   ref = J->sj_last_tab_mut_ref;

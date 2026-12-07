@@ -1524,6 +1524,11 @@ static void asm_call(ASMState *as, IRIns *ir)
     asm_vm_next_stub(as, ir, args[0], args[1]);
     return;
   }
+  if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_clear) {
+    /* R29A-P1: Invalidate SJMtSiteCache on JIT table.clear(t) (runs AFTER call). */
+    checkmclim(as);
+    emit_call(as, lj_vm_mt_gen_bump);
+  }
 #endif
   asm_setupresult(as, ir, ci);
   asm_gencall(as, ci, args);
@@ -2697,6 +2702,9 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   **    number of RENAMEs.
   */
   for (;;) {
+#if defined(STARVEJIT) && LJ_GC64
+    sj_mtcache_free_list(J2G(J), T);
+#endif
     as->mcp = as->mctop;
 #if LJ_TARGET_X64 && LJ_GC64
     {

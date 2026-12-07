@@ -1151,6 +1151,16 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 #endif
 
   res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
+  {
+    int mutates_lua = (de->ret_kind == SJ_DRET_UDATA);
+    for (i = 0; !mutates_lua && i < de->nnative_args; i++) {
+      uint8_t ak = de->arg_kinds[i];
+      if (ak == SJ_DARG_LUA_STATE || ak == SJ_DARG_TAB_PTR)
+        mutates_lua = 1;
+    }
+    if (mutates_lua)
+      J->sj_last_callxs_mut_ref = tref_ref(res);
+  }
 
   /* 4. Pre-pop fallibility guard (< 0 or NULL deopts cleanly to BC_FUNCC, zero double-exec). */
   if (de->ret_kind == SJ_DRET_UDATA)

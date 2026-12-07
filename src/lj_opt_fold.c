@@ -2004,6 +2004,59 @@ LJFOLDF(comm_equal)
   return fold_comm_swap(J);
 }
 
+#ifdef STARVEJIT
+/* R29A-P2.3: Dominated BAND bit-test folding!
+** Fold NE(BAND(x, m2), 0) or EQ(BAND(x, m2), k2) when dominated by a prior
+** EQ(BAND(x, m1), k1) or NE(BAND(x, m1), 0) guard on the exact same SSA ref x. */
+LJFOLD(EQ BAND KINT)
+LJFOLD(NE BAND KINT)
+LJFOLDF(fold_band_dom_cmp)
+{
+  if (irref_isk(fleft->op2) && !irt_is64(fleft->t)) {
+    IRRef x = fleft->op1;
+    uint32_t m2 = (uint32_t)IR(fleft->op2)->i;
+    uint32_t k2 = (uint32_t)fright->i;
+    IRRef ref;
+    int lim;
+    for (ref = J->chain[IR_EQ], lim = 16; ref > x && lim > 0; lim--) {
+      IRIns *ir = IR(ref);
+      if (ir->op1 > x && ir->op1 < ref && irref_isk(ir->op2)) {
+        IRIns *b = IR(ir->op1);
+        if (b->o == IR_BAND && b->op1 == x && irref_isk(b->op2) && !irt_is64(b->t)) {
+          uint32_t m1 = (uint32_t)IR(b->op2)->i;
+          uint32_t k1 = (uint32_t)IR(ir->op2)->i;
+          if (fins->o == IR_NE && k2 == 0) {
+            if ((k1 & m2) != 0)
+              return DROPFOLD;
+            if ((m2 & ~m1) == 0)
+              return FAILFOLD;
+          } else if (fins->o == IR_EQ) {
+            if ((m2 & ~m1) == 0)
+              return CONDFOLD((k1 & m2) == k2);
+          }
+        }
+      }
+      ref = ir->prev;
+    }
+    if (k2 == 0) {
+      for (ref = J->chain[IR_NE], lim = 16; ref > x && lim > 0; lim--) {
+        IRIns *ir = IR(ref);
+        if (ir->op1 > x && ir->op1 < ref && irref_isk(ir->op2) && IR(ir->op2)->i == 0) {
+          IRIns *b = IR(ir->op1);
+          if (b->o == IR_BAND && b->op1 == x && irref_isk(b->op2) && !irt_is64(b->t)) {
+            uint32_t m1 = (uint32_t)IR(b->op2)->i;
+            if ((m1 & ~m2) == 0)
+              return CONDFOLD(fins->o == IR_NE);
+          }
+        }
+        ref = ir->prev;
+      }
+    }
+  }
+  return NEXTFOLD;
+}
+#endif
+
 LJFOLD(LT any any)
 LJFOLD(GE any any)
 LJFOLD(LE any any)

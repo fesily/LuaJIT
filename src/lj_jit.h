@@ -350,6 +350,22 @@ typedef struct SJPIC {
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
 } SJPIC;
 
+#if defined(STARVEJIT) && LJ_GC64
+#define SJ_MTSITE_SLOTS		32u
+#define SJ_MTSITE_MASK		(SJ_MTSITE_SLOTS - 1u)
+typedef struct SJMtSiteEntry {
+  uint64_t mt_and_gen;	/* (gen17 << 47) | (uintptr_t)mt; 0 = empty */
+  uint64_t val;		/* Cached TValue (Node.val or LJ_TNIL if absent) */
+} SJMtSiteEntry;
+
+typedef struct SJMtSiteCache {
+  struct SJMtSiteCache *next;	/* Singly-linked list owned by GCtrace. */
+  struct SJMtSiteCache *gnext;	/* Doubly-linked global list on global_State. */
+  struct SJMtSiteCache *gprev;
+  SJMtSiteEntry entries[SJ_MTSITE_SLOTS];
+} SJMtSiteCache;
+#endif
+
 /* Trace object. */
 typedef struct GCtrace {
   GCHeader;
@@ -398,6 +414,9 @@ typedef struct GCtrace {
   MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
   MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
   MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
+#if LJ_GC64
+  struct SJMtSiteCache *sj_mtcaches; /* R29A-P1: Per-site MT caches owned by trace. */
+#endif
 #endif
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
@@ -587,6 +606,7 @@ typedef struct jit_State {
   GCRef sj_exit_pic_anchor;  /* GC anchor (GCproto* or GCfunc*) for sj_exit_pic_key. */
   uint8_t sj_exit_pic_is_lua;/* 1 if sj_exit_pic_key is proto_bc(pt), 0 if GCfunc*. */
   IRRef sj_last_ccall_ref;   /* Most recent IR_CALLS(sj_jit_ccall), or 0. */
+  IRRef sj_last_callxs_mut_ref; /* Most recent Lua/table-mutating IR_CALLXS, or 0. */
   IRRef sj_last_uv_barrier_ref; /* Most recent IR_CALLS(sj_jit_ccall|closeuv), or 0. */
   IRRef sj_last_closeuv_ref; /* Most recent IR_CALLS(lj_func_closeuv), or 0. */
   IRRef sj_last_tab_mut_ref; /* Most recent IR_CALLS(clear|reasize|shift|ccall), or 0. */

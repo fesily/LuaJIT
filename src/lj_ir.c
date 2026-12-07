@@ -688,6 +688,8 @@ void lj_ir_rollback(jit_State *J, IRRef ref)
   }
   J->cur.nins = nins;
 #ifdef STARVEJIT
+  if (LJ_UNLIKELY(J->sj_last_callxs_mut_ref >= ref))
+    J->sj_last_callxs_mut_ref = J->chain[IR_CALLXS];
   if (LJ_UNLIKELY(J->sj_last_ccall_ref >= ref ||
                   J->sj_last_uv_barrier_ref >= ref ||
                   J->sj_last_closeuv_ref >= ref ||

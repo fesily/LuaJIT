@@ -944,6 +944,8 @@ typedef struct global_State {
   uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
   uint8_t sj_oop_inst_disabled;   /* 1 if a tombstone-bearing table entered an OOP class MT. */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
+  uint64_t sj_mt_gen_shifted;     /* R29A-P1: (gen17 << 47) bumped on EVER_MT write/clear/free. */
+  void *sj_mtcache_head;          /* R29A-P1: Doubly-linked list of active SJMtSiteCache*. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
   /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */
   GCstr *sj_prop_pkey;            /* Backing key string (e.g. "_"), cleared in lj_str_free. */
@@ -1409,18 +1411,30 @@ LJ_FUNC int LJ_FASTCALL lj_obj_equal(cTValue *o1, cTValue *o2);
 LJ_FUNC const void * LJ_FASTCALL lj_obj_ptr(global_State *g, cTValue *o);
 
 #if defined(STARVEJIT) && LJ_GC64
+LJ_FUNC void LJ_FASTCALL sj_mt_gen_wrap(global_State *g);
+static LJ_AINLINE void sj_mt_gen_bump(global_State *g)
+{
+  uint64_t ng = g->sj_mt_gen_shifted + (1ULL << 47);
+  if (LJ_UNLIKELY(ng == 0))
+    sj_mt_gen_wrap(g);
+  else
+    g->sj_mt_gen_shifted = ng;
+}
 static LJ_AINLINE void sj_tab_check_mt2_write(global_State *g, GCtab *t)
 {
   if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_IS_MT2)) {
     t->sj_fb_voted &= (uint8_t)~SJ_TAB_IS_MT2;
     g->sj_mt2_index_epoch = 1;
   }
+  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+    sj_mt_gen_bump(g);
 }
 static LJ_AINLINE void sj_tab_clear_nometa_index(GCtab *t)
 {
   t->sj_fb_voted &= (uint8_t)~SJ_TAB_NOMETA_INDEX;
 }
 #else
+#define sj_mt_gen_bump(g)		((void)(g))
 #define sj_tab_check_mt2_write(g, t)	do { UNUSED(g); UNUSED(t); } while (0)
 #define sj_tab_clear_nometa_index(t)	do { UNUSED(t); } while (0)
 #endif

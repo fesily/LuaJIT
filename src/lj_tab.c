@@ -1187,6 +1187,10 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
 #ifdef STARVEJIT
   g->sj_mjit_gc_epoch++;
+#if LJ_GC64
+  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+    sj_mt_gen_bump(g);
+#endif
 #endif
 #if defined(STARVEJIT) && LJ_GC64
   if (t->colo & SJ_TAB_COLO_HASH) {
@@ -1663,6 +1667,18 @@ void LJ_FASTCALL sj_tab_mark_oop_inst_jit(lua_State *L, GCtab *t)
 {
   if (t != NULL)
     sj_tab_mark_oop_inst(G(L), t, tabref(t->metatable));
+}
+
+void LJ_FASTCALL sj_mt_gen_wrap(global_State *g)
+{
+#if LJ_HASJIT
+  SJMtSiteCache *c = (SJMtSiteCache *)g->sj_mtcache_head;
+  while (c != NULL) {
+    memset(c->entries, 0, sizeof(c->entries));
+    c = c->gnext;
+  }
+#endif
+  g->sj_mt_gen_shifted = (1ULL << 47);
 }
 #endif
 

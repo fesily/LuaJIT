@@ -31,6 +31,10 @@ LJ_FUNC void lj_trace_flush(jit_State *J, TraceNo traceno);
 LJ_FUNC int lj_trace_evict_cold(jit_State *J, int need_mcode);
 #ifdef STARVEJIT
 LJ_FUNC void lj_trace_gc_evict_dead(global_State *g);
+#if LJ_GC64
+LJ_FUNC SJMtSiteCache *sj_mtcache_alloc(jit_State *J, GCtrace *T);
+LJ_FUNC void sj_mtcache_free_list(global_State *g, GCtrace *T);
+#endif
 #endif
 LJ_FUNC int lj_trace_flushall(lua_State *L);
 LJ_FUNC void lj_trace_initstate(global_State *g);

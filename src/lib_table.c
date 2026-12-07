@@ -326,6 +326,10 @@ LJLIB_NOREG LJLIB_CF(table_clear)	LJLIB_REC(.)
   if (LJ_UNLIKELY(t == G(L)->sj_prop_env)) G(L)->sj_prop_builtins_ok = 0;
 #endif
   lj_tab_clear(t);
+#if defined(STARVEJIT) && LJ_GC64
+  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+    sj_mt_gen_bump(G(L));
+#endif
   return 0;
 }
 
