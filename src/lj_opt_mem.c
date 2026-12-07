@@ -105,8 +105,15 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
     return ALIAS_NO;  /* Two different constant tables never alias. */
 #endif
   /* Disambiguate new allocations. */
+#ifdef STARVEJIT
+  newa = (taba->o == IR_TNEW || taba->o == IR_TDUP ||
+          (taba->o == IR_CALLA && taba->op2 == IRCALL_lj_tab_new_fb_jit));
+  newb = (tabb->o == IR_TNEW || tabb->o == IR_TDUP ||
+          (tabb->o == IR_CALLA && tabb->op2 == IRCALL_lj_tab_new_fb_jit));
+#else
   newa = (taba->o == IR_TNEW || taba->o == IR_TDUP);
   newb = (tabb->o == IR_TNEW || tabb->o == IR_TDUP);
+#endif
   if (newa && newb)
     return ALIAS_NO;  /* Two different allocations never alias. */
   if (newb) {  /* At least one allocation? */
@@ -338,7 +345,13 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
     IRIns *ir = (xr->o == IR_HREFK || xr->o == IR_AREF) ? IR(xr->op1) : xr;
     IRRef tab = ir->op1;
     ir = IR(tab);
+#ifdef STARVEJIT
+    if ((ir->o == IR_TNEW ||
+         (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
+         (ir->o == IR_TDUP && irref_isk(xr->op2))) &&
+#else
     if ((ir->o == IR_TNEW || (ir->o == IR_TDUP && irref_isk(xr->op2))) &&
+#endif
 	fwd_aa_tab_clear(J, tab, tab)) {
       /* A NEWREF with a number key may end up pointing to the array part.
       ** But it's referenced from HSTORE and not found in the ASTORE chain.
@@ -374,7 +387,12 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
 	ref = store->prev;
       }
       /* Simplified here: let loop_unroll() figure out any type instability. */
+#ifdef STARVEJIT
+      if (ir->o == IR_TNEW ||
+          (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit)) {
+#else
       if (ir->o == IR_TNEW) {
+#endif
 	return TREF_NIL;
       } else {
 	TValue keyv;
@@ -699,7 +717,11 @@ TRef LJ_FASTCALL lj_opt_fwd_alen(jit_State *J)
   /* Try to const-fold length. */
   op = IR(tab)->o;
   if (lim == tab &&
-      (op == IR_TNEW || op == IR_TDUP) &&
+      (op == IR_TNEW || op == IR_TDUP
+#ifdef STARVEJIT
+       || (op == IR_CALLA && IR(tab)->op2 == IRCALL_lj_tab_new_fb_jit)
+#endif
+      ) &&
       fwd_aa_tab_clear(J, tab, tab)) {
     /* Search for conflicting store. */
     int32_t len = 0;
@@ -903,7 +925,11 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
   /* No conflicting store: const-fold field loads from allocations. */
   if (fid == IRFL_TAB_META && lim == oref) {
     IRIns *ir = IR(oref);
-    if (ir->o == IR_TNEW || ir->o == IR_TDUP)
+    if (ir->o == IR_TNEW || ir->o == IR_TDUP
+#ifdef STARVEJIT
+        || (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit)
+#endif
+       )
       return lj_ir_knull(J, IRT_TAB);
   }
 

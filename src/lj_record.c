@@ -3745,11 +3745,12 @@ void lj_record_ins(jit_State *J)
   case BC_CALL:
 #ifdef STARVEJIT
     /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV.
-    ** When Tier-1.5 is enabled, cut tighter (500/800 IR) to preserve L1i/L2 cache.
+    ** When Tier-1.5 is enabled, cut at 700/1100 IR so hot Spawn/AddComponent/Replica
+    ** side traces finish natively in Tier-2 while still bounding MCode footprint.
     */
     if (J->parent != 0 && op == BC_CALL) {
       IRRef cut_lim = J2G(J)->sj_mjit_enabled
-        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 500 : 800)
+        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1100)
         : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
       if (J->cur.nins >= REF_FIRST + cut_lim) {
         lj_record_stop(J, LJ_TRLINK_INTERP, 0);
@@ -4006,9 +4007,9 @@ void lj_record_ins(jit_State *J)
 #ifdef STARVEJIT
     /* Cap trace recording length when Tier-1.5 is enabled (NOTE: check sj_mjit_enabled,
     ** NOT sj_mjit_active, because DISPMODE_REC clears sj_mjit_active during recording!).
-    ** Keeps root <= 1650 IR and side <= 950 IR for tight L1i/L2 cache footprint. */
+    ** Keeps root <= 2000 IR and side <= 1150 IR for tight L1i/L2 cache footprint. */
     if (J2G(J)->sj_mjit_enabled) {
-      IRRef lim = (J->parent != 0) ? 950 : 1650;
+      IRRef lim = (J->parent != 0) ? 1150 : 2000;
       if (maxrec > lim) maxrec = lim;
     } else if (J->parent != 0 && maxrec > 2000) {
       maxrec = 2000;

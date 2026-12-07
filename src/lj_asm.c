@@ -1162,6 +1162,7 @@ static void asm_snew(ASMState *as, IRIns *ir)
 static void asm_tnew_stub(ASMState *as, IRIns *ir);
 static void asm_tdup_stub(ASMState *as, IRIns *ir);
 static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref);
+static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef posref, IRRef lenref);
 static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn);
 #endif
 
@@ -1501,6 +1502,10 @@ static void asm_call(ASMState *as, IRIns *ir)
     asm_tnew_fb_stub(as, ir, args[1], args[2]);
     return;
   }
+  if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift) {
+    asm_tab_remove_shift_stub(as, ir, args[0], args[1], args[2]);
+    return;
+  }
 #endif
   asm_setupresult(as, ir, ci);
   asm_gencall(as, ci, args);
@@ -1830,8 +1835,12 @@ static void asm_fuseequal(ASMState *as, IRIns *ir)
 
 static void asm_alen(ASMState *as, IRIns *ir)
 {
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  asm_alen_stub(as, ir);
+#else
   asm_callid(as, ir, ir->op2 == REF_NIL ? IRCALL_lj_tab_len :
 					  IRCALL_lj_tab_len_hint);
+#endif
 }
 
 /* -- Instruction dispatch ------------------------------------------------ */

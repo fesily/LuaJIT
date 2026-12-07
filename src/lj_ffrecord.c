@@ -573,26 +573,35 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   L->top = c_base + nargs;
 
   /* Push active C-call frame & suppress incremental GC while outer/current trace regs hold unanchored objects. */
-  sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 1);
-
-  nres = fn->c.f(L);
-
-  cur_stack = tvref(L->stack);
-  res_top = L->top;
-
   {
-    uint8_t grew = 0;
-    if (LJ_UNLIKELY(cur_stack != saved_stack)) {
-      /* Lua stack reallocated during C call: relocate pointers and force exit. */
-      ptrdiff_t delta = (char *)cur_stack - (char *)saved_stack;
-      c_base = (TValue *)((char *)c_base + delta);
-      saved_base = (TValue *)((char *)saved_base + delta);
-      saved_top = (TValue *)((char *)saved_top + delta);
-      setmref(g->jit_base, (TValue *)((char *)jit_base + delta));
-      sj_ccall_blacklist(L, fn);
-      grew = 1;
+    int32_t saved_vmstate = g->vmstate;
+    sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 1);
+
+    nres = fn->c.f(L);
+
+    cur_stack = tvref(L->stack);
+    res_top = L->top;
+
+    {
+      uint8_t grew = 0;
+      if (LJ_UNLIKELY(cur_stack != saved_stack)) {
+        /* Lua stack reallocated during C call: relocate pointers and force exit. */
+        ptrdiff_t delta = (char *)cur_stack - (char *)saved_stack;
+        c_base = (TValue *)((char *)c_base + delta);
+        saved_base = (TValue *)((char *)saved_base + delta);
+        saved_top = (TValue *)((char *)saved_top + delta);
+        jit_base = (TValue *)((char *)jit_base + delta);
+        sj_ccall_blacklist(L, fn);
+        grew = 1;
+      }
+      if (LJ_UNLIKELY(tvref(g->jit_base) != jit_base || g->vmstate != saved_vmstate)) {
+        g->vmstate = saved_vmstate;
+        setmref(g->jit_base, jit_base);
+        sj_ccall_blacklist(L, fn);
+        grew = 1;
+      }
+      my_force_exit = sj_ccall_frame_pop(g, grew);
     }
-    my_force_exit = sj_ccall_frame_pop(g, grew);
   }
 
   /* Restore L->base / L->top before checking results. */

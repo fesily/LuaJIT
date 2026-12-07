@@ -26,14 +26,18 @@
 #define SJ_MJIT_F_BRIDGE_ME	0x0080u	/* Callee hit Tier-2 NYI -> bridge via Tier-1. */
 #define SJ_MJIT_F_NO_BRIDGE	0x0100u	/* Blacklisted from Tier-2 -> Tier-1 bridge. */
 
-/* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes). */
+/* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes).
+** Note on mt safety: mt is ONLY compared for pointer identity against the live
+** t->metatable (NEVER dereferenced directly), and every fast-path hit validates
+** live SJ_TAB_SELFIDX_BIT, live hmask == mt_hmask (bounding mt_node_ofs), live
+** node->key == str, and live node->val != nil — making it 100% UAF/ABA-safe. */
 typedef struct SJMjitIC {
   uint32_t hmask;	/* Cached t->hmask for direct field hit. */
   uint32_t node_ofs;	/* Cached byte offset into t->node (idx * sizeof(Node)). */
-  uint64_t epoch;	/* Cached g->sj_mjit_gc_epoch for UAF-proof mt pointer. */
-  GCtab   *mt;		/* Cached t->metatable (valid iff epoch == g->sj_mjit_gc_epoch). */
+  uint64_t epoch;	/* Reserved / optional epoch slot. */
+  GCtab   *mt;		/* Expected live t->metatable (compared, NEVER dereferenced!). */
   uint32_t mt_hmask;	/* Cached mt->hmask for self-indexing __index method lookup. */
-  uint32_t mt_node_ofs;	/* Cached byte offset into mt->node. */
+  uint32_t mt_node_ofs;	/* Cached byte offset into mt->node (bit 0 = 2-hop flag). */
 } SJMjitIC;
 
 /* Monomorphic BC_GGET Inline Cache entry (24 bytes, 100% UAF-proof without GC epoch!). */

@@ -2498,6 +2498,14 @@ LJFOLDF(barrier_tab)
   if (fins->o == IR_TBAR) {
     if (fins->op1 == fins->op2)  /* Self-reference can never be black->white. */
       return DROPFOLD;
+#ifdef STARVEJIT
+    /* Polymorphic TNEW(0,0) feedback call allocates a brand-new white table:
+    ** drop TBAR just like barrier_tnew_tdup unless a GC step or loop boundary intervened. */
+    if (!irref_isk(fins->op1) && IR(fins->op1)->o == IR_CALLA &&
+        IR(fins->op1)->op2 == IRCALL_lj_tab_new_fb_jit &&
+        fins->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, fins->op1))
+      return DROPFOLD;
+#endif
     if (fins->op2 != REF_NIL && (J->flags & JIT_F_OPT_CSE)) {
       /* A dominating unconditional TBAR(tab, REF_NIL) already covers tab. */
       IRRef ref = J->chain[IR_TBAR];

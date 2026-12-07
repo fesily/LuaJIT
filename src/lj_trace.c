@@ -2703,11 +2703,11 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
       }
 #endif
       /* When Tier-1.5 Method JIT is enabled, throttle deep non-PIC side-trace
-      ** fanout: cap at 160 side traces/root and require 2x hotexit (48) once a
-      ** root already has >= 40 side traces, preventing cold Run-3 compile storms. */
+      ** fanout: cap at 200 side traces/root and require 2x hotexit (48) once a
+      ** root already has >= 60 side traces, preventing cold Run-3 compile storms. */
       if (!is_pic_exit && J2G(J)->sj_mjit_enabled) {
-        if (side_lim > 160) side_lim = 160;
-        if (root && root->nchild >= 40 && snap->count < 48)
+        if (side_lim > 200) side_lim = 200;
+        if (root && root->nchild >= 60 && snap->count < 48)
           return;
       }
       if (root && (int32_t)root->nchild >= side_lim) {

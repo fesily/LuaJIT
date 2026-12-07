@@ -75,24 +75,37 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
 #if defined(STARVEJIT) && LJ_HASJIT
   global_State *g = G(L);
   int sj_in = 0;
+  uint8_t sj_was_direct = 0;
   int32_t sj_vmstate = 0;
   uint32_t sj_jflags = 0;
   lua_State *sj_saved_L = NULL;
+  MRef sj_saved_jb = { 0 };
+  TValue *sj_saved_st = NULL;
+  GCSize sj_saved_gcthr = 0;
   if (LJ_UNLIKELY(g->sj_recording_ccall)) {
     g->sj_ccall_reentered = 1;
     sj_ccall_blacklist(L, g->sj_active_ccall_fn);
   }
-  if (LJ_UNLIKELY(g->sj_in_jit_ccall)) {
+  if (LJ_UNLIKELY(g->sj_in_jit_ccall || tvref(g->jit_base) != NULL)) {
     jit_State *J = G2J(g);
     sj_in = 1;
     sj_vmstate = g->vmstate;
     sj_jflags = J->flags;
-    sj_saved_L = gcref(g->sj_active_ccall_L)
-                   ? gco2th(gcref(g->sj_active_ccall_L))
-                   : gco2th(gcref(g->cur_L));
-    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
-    g->sj_ccall_force_exit = 1;
-    g->sj_in_jit_ccall = 0;
+    if (g->sj_in_jit_ccall) {
+      sj_saved_L = gcref(g->sj_active_ccall_L)
+                     ? gco2th(gcref(g->sj_active_ccall_L))
+                     : gco2th(gcref(g->cur_L));
+      sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+      g->sj_ccall_force_exit = 1;
+      g->sj_in_jit_ccall = 0;
+    } else {
+      sj_was_direct = 1;
+      sj_saved_L = gco2th(gcref(g->cur_L));
+      sj_saved_jb = g->jit_base;
+      sj_saved_st = tvref(sj_saved_L->stack);
+      sj_saved_gcthr = g->gc.threshold;
+      g->gc.threshold = LJ_MAX_MEM;
+    }
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
     J->flags &= ~JIT_F_ON;
@@ -113,13 +126,21 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
     setgcref(g->cur_L, obj2gco(sj_saved_L));
     {
       TValue *cur_st = tvref(sj_saved_L->stack);
-      setmref(g->jit_base,
-              (TValue *)((char *)g->sj_saved_jit_base +
-                         ((char *)cur_st - (char *)g->sj_saved_stack)));
+      if (sj_was_direct) {
+        setmref(g->jit_base,
+                (TValue *)((char *)tvref(sj_saved_jb) +
+                           ((char *)cur_st - (char *)sj_saved_st)));
+        g->gc.threshold = sj_saved_gcthr;
+      } else {
+        setmref(g->jit_base,
+                (TValue *)((char *)g->sj_saved_jit_base +
+                           ((char *)cur_st - (char *)g->sj_saved_stack)));
+      }
     }
     J->flags = sj_jflags;
     lj_dispatch_update(g, 0);
-    g->sj_in_jit_ccall = 1;
+    if (!sj_was_direct)
+      g->sj_in_jit_ccall = 1;
   }
 #endif
   lj_gc_check(L);

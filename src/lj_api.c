@@ -46,7 +46,10 @@ typedef struct SJCCallReenterState {
   MRef jit_base;
   uint32_t jit_flags;
   uint8_t prev_in_ccall;
+  uint8_t was_direct;
   lua_State *saved_L;
+  TValue *saved_stack;
+  GCSize saved_gc_threshold;
 } SJCCallReenterState;
 
 static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
@@ -57,19 +60,34 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
     g->sj_ccall_reentered = 1;
     sj_ccall_blacklist(L, g->sj_active_ccall_fn);
   }
-  if (LJ_UNLIKELY(g->sj_in_jit_ccall)) {
+  if (LJ_UNLIKELY(g->sj_in_jit_ccall || tvref(g->jit_base) != NULL)) {
     jit_State *J = G2J(g);
     st->active = 1;
     st->vmstate = g->vmstate;
     st->jit_base = g->jit_base;
     st->jit_flags = J->flags;
     st->prev_in_ccall = g->sj_in_jit_ccall;
-    st->saved_L = gcref(g->sj_active_ccall_L)
-                    ? gco2th(gcref(g->sj_active_ccall_L))
-                    : gco2th(gcref(g->cur_L));
-    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
-    g->sj_ccall_force_exit = 1;
-    g->sj_in_jit_ccall = 0;
+    if (g->sj_in_jit_ccall) {
+      st->was_direct = 0;
+      st->saved_L = gcref(g->sj_active_ccall_L)
+                      ? gco2th(gcref(g->sj_active_ccall_L))
+                      : gco2th(gcref(g->cur_L));
+      st->saved_stack = NULL;
+      st->saved_gc_threshold = 0;
+      sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+      g->sj_ccall_force_exit = 1;
+      g->sj_in_jit_ccall = 0;
+    } else {
+      /* Defensive guard: unexpected Lua C-API re-entry from a direct leaf C call
+      ** while a Tier-2 trace is live (jit_base != NULL, sj_in_jit_ccall == 0).
+      ** Suppress GC and save/clear/restore jit_base & vmstate across re-entry.
+      */
+      st->was_direct = 1;
+      st->saved_L = gco2th(gcref(g->cur_L));
+      st->saved_stack = tvref(st->saved_L->stack);
+      st->saved_gc_threshold = g->gc.threshold;
+      g->gc.threshold = LJ_MAX_MEM;
+    }
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
     J->flags &= ~JIT_F_ON;
@@ -89,9 +107,16 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
     setgcref(g->cur_L, obj2gco(st->saved_L));
     {
       TValue *cur_st = tvref(st->saved_L->stack);
-      setmref(g->jit_base,
-              (TValue *)((char *)g->sj_saved_jit_base +
-                         ((char *)cur_st - (char *)g->sj_saved_stack)));
+      if (st->was_direct) {
+        setmref(g->jit_base,
+                (TValue *)((char *)tvref(st->jit_base) +
+                           ((char *)cur_st - (char *)st->saved_stack)));
+        g->gc.threshold = st->saved_gc_threshold;
+      } else {
+        setmref(g->jit_base,
+                (TValue *)((char *)g->sj_saved_jit_base +
+                           ((char *)cur_st - (char *)g->sj_saved_stack)));
+      }
     }
     J->flags = st->jit_flags;
     lj_dispatch_update(g, 0);
@@ -103,7 +128,8 @@ static void sj_api_vm_call(lua_State *L, TValue *base, int nresults)
 {
   global_State *g = G(L);
   lj_gc_mark_fin_dirty(g);
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
+                  tvref(g->jit_base) != NULL)) {
     SJCCallReenterState st;
     sj_ccall_reenter_begin(L, &st);
     if (st.active) {
@@ -1448,7 +1474,8 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
     ef = savestack(L, o);
   }
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall))
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
+                  tvref(g->jit_base) != NULL))
     sj_ccall_reenter_begin(L, &sj_st);
 #endif
   status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
@@ -1488,7 +1515,8 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall))
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
+                  tvref(g->jit_base) != NULL))
     sj_ccall_reenter_begin(L, &sj_st);
 #endif
   status = lj_vm_cpcall(L, func, ud, cpcall);
@@ -1576,7 +1604,8 @@ LUA_API int lua_resume(lua_State *L, int nargs)
   if (L->cframe == NULL && L->status <= LUA_YIELD) {
 #if defined(STARVEJIT) && LJ_HASJIT
     global_State *g = G(L);
-    if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall)) {
+    if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
+                    tvref(g->jit_base) != NULL)) {
       SJCCallReenterState sj_st;
       int status;
       sj_ccall_reenter_begin(L, &sj_st);

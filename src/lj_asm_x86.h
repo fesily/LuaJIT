@@ -1492,6 +1492,18 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     emit_i8(as, (int32_t)(1u << (bit & 7u)));
     emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
               (int32_t)(offsetof(GCtab, sj_str_bloom) + (bit >> 3)));
+  } else if (!isk && irt_isstr(kt)) {
+    /* Dynamic string-key 32-bit bloom bypass (BT reg, reg masks bit index mod 32!). */
+    checkmclim(as);
+    if (merge == IR_NE) {
+      asm_guardcc(as, CC_AE);
+    } else {
+      emit_sjcc(as, CC_AE,
+                ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv);
+    }
+    emit_rr(as, XO_BT, dest, tmp);
+    emit_rmro(as, XO_MOV, tmp, tab, (int32_t)offsetof(GCtab, sj_str_bloom));
+    emit_rmro(as, XO_MOV, dest, key, (int32_t)offsetof(GCstr, sid));
   }
 #endif
 }
@@ -3208,7 +3220,12 @@ static void asm_tdup_stub(ASMState *as, IRIns *ir)
   checkmclim(as);
   asm_guardcc(as, CC_E);
   emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
-  if (kt->hmask == 0) {
+  if (kt->sj_fb_slot & 0x8000u) {
+    uint32_t tidx = kt->sj_fb_slot & 0x7fffu;
+    lj_assertA(tidx >= 1u && tidx <= J2G(as->J)->sj_tpl_count, "bad stub TDUP skel idx");
+    emit_call(as, lj_vm_tdup_skel_idx_fast);
+    emit_loadi(as, RID_ECX, (int32_t)tidx);
+  } else if (kt->hmask == 0) {
     uint32_t asize = kt->asize;
     uint32_t size = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
     uint32_t cls = sj_slab_sz2cls[(size + 7u) >> 3];
@@ -3328,6 +3345,102 @@ static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn)
     emit_movrr(as, irtab, RID_ECX, irtab->r);
   } else {
     ra_allocref(as, ir->op1, RID2RSET(RID_ECX));
+  }
+}
+
+/* Shared register-preserving DynASM stub call for IR_ALEN (#t / table.insert / remove).
+** Clobbers ONLY RID_RET, RID_ECX, RID_EDX; preserves ALL XMMs & other GPRs.
+*/
+static void asm_alen_stub(ASMState *as, IRIns *ir)
+{
+  IRIns *irtab = IR(ir->op1);
+  int has_hint = (ir->op2 != REF_NIL);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub ALEN scratch regs not free");
+  checkmclim(as);
+  emit_call(as, has_hint ? lj_vm_tab_len_hint_fast : lj_vm_tab_len_fast);
+  if (has_hint) {
+    IRIns *irhint = IR(ir->op2);
+    if (irref_isk(ir->op2)) {
+      emit_loadi(as, RID_EDX, irhint->i);
+    } else if (ra_hasreg(irhint->r)) {
+      ra_noweak(as, irhint->r);
+      emit_movrr(as, irhint, RID_EDX, irhint->r);
+    } else {
+      ra_allocref(as, ir->op2, RID2RSET(RID_EDX));
+    }
+  }
+  if (irref_isk(ir->op1)) {
+    emit_loada(as, RID_ECX, ir_kgc(irtab));
+  } else if (ra_hasreg(irtab->r)) {
+    ra_noweak(as, irtab->r);
+    emit_movrr(as, irtab, RID_ECX, irtab->r);
+  } else {
+    ra_allocref(as, ir->op1, RID2RSET(RID_ECX));
+  }
+}
+
+/* Shared register-preserving DynASM stub call for IRCALL_lj_tab_remove_shift.
+** Input: rcx = tab, edx = pos, eax = len. Clobbers ONLY RID_RET, RID_ECX, RID_EDX.
+*/
+static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir,
+                                      IRRef tabref, IRRef posref, IRRef lenref)
+{
+  IRIns *irtab = IR(tabref);
+  IRIns *irpos = IR(posref);
+  IRIns *irlen = IR(lenref);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  lj_assertA(!ra_used(ir), "remove_shift result used");
+  UNUSED(ir);
+  as->invmcp = as->flagmcp = NULL;
+  ra_evictset(as, drop);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub remove_shift scratch regs not free");
+  checkmclim(as);
+  emit_call(as, lj_vm_tab_remove_shift_fast);
+  /* Emitted backwards: RID_RET (len) runs 3rd, RID_EDX (pos) runs 2nd, RID_ECX (tab) runs 1st. */
+  if (lenref == posref) {
+    emit_movrr(as, irpos, RID_RET, RID_EDX);
+  } else if (irref_isk(lenref)) {
+    emit_loadi(as, RID_RET, irlen->i);
+  } else if (ra_hasreg(irlen->r)) {
+    ra_noweak(as, irlen->r);
+    emit_movrr(as, irlen, RID_RET, irlen->r);
+  } else {
+    ra_allocref(as, lenref, RID2RSET(RID_RET));
+  }
+  if (irref_isk(posref)) {
+    emit_loadi(as, RID_EDX, irpos->i);
+  } else if (ra_hasreg(irpos->r)) {
+    ra_noweak(as, irpos->r);
+    emit_movrr(as, irpos, RID_EDX, irpos->r);
+  } else {
+    ra_allocref(as, posref, RID2RSET(RID_EDX));
+  }
+  if (irref_isk(tabref)) {
+    emit_loada(as, RID_ECX, ir_kgc(irtab));
+  } else if (ra_hasreg(irtab->r)) {
+    ra_noweak(as, irtab->r);
+    emit_movrr(as, irtab, RID_ECX, irtab->r);
+  } else {
+    ra_allocref(as, tabref, RID2RSET(RID_ECX));
   }
 }
 #endif
