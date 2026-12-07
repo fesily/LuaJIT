@@ -1164,6 +1164,7 @@ static void asm_tdup_stub(ASMState *as, IRIns *ir);
 static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref);
 static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef posref, IRRef lenref);
 static void asm_tab_isempty_stub(ASMState *as, IRIns *ir, IRRef tabref);
+static void asm_vm_next_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef idxref);
 static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn);
 #endif
 
@@ -1509,6 +1510,10 @@ static void asm_call(ASMState *as, IRIns *ir)
   }
   if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_tab_isempty) {
     asm_tab_isempty_stub(as, ir, args[0]);
+    return;
+  }
+  if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_vm_next) {
+    asm_vm_next_stub(as, ir, args[0], args[1]);
     return;
   }
 #endif
@@ -2383,9 +2388,18 @@ static void asm_setup_regsp(ASMState *as)
     case IR_CALLN: case IR_CALLA: case IR_CALLS: {
       const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
       ir->prev = asm_setup_call_slots(as, ir, ci);
-      if (inloop)
-	as->modset |= (ci->flags & CCI_NOFPRCLOBBER) ?
-		      (RSET_SCRATCH & ~RSET_FPR) : RSET_SCRATCH;
+      if (inloop) {
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+	if ((ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
+	    (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift) ||
+	    (ir->o == IR_CALLL && (ir->op2 == IRCALL_lj_tab_isempty ||
+				   ir->op2 == IRCALL_lj_vm_next)))
+	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
+	else
+#endif
+	  as->modset |= (ci->flags & CCI_NOFPRCLOBBER) ?
+			(RSET_SCRATCH & ~RSET_FPR) : RSET_SCRATCH;
+      }
       continue;
       }
     case IR_HIOP:
@@ -2452,7 +2466,8 @@ static void asm_setup_regsp(ASMState *as)
     case IR_NEWREF:
       ir->prev = REGSP_HINT(RID_RET);
       if (inloop) {
-	if (irref_isk(ir->op2) && irt_isstr(IR(ir->op2)->t))
+	IRType kt = irt_type(IR(ir->op2)->t);
+	if (kt == IRT_STR || kt == IRT_TAB || kt == IRT_UDATA || kt == IRT_FUNC)
 	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
 	else
 	  as->modset |= RSET_SCRATCH;

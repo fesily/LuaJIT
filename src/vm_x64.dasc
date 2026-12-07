@@ -4547,6 +4547,114 @@ static void build_subroutines(BuildCtx *ctx)
   |9:
   |  xor eax, eax
   |  ret
+  |
+  |// Shared register-preserving fast stub for IRCALL_lj_vm_next (`pairs(t)` / `next(t)`).
+  |// Input: rcx = GCtab *t, edx = uint32_t idx.
+  |// Output: rax = TValue * (Node.val or stack temp), edx = next_idx.
+  |// Clobbers ONLY rax, rcx, rdx, flags. Preserves ALL other GPRs & ALL 16 XMMs!
+  |.if X64WIN
+  |.define NEXT_FAST_RES_PTR,	[rsp+aword*7]
+  |.else
+  |.define NEXT_FAST_RES_PTR,	[rsp+aword*3]
+  |.endif
+  |->vm_next_fast:
+  |  endbr
+  |  push r8
+  |  push r9
+  |  mov r8d, TAB:rcx->asize
+  |  cmp edx, r8d;  jae >5
+  |  mov edx, edx			// Ensure upper 32 bits of rdx are zero for indexing.
+  |  mov rax, TAB:rcx->array
+  |1:  // Traverse array part.
+  |  mov r9, qword [rax+rdx*8]
+  |  cmp r9, LJ_TNIL;  je >2
+  |  lea rax, NEXT_FAST_RES_PTR
+  |  mov qword [rax], r9
+  |.if DUALNUM
+  |  setint r9, rdx
+  |  mov qword [rax+qword*1], r9
+  |.else
+  |  movq r9, xmm0
+  |  cvtsi2sd xmm0, edx
+  |  movsd qword [rax+qword*1], xmm0
+  |  movq xmm0, r9
+  |.endif
+  |  add edx, 1
+  |  pop r9
+  |  pop r8
+  |  ret
+  |2:  // Skip holes in array part.
+  |  add edx, 1
+  |  cmp edx, r8d;  jb <1
+  |
+  |5:  // Traverse hash part.
+  |  sub edx, r8d
+  |  mov r9d, TAB:rcx->hmask
+  |  cmp edx, r9d;  ja >9
+  |  lea rax, [rdx+rdx*2]
+  |  shl rax, 3
+  |  add NODE:rax, TAB:rcx->node
+  |6:
+  |  cmp qword NODE:rax->val, LJ_TNIL;  je >7
+  |  lea edx, [rdx+r8+1]
+  |  pop r9
+  |  pop r8
+  |  ret
+  |7:  // Skip holes in hash part.
+  |  add NODE:rax, #NODE
+  |  add edx, 1
+  |  cmp edx, r9d;  jbe <6
+  |
+  |9:  // End of iteration. Set key to nil (not value).
+  |  add edx, r8d
+  |  lea rax, NEXT_FAST_RES_PTR
+  |  mov qword [rax+qword*1], LJ_TNIL
+  |  pop r9
+  |  pop r8
+  |  ret
+  |
+  |// All-register-preserving slow-path stub for HLOAD(IRT_NIL, HREF(tab, str)).
+  |// Input: rcx = GCtab *t, rdx = GCstr *k.
+  |// Output: ZF=1 if absent or val==LJ_TNIL, ZF=0 if present & non-nil.
+  |// Clobbers: FLAGS ONLY! Preserves ALL 16 GPRs and ALL 16 XMMs!
+  |// Caller saves/restores rcx & rdx around the call; rcx is reused after node load.
+  |->vm_href_str_nil_fast:
+  |  endbr
+  |  push rax
+  |  mov eax, STR:rdx->sid
+  |  push rcx
+  |  mov ecx, TAB:rcx->sj_str_bloom
+  |  bt ecx, eax
+  |  pop rcx
+  |  jc >3
+  |  xor eax, eax			// ZF=1 (bloom miss -> absent)
+  |  pop rax
+  |  ret
+  |->vm_href_str_nil_probe:
+  |  endbr
+  |  push rax
+  |  mov eax, STR:rdx->sid
+  |3:
+  |  and eax, TAB:rcx->hmask
+  |  lea rax, [rax+rax*2]
+  |  shl rax, 3
+  |  add NODE:rax, TAB:rcx->node
+  |  mov ecx, LJ_TSTR
+  |  shl rcx, 47
+  |  or rcx, rdx
+  |1:
+  |  cmp qword NODE:rax->key, rcx
+  |  je >2
+  |  mov rax, NODE:rax->next
+  |  test rax, rax
+  |  jnz <1
+  |  xor eax, eax			// ZF=1 (absent)
+  |  pop rax
+  |  ret
+  |2:
+  |  cmp qword NODE:rax->val, LJ_TNIL	// ZF=1 iff nil, ZF=0 iff non-nil
+  |  pop rax
+  |  ret
 #endif
   |.endif
   |

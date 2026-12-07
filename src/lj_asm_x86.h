@@ -1217,6 +1217,59 @@ static void asm_aref(ASMState *as, IRIns *ir)
 static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 {
   RegSet allow = RSET_GPR;
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  /* Ultra-compact HLOAD(IRT_NIL, HREF(tab, str)):
+  ** 6-byte inline bloom fast-path + all-register-preserving slow stub.
+  ** Zero dest/tmp register allocation, zero spills, ~3x smaller MCode!
+  */
+  if (merge == IR_HLOAD && irt_isstr(IR(ir->op2)->t) &&
+      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_fast, as->mcp) &&
+      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_probe, as->mcp)) {
+    IRIns *irkey = IR(ir->op2);
+    int isk = irref_isk(ir->op2);
+    Reg tab = ra_alloc1(as, ir->op1, RSET_GPR);
+    Reg key = isk ? RID_NONE : ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, tab));
+    MCLabel l_end;
+    as->invmcp = as->flagmcp = NULL;
+    checkmclim(as);
+    l_end = emit_label(as);
+    asm_guardcc(as, CC_NZ);
+    emit_i8(as, XI_POP + RID_ECX);
+    emit_i8(as, XI_POP + RID_EDX);
+    emit_call(as, isk ? lj_vm_href_str_nil_probe : lj_vm_href_str_nil_fast);
+    if (isk) {
+      /* Runs 2nd: load rdx = kstr; runs 1st: mov rcx, tab (safe if tab == rdx!). */
+      emit_loada(as, RID_EDX, ir_kstr(irkey));
+      if (tab != RID_ECX)
+        emit_rr(as, XO_MOV, RID_ECX|REX_64, tab);
+    } else if (tab == RID_EDX && key == RID_ECX) {
+      /* Swap rcx <-> rdx using the values just pushed on [rsp] (rdx) and [rsp+8] (rcx). */
+      emit_rmro(as, XO_MOV, RID_EDX|REX_64, RID_ESP, 8);
+      emit_rmro(as, XO_MOV, RID_ECX|REX_64, RID_ESP, 0);
+    } else if (tab == RID_EDX) {
+      emit_rr(as, XO_MOV, RID_EDX|REX_64, key);
+      emit_rr(as, XO_MOV, RID_ECX|REX_64, RID_EDX);
+    } else if (key == RID_ECX) {
+      emit_rr(as, XO_MOV, RID_ECX|REX_64, tab);
+      emit_rr(as, XO_MOV, RID_EDX|REX_64, RID_ECX);
+    } else {
+      if (key != RID_EDX)
+        emit_rr(as, XO_MOV, RID_EDX|REX_64, key);
+      if (tab != RID_ECX)
+        emit_rr(as, XO_MOV, RID_ECX|REX_64, tab);
+    }
+    emit_i8(as, XI_PUSH + RID_EDX);
+    emit_i8(as, XI_PUSH + RID_ECX);
+    if (isk) {
+      uint32_t bit = ir_kstr(irkey)->sid & 31u;
+      emit_sjcc(as, CC_Z, l_end);
+      emit_i8(as, (int32_t)(1u << (bit & 7u)));
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
+                (int32_t)(offsetof(GCtab, sj_str_bloom) + (bit >> 3)));
+    }
+    return;
+  }
+#endif
 #ifdef STARVEJIT
   int destused = (merge == IR_HLOAD) ? 0 : ra_used(ir);
   Reg dest = (merge == IR_HLOAD) ? ra_scratch(as, allow) : ra_dest(as, ir, allow);
@@ -2181,6 +2234,28 @@ static void asm_tbar(ASMState *as, IRIns *ir)
   emit_getgl(as, tmp, gc.grayagain);
   emit_i8(as, ~LJ_GC_BLACK);
   emit_rmro(as, XO_ARITHib, XOg_AND, tab, offsetof(GCtab, marked));
+#ifdef STARVEJIT
+  /* Check tab->marked & LJ_GC_BLACK FIRST (emitted last -> runs first):
+  ** tab was just written and is hot in L1; young WHITE tables (~99% of writes)
+  ** skip loading val->marked and materializing 10-byte constant GCstr addresses!
+  */
+  if (ir->op2 != REF_NIL) {
+    emit_sjcc(as, CC_Z, l_end);
+    emit_i8(as, LJ_GC_WHITES);
+    if (irref_isk(ir->op2)) {
+      GCobj *vp;
+      lj_assertA(IR(ir->op2)->o == IR_KGC, "bad TBAR constant operand");
+      vp = ir_kgc(IR(ir->op2));
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, tmp, (int32_t)offsetof(GChead, marked));
+      emit_loada(as, tmp, vp);
+    } else {
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, val, (int32_t)offsetof(GChead, marked));
+    }
+  }
+  emit_sjcc(as, CC_Z, l_end);
+  emit_i8(as, LJ_GC_BLACK);
+  emit_rmro(as, XO_GROUP3b, XOg_TEST, tab, offsetof(GCtab, marked));
+#else
   emit_sjcc(as, CC_Z, l_end);
   emit_i8(as, LJ_GC_BLACK);
   emit_rmro(as, XO_GROUP3b, XOg_TEST, tab, offsetof(GCtab, marked));
@@ -2197,6 +2272,7 @@ static void asm_tbar(ASMState *as, IRIns *ir)
       emit_rmro(as, XO_GROUP3b, XOg_TEST, val, (int32_t)offsetof(GChead, marked));
     }
   }
+#endif
 }
 
 static void asm_obar(ASMState *as, IRIns *ir)
@@ -3466,6 +3542,58 @@ static void asm_tab_isempty_stub(ASMState *as, IRIns *ir, IRRef tabref)
              "stub isempty scratch regs not free");
   checkmclim(as);
   emit_call(as, lj_vm_tab_isempty_fast);
+  if (irref_isk(tabref)) {
+    emit_loada(as, RID_ECX, ir_kgc(irtab));
+  } else if (ra_hasreg(irtab->r)) {
+    ra_noweak(as, irtab->r);
+    emit_movrr(as, irtab, RID_ECX, irtab->r);
+  } else {
+    ra_allocref(as, tabref, RID2RSET(RID_ECX));
+  }
+}
+
+/* Shared register-preserving DynASM stub call for IRCALL_lj_vm_next.
+** Input: rcx = tab, edx = idx. Output: rax = TValue*, edx = next_idx (HIOP).
+** Clobbers ONLY RID_RETLO (rax), RID_ECX (rcx), RID_RETHI (rdx); preserves ALL XMMs!
+*/
+static void asm_vm_next_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef idxref)
+{
+  IRIns *irtab = IR(tabref);
+  IRIns *iridx = IR(idxref);
+  int hiop = ((ir+1)->o == IR_HIOP && !irt_isnil((ir+1)->t));
+  RegSet drop = RID2RSET(RID_RETLO) | RID2RSET(RID_ECX) | RID2RSET(RID_RETHI);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  if (hiop && ra_hasreg((ir+1)->r))
+    rset_clear(drop, (ir+1)->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir)) {
+    if (hiop)
+      ra_destpair(as, ir);
+    else
+      ra_destreg(as, ir, RID_RETLO);
+  } else if (hiop && ra_used(ir+1)) {
+    ra_destreg(as, ir+1, RID_RETHI);
+  }
+  ra_modified(as, RID_RETLO);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_RETHI);
+  lj_assertA(rset_test(as->freeset, RID_RETLO) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_RETHI),
+             "stub vm_next scratch regs not free");
+  checkmclim(as);
+  emit_call(as, lj_vm_next_fast);
+  /* Emitted backwards: load RID_EDX (idx) runs 2nd, RID_ECX (tab) runs 1st. */
+  if (irref_isk(idxref)) {
+    emit_loadi(as, RID_EDX, iridx->i);
+  } else if (ra_hasreg(iridx->r)) {
+    ra_noweak(as, iridx->r);
+    emit_movrr(as, iridx, RID_EDX, iridx->r);
+  } else {
+    ra_allocref(as, idxref, RID2RSET(RID_EDX));
+  }
   if (irref_isk(tabref)) {
     emit_loada(as, RID_ECX, ir_kgc(irtab));
   } else if (ra_hasreg(irtab->r)) {

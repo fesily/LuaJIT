@@ -2507,14 +2507,18 @@ LJFOLDF(barrier_tab)
       return DROPFOLD;
 #endif
     if (fins->op2 != REF_NIL && (J->flags & JIT_F_OPT_CSE)) {
-      /* A dominating unconditional TBAR(tab, REF_NIL) already covers tab. */
+      /* A dominating unconditional TBAR(tab, REF_NIL) or identical TBAR(tab, op2)
+      ** within the same GC-step-free block already covers this write barrier.
+      */
       IRRef ref = J->chain[IR_TBAR];
-      IRRef lim = fins->op1;
+      IRRef lim = J->chain[IR_LOOP];
+      if (fins->op1 > lim) lim = fins->op1;
       while (ref > lim) {
-        if (IR(ref)->op1 == fins->op1 && IR(ref)->op2 == REF_NIL) {
-          if (!gcstep_barrier(J, ref))
+        if (IR(ref)->op1 == fins->op1) {
+          if (gcstep_barrier(J, ref))
+            break;
+          if (IR(ref)->op2 == REF_NIL || IR(ref)->op2 == fins->op2)
             return TREF(ref, irt_t(IR(ref)->t));
-          break;
         }
         ref = IR(ref)->prev;
       }

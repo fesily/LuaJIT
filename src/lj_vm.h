@@ -126,6 +126,9 @@ LJ_ASMF void lj_vm_tab_len_fast(void);
 LJ_ASMF void lj_vm_tab_len_hint_fast(void);
 LJ_ASMF void lj_vm_tab_remove_shift_fast(void);
 LJ_ASMF void lj_vm_tab_isempty_fast(void);
+LJ_ASMF void lj_vm_next_fast(void);
+LJ_ASMF void lj_vm_href_str_nil_fast(void);
+LJ_ASMF void lj_vm_href_str_nil_probe(void);
 #endif
 #endif
 
