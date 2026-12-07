@@ -9,6 +9,9 @@
 #include "lj_obj.h"
 
 LJ_FUNC GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env);
+#ifdef STARVEJIT
+LJ_FUNC GCudata *lj_udata_new_nothrow(lua_State *L, MSize sz, GCtab *mt, GCtab *env);
+#endif
 LJ_FUNC void LJ_FASTCALL lj_udata_free(global_State *g, GCudata *ud);
 #if LJ_64
 LJ_FUNC void * LJ_FASTCALL lj_lightud_intern(lua_State *L, void *p);

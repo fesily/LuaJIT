@@ -32,6 +32,7 @@
 #ifdef STARVEJIT
 #include <stdlib.h>
 #include "lj_ffrecord.h"
+#include "lj_mjit.h"
 #include "sj_profiler.h"
 #endif
 
@@ -240,6 +241,9 @@ static void close_state(lua_State *L)
 	     "main thread is not first GC object");
   lj_assertG(g->str.num == 0, "leaked %d strings", g->str.num);
   lj_trace_freestate(g);
+#ifdef STARVEJIT
+  lj_mjit_freestate(g);
+#endif
 #if LJ_HASFFI
   lj_ctype_freestate(g);
 #endif
@@ -409,6 +413,7 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
       }
     }
   }
+  lj_mjit_initstate(g);
 #endif
   lj_dispatch_init((GG_State *)L);
   L->status = LUA_ERRERR+1;  /* Avoid touching the stack upon memory error. */

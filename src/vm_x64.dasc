@@ -2625,6 +2625,46 @@ static void build_subroutines(BuildCtx *ctx)
   |  call extern lj_err_trace		// (lua_State *L, int errcode)
   |.endif
   |
+#ifdef STARVEJIT
+  |.if not X64WIN and not DUALNUM
+  |//-----------------------------------------------------------------------
+  |//-- Tier-1 Baseline Method JIT trampolines -----------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_mjit_enter:
+  |  // BASE (rdx) = callee base, RC (rax) = sj_mjit_entry, DISPATCH (r14) set, rsp = cframe.
+  |  // Tier-1 ABI: r14=DISPATCH, r15=L, rbx=BASE, rbp=KBASE (callee-saved via push/pop rbp).
+  |  mov rbx, BASE
+  |  mov r15, SAVE_L
+  |  mov edx, 256			// Missing params already padded by IFUNCF/IFUNCV.
+  |  call RC
+  |  // Return from Tier-1: rbx=callee BASE, rcx=resultofs (>=0), eax=nres+1 (MULTRES).
+  |  mov BASE, rbx
+  |  mov PC, [BASE-8]			// Caller PC / frame marker (untouched).
+  |  mov MULTRES, RDd
+  |  test PCd, FRAME_TYPE
+  |  jnz ->vm_return
+  |  jmp ->BC_RET_Z
+  |
+  |->vm_mjit_osr_exit:
+  |  // Entry from Tier-1: r14=DISPATCH, r15=L, rbx=BASE, rax=target BCIns* pc.
+  |  // Reset rsp to cframe_raw(L->cframe); all Lua frames remain intact on L->stack.
+  |  endbr
+  |  mov rsp, L:r15->cframe
+  |  and rsp, CFRAME_RAWMASK
+  |  mov BASE, rbx
+  |  mov PC, rax
+  |  mov L:r15->base, BASE
+  |  mov SAVE_PC, 0			// Invalidate SAVE_PC for subsequent line hooks.
+  |  mov LFUNC:KBASE, [BASE-16]
+  |  cleartp LFUNC:KBASE
+  |  mov KBASE, LFUNC:KBASE->pc
+  |  mov KBASE, [KBASE+PC2PROTO(k)]
+  |  set_vmstate INTERP
+  |  ins_next
+  |.endif
+#endif
+  |
   |//-----------------------------------------------------------------------
   |//-- Math helper functions ----------------------------------------------
   |//-----------------------------------------------------------------------
@@ -6018,6 +6058,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
    */
 
   case BC_FUNCF:
+#ifdef STARVEJIT
+    |.if not X64WIN and not DUALNUM
+    |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
+    |  jne =>BC_IFUNCF			// Tier-1 handles hotfunc; avoid Tier-2 func-root explosion.
+    |.endif
+#endif
     |.if JIT
     |  hotcall RBd
     |.endif
@@ -6044,7 +6090,39 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  movzx RDd, PC_RD
       |  jmp =>BC_JLOOP
     } else {
+#ifdef STARVEJIT
+      |.if not X64WIN and not DUALNUM
+      |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
+      |  je >4
+      |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]
+      |  test RC, RC
+      |  jnz ->vm_mjit_enter
+      |  cmp word [PC-4+PC2PROTO(sj_mjit_flags)], 0
+      |  jne >4
+      |  movzx RAd, word [PC-4+PC2PROTO(sj_mjit_calls)]
+      |  add RAd, 1
+      |  mov word [PC-4+PC2PROTO(sj_mjit_calls)], cx
+      |  cmp cx, word [DISPATCH+DISPATCH_GL(sj_mjit_hotfunc)]
+      |  jae >5
+      |4:
       |  ins_next
+      |5:
+      |  mov L:RB, SAVE_L
+      |  mov L:RB->base, BASE
+      |  mov SAVE_PC, PC
+      |  mov CARG1, L:RB
+      |  lea CARG2, [PC-4+PC2PROTO(nextgc)]
+      |  call extern lj_mjit_compile
+      |  mov BASE, L:RB->base
+      |  test RC, RC
+      |  jnz ->vm_mjit_enter
+      |  jmp <4
+      |.else
+      |  ins_next
+      |.endif
+#else
+      |  ins_next
+#endif
     }
     |
     |3:  // Clear missing parameters.
@@ -6101,7 +6179,39 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |5:
 #endif
       |  mov KBASE, [PC-4+PC2PROTO(k)]
+#ifdef STARVEJIT
+      |.if not X64WIN and not DUALNUM
+      |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
+      |  je >7
+      |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]
+      |  test RC, RC
+      |  jnz ->vm_mjit_enter
+      |  cmp word [PC-4+PC2PROTO(sj_mjit_flags)], 0
+      |  jne >7
+      |  movzx RAd, word [PC-4+PC2PROTO(sj_mjit_calls)]
+      |  add RAd, 1
+      |  mov word [PC-4+PC2PROTO(sj_mjit_calls)], cx
+      |  cmp cx, word [DISPATCH+DISPATCH_GL(sj_mjit_hotfunc)]
+      |  jae >8
+      |7:
       |  ins_next
+      |8:
+      |  mov L:RB, SAVE_L
+      |  mov L:RB->base, BASE
+      |  mov SAVE_PC, PC
+      |  mov CARG1, L:RB
+      |  lea CARG2, [PC-4+PC2PROTO(nextgc)]
+      |  call extern lj_mjit_compile
+      |  mov BASE, L:RB->base
+      |  test RC, RC
+      |  jnz ->vm_mjit_enter
+      |  jmp <7
+      |.else
+      |  ins_next
+      |.endif
+#else
+      |  ins_next
+#endif
 #ifdef STARVEJIT
       |4:
       |  test RBd, SJ_PROTO_NEEDSARG

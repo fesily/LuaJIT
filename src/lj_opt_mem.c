@@ -407,6 +407,66 @@ cselim:
       return ref;  /* Load forwarding. */
     ref = load->prev;
   }
+#ifdef STARVEJIT
+  /* Key-disjoint HLOAD/HSTORE forwarding across NEWREF rehashes for constant
+  ** non-numeric keys (string/bool/table/func). Non-numeric keys reside solely
+  ** in the hash part and their values survive unrelated NEWREF rehashes.
+  */
+  if (lim == xref && fins->o == IR_HLOAD &&
+      (xr->o == IR_HREF || xr->o == IR_HREFK)) {
+    IRRef ta = (xr->o == IR_HREFK) ? IR(xr->op1)->op1 : xr->op1;
+    IRRef ka = xr->op2;
+    if (IR(ka)->o == IR_KSLOT) ka = IR(ka)->op1;
+    if (irref_isk(ka) && !irt_isnum(IR(ka)->t)) {
+      IRRef slim = (ta >= REF_BIAS) ? ta : REF_BASE;
+      slim = sj_last_ccall(J, slim);
+      if (J->chain[IR_CALLXS] > slim)
+        slim = J->chain[IR_CALLXS];
+      if (J->sj_last_tab_clear_ref > slim) {
+        IRRef cref = J->sj_last_tab_clear_ref;
+        while (cref > slim) {
+          IRIns *calls = IR(cref);
+          if (calls->op2 == IRCALL_lj_tab_clear &&
+              (ta == calls->op1 || aa_table(J, ta, calls->op1) != ALIAS_NO)) {
+            slim = cref;
+            break;
+          }
+          cref = calls->prev;
+        }
+      }
+      if (slim < xref) {
+        ref = J->chain[IR_HSTORE];
+        while (ref > slim) {
+          IRIns *store = IR(ref);
+          switch (aa_ahref(J, xr, IR(store->op1))) {
+          case ALIAS_NO:
+            break;
+          case ALIAS_MAY:
+            slim = ref;
+            goto hload_fwd;
+          case ALIAS_MUST:
+            if (irt_sametype(IR(store->op2)->t, fins->t))
+              return store->op2;
+            slim = ref;
+            goto hload_fwd;
+          }
+          ref = store->prev;
+        }
+      hload_fwd:
+        ref = J->chain[IR_HLOAD];
+        while (ref > slim) {
+          IRIns *load = IR(ref);
+          IRIns *lxr = IR(load->op1);
+          if ((lxr->o == IR_HREF || lxr->o == IR_HREFK) &&
+              irt_sametype(load->t, fins->t) &&
+              aa_ahref(J, xr, lxr) == ALIAS_MUST)
+            return ref;
+          ref = load->prev;
+        }
+      }
+    }
+  }
+#endif
   return 0;  /* Conflict or no match. */
 }
 

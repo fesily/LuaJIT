@@ -706,6 +706,8 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   uint32_t i, cnt = 0;
   if (J->framedepth <= 0 || J->sj_itern_unroll <= 0)
     return 0;
+  if (!tref_isk(getcurrf(J)))
+    return 0;
   if (J->cur.nins >= REF_FIRST + 700)
     return 0;
   if (ira < 2)
@@ -772,6 +774,31 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
     }
   }
   J->maxslot = ra;
+#ifdef STARVEJIT
+  {
+    int empty_leave = (J->pc != J->startpc &&
+                       J->L->base[ra-1].u32.lo == 0 &&
+                       J->base[ra-1] != 0 &&
+                       tref_isk(J->base[ra-1]) &&
+                       IR(tref_ref(J->base[ra-1]))->i == 0 &&
+                       tvistab(&J->L->base[ra-2]) &&
+                       tabV(&J->L->base[ra-2])->asize == 0 &&
+                       tabV(&J->L->base[ra-2])->hmask == 0);
+    if (!empty_leave)
+      lj_snap_add(J);  /* Required to make JLOOP the first ins in a side-trace. */
+    ix.tab = getslot(J, ra-2);
+    ix.key = J->base[ra-1] ? J->base[ra-1] :
+             sloadt(J, (int32_t)(ra-1), IRT_GUARD|IRT_INT,
+                    IRSLOAD_TYPECHECK|IRSLOAD_KEYINDEX);
+    copyTV(J->L, &ix.tabv, &J->L->base[ra-2]);
+    copyTV(J->L, &ix.keyv, &J->L->base[ra-1]);
+    ix.idxchain = (rb < 3);  /* Omit value type check, if unused. */
+    ix.mobj = 1;  /* We need the next index, too. */
+    J->maxslot = ra + lj_record_next(J, &ix);
+    if (!empty_leave || !tref_isnil(ix.key))
+      J->needsnap = 1;
+  }
+#else
   lj_snap_add(J);  /* Required to make JLOOP the first ins in a side-trace. */
   ix.tab = getslot(J, ra-2);
   ix.key = J->base[ra-1] ? J->base[ra-1] :
@@ -783,6 +810,7 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
   ix.mobj = 1;  /* We need the next index, too. */
   J->maxslot = ra + lj_record_next(J, &ix);
   J->needsnap = 1;
+#endif
   if (!tref_isnil(ix.key)) {  /* Looping back? */
     J->base[ra-1] = ix.mobj | TREF_KEYINDEX;  /* Control var has next index. */
     J->base[ra] = ix.key;
@@ -2404,12 +2432,10 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
       } else if (idx >= tab->asize && idx != ~0u) {
         TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
         TRef hm = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
-        TRef noderef_tr = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
         if (!want_next_idx && !tref_isk(keyidx))
           emitir(IRTGI(IR_NE), keyidx, lj_ir_kint(J, -1));
         emitir(IRTGI(IR_ULE), asizeref, keyidx);
         emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, 0));
-        emitir(IRTG(IR_EQ, IRT_PGC), noderef_tr, lj_ir_kkptr(J, &J2G(J)->nilnode));
         if (want_next_idx)
           ix->mobj = keyidx;
         ix->key = TREF_NIL;
@@ -2903,6 +2929,16 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
 #if defined(STARVEJIT) && LJ_GC64
   if (ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb) {
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
+    int is_poly_fn = (J->pt->flags >= PROTO_CLC_POLY) &&
+                     (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
+    if (is_poly_fn && (tpl != NULL || hbits > 0 || asize > 0)) {
+      /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184):
+      ** dispatch per-closure feedback/template instead of baking J->fn's
+      ** single template into the shared trace.
+      */
+      return lj_ir_call(J, IRCALL_lj_tab_new_fb_jit,
+                        getcurrf(J), lj_ir_kptr(J, (void *)(J->pc + 1)));
+    }
     if (tpl != NULL) {
       /* Proto-table template cloning: emit IR_TDUP directly, do NOT register in rbchash. */
       return emitir(IRTG(IR_TDUP, IRT_TAB), lj_ir_ktab(J, tpl), 0);
@@ -3849,6 +3885,7 @@ void lj_record_setup(jit_State *J)
   J->sj_last_tab_clear_ref = 0;
   J->sj_esc_cnt = 0;
   J->sj_itern_unroll = 16;
+  memset(J->sj_khash, 0, sizeof(J->sj_khash));
 #endif
   J->scev.idx = REF_NIL;
   setmref(J->scev.pc, NULL);

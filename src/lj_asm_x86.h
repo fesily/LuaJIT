@@ -1217,8 +1217,13 @@ static void asm_aref(ASMState *as, IRIns *ir)
 static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 {
   RegSet allow = RSET_GPR;
+#ifdef STARVEJIT
+  int destused = (merge == IR_HLOAD) ? 0 : ra_used(ir);
+  Reg dest = (merge == IR_HLOAD) ? ra_scratch(as, allow) : ra_dest(as, ir, allow);
+#else
   int destused = ra_used(ir);
   Reg dest = ra_dest(as, ir, allow);
+#endif
   IRIns *irkey = IR(ir->op2);
   int isk = irref_isk(ir->op2);
   IRType1 kt = irkey->t;
@@ -1238,6 +1243,9 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   Reg key = RID_NONE, tmp = RID_NONE;
   uint32_t khash;
   MCLabel l_end, l_loop, l_next;
+#ifdef STARVEJIT
+  MCLabel l_hit = NULL;
+#endif
 #if defined(STARVEJIT) && LJ_GC64
   MCLabel l_niltv;
 #endif
@@ -1265,6 +1273,21 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   l_end = emit_label(as);
   if (merge == IR_NE)
     asm_guardcc(as, CC_E);  /* XI_JMP is not found by lj_asm_patchexit. */
+#ifdef STARVEJIT
+  else if (merge == IR_HLOAD) {
+    /* Key matched in hash chain: guard that Node.val is nil. */
+    asm_guardcc(as, CC_NE);
+#if LJ_GC64
+    emit_i8(as, -1);
+    emit_rmro(as, XO_ARITHi8, XOg_CMP|REX_64, dest, offsetof(Node, val));
+#else
+    emit_i8(as, LJ_TNIL);
+    emit_rmro(as, XO_ARITHi8, XOg_CMP, dest, offsetof(Node, val.it));
+#endif
+    l_hit = emit_label(as);
+    emit_sjmp(as, l_end);
+  }
+#endif
   else if (destused) {
 #if defined(STARVEJIT) && LJ_GC64
     intptr_t ofs = dispofs(as, niltvg(J2G(as->J)));
@@ -1289,6 +1312,10 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   /* Type and value comparison. */
   if (merge == IR_EQ)
     asm_guardcc(as, CC_E);
+#ifdef STARVEJIT
+  else if (merge == IR_HLOAD)
+    emit_sjcc(as, CC_E, l_hit);
+#endif
   else
     emit_sjcc(as, CC_E, l_end);
   checkmclim(as);
@@ -1459,7 +1486,8 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     if (merge == IR_NE) {
       asm_guardcc(as, CC_Z);
     } else {
-      emit_sjcc(as, CC_Z, (merge == IR_EQ && !destused) ? l_end : l_niltv);
+      emit_sjcc(as, CC_Z,
+                ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv);
     }
     emit_i8(as, (int32_t)(1u << (bit & 7u)));
     emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
@@ -1725,6 +1753,22 @@ static void asm_ahuvload(ASMState *as, IRIns *ir)
   lj_assertA(irt_isnum(ir->t) || irt_ispri(ir->t) || irt_isaddr(ir->t) ||
 	     (LJ_DUALNUM && irt_isint(ir->t)),
 	     "bad load type %d", irt_type(ir->t));
+#ifdef STARVEJIT
+  /* Fuse HLOAD(IRT_NIL, HREF) directly into asm_href so bloom-miss & chain-end
+  ** skip lea niltv and cmp [dest], -1 completely (2-insn bloom bypass).
+  */
+  if (ir->o == IR_HLOAD && irt_isnil(ir->t) && irt_isguard(ir->t) &&
+      !ra_used(ir) && (as->flags & JIT_F_OPT_DCE)) {
+    IRRef href = ir->op1;
+    IRIns *irhref = IR(href);
+    if (irhref->o == IR_HREF && !ra_used(irhref) &&
+        href > as->fuseref && canfuse(as, irhref) &&
+        noconflict(as, href, IR_CALLXS, 3)) {
+      asm_href(as, irhref, IR_HLOAD);
+      return;
+    }
+  }
+#endif
 #if LJ_64 && !LJ_GC64
   if (irt_islightud(ir->t)) {
     Reg dest = asm_load_lightud64(as, ir, 1);

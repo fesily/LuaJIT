@@ -400,6 +400,12 @@ typedef struct GCproto {
   MSize sizekext;	/* Number of extended constants. */
   uint8_t *sj_luac51;	/* Optional original Lua 5.1 bytecode payload. */
   MSize sj_luac51_len;	/* Byte length of sj_luac51. */
+  void *sj_mjit_entry;	/* Tier-1 Method JIT entry point (NULL = not compiled). */
+  void *sj_mjit_meta;	/* Tier-1 Method JIT per-proto metadata & ICs. */
+  uint16_t sj_mjit_calls; /* Hot-call counter for Tier-1 compilation trigger. */
+  uint16_t sj_mjit_flags; /* Tier-1 flags (SJ_MJIT_F_*). */
+  uint16_t sj_mjit_t2_cnt; /* Tier-1 call countdown to Tier-2 func promotion. */
+  uint16_t sj_mjit_t2_tries; /* Remaining Tier-2 promotion attempts. */
 #endif
 } GCproto;
 
@@ -467,9 +473,16 @@ typedef struct GCupval {
 /* -- Function object (closures) ------------------------------------------ */
 
 /* Common header for functions. env should be at same offset in GCudata. */
+#if defined(STARVEJIT) && LJ_GC64
+#define GCfuncHeader \
+  GCHeader; uint8_t ffid; uint8_t nupvalues; \
+  uint16_t sj_tnew_slot; uint16_t sj_tnew_pcoffs; \
+  GCRef env; GCRef gclist; MRef pc
+#else
 #define GCfuncHeader \
   GCHeader; uint8_t ffid; uint8_t nupvalues; \
   GCRef env; GCRef gclist; MRef pc
+#endif
 
 typedef struct GCfuncC {
   GCfuncHeader;
@@ -894,6 +907,13 @@ typedef struct global_State {
   void *sj_direct_tab;            /* Lazily allocated direct C-call intrinsic table. */
   uint32_t sj_direct_count;       /* Number of registered direct C-call intrinsics. */
   uint32_t sj_gc_defer_frame_us;  /* Heavy-frame GC deferral threshold us (0 = off). */
+  uint8_t sj_mjit_enabled;        /* Tier-1 Method JIT enabled (STARVEJIT_MJIT). */
+  uint8_t sj_mjit_active;         /* 1 iff enabled && JIT_F_ON && no hooks/rec/prof. */
+  uint16_t sj_mjit_hotfunc;       /* Call count threshold for Tier-1 compilation. */
+  uint16_t sj_mjit_t2_hotfunc;    /* Tier-1 calls before Tier-2 func promotion (0=off). */
+  uint16_t sj_mjit_pad;
+  uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
+  void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
 #ifdef SJ_USE_SLAB
   SJSlabState sj_slab;            /* 22-class segregated slab allocator (MUST be last). */
 #endif
@@ -988,6 +1008,9 @@ typedef struct GChead {
 
 /* The env field SHOULD be at the same offset for all GC objects. */
 LJ_STATIC_ASSERT(offsetof(GChead, env) == offsetof(GCfuncL, env));
+#if defined(STARVEJIT) && LJ_GC64
+LJ_STATIC_ASSERT(sizeof(GCfuncL) == 48);
+#endif
 LJ_STATIC_ASSERT(offsetof(GChead, env) == offsetof(GCudata, env));
 
 /* The metatable field MUST be at the same offset for all GC objects. */

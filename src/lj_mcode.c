@@ -776,7 +776,7 @@ MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
   }
   if (req == 0) {
     size_t nins = (J->cur.nins > REF_FIRST) ? (size_t)(J->cur.nins - REF_FIRST) : 16u;
-    req = nins * 10u + 512u;
+    req = nins * 16u + 1024u;
     if (sizemcode > 512u && req > sizemcode - 512u)
       req = sizemcode - 512u;
   }

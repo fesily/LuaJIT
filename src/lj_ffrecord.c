@@ -547,7 +547,7 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
 
   if (nwant < 0 || nwant > 3)
     return 0;
-  if (nargs != de->nlua_args)
+  if (nargs < de->min_lua_args || nargs > de->nlua_args)
     return 0;
 
   if (de->ud_mt_len > 0) {
@@ -562,8 +562,13 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
     uint8_t lidx = de->arg_lua_idx[i];
     TRef arg;
     TValue *av;
-    if (kind == SJ_DARG_OUT3_PTR)
+    if (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE)
       continue;
+    if (lidx >= nargs) {
+      if (kind == SJ_DARG_OPT_STR_PTR || kind == SJ_DARG_BOOL)
+        continue;
+      return 0;
+    }
     arg = J->base[lidx];
     av = &rd->argv[lidx];
     if (!arg)
@@ -601,6 +606,14 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
     case SJ_DARG_STR_PTR:
     case SJ_DARG_STR_LEN:
       if (!tref_isstr(arg))
+        return 0;
+      break;
+    case SJ_DARG_OPT_STR_PTR:
+      if (!tref_isnil(arg) && !tref_isstr(arg))
+        return 0;
+      break;
+    case SJ_DARG_TAB_PTR:
+      if (!tref_istab(arg) || !tvistab(av))
         return 0;
       break;
     case SJ_DARG_STR_HASH:
@@ -705,6 +718,16 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
         return 0;
     }
     break;
+  case SJ_DRET_UDATA:
+    if (nwant >= 1) {
+      if (!tvisudata(&J->L->base[cbase]))
+        return 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
   default:
     return 0;
   }
@@ -713,7 +736,9 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   for (i = 0; i < de->nnative_args; i++) {
     uint8_t kind = de->arg_kinds[i];
     uint8_t lidx = de->arg_lua_idx[i];
-    TRef tr = (kind == SJ_DARG_OUT3_PTR) ? 0 : J->sj_ccall_args[lidx];
+    TRef tr = (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE)
+                ? 0
+                : (lidx < J->sj_ccall_nargs ? J->sj_ccall_args[lidx] : TREF_NIL);
 
     switch (kind) {
     case SJ_DARG_SELF_THIS: {
@@ -789,6 +814,19 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     case SJ_DARG_OUT3_PTR:
       nargs_tr[i] = lj_ir_kptr(J, &g->sj_ccall_raw[0]);
       break;
+    case SJ_DARG_LUA_STATE:
+      nargs_tr[i] = lj_ir_ggfload(J, IRT_PGC, GG_OFS(g.cur_L));
+      break;
+    case SJ_DARG_OPT_STR_PTR:
+      if (tref_isnil(tr))
+        nargs_tr[i] = lj_ir_knull(J, IRT_PTR);
+      else
+        nargs_tr[i] = emitir(IRT(IR_ADD, IRT_PTR), tr,
+                             lj_ir_kintp(J, (intptr_t)sizeof(GCstr)));
+      break;
+    case SJ_DARG_TAB_PTR:
+      nargs_tr[i] = tr;
+      break;
     default:
       return 0;
     }
@@ -807,7 +845,8 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 #else
   fn_tr = lj_ir_kptr(J, de->native_fn);
 #endif
-  ret_irt = (de->ret_kind == SJ_DRET_NUM) ? IRT_NUM : IRT_INT;
+  ret_irt = (de->ret_kind == SJ_DRET_NUM) ? IRT_NUM :
+            (de->ret_kind == SJ_DRET_UDATA ? IRT_UDATA : IRT_INT);
 
 #if !LJ_HASFFI
   if ((de->flags & SJ_DCALL_NOFPRCLOBBER) &&
@@ -828,8 +867,10 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 
   res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
 
-  /* 4. Pre-pop fallibility guard (< 0 deopts cleanly to BC_FUNCC, zero double-exec). */
-  if (de->ret_kind != SJ_DRET_NUM)
+  /* 4. Pre-pop fallibility guard (< 0 or NULL deopts cleanly to BC_FUNCC, zero double-exec). */
+  if (de->ret_kind == SJ_DRET_UDATA)
+    emitir(IRTG(IR_NE, IRT_UDATA), res, lj_ir_knull(J, IRT_UDATA));
+  else if (de->ret_kind != SJ_DRET_NUM)
     emitir(IRTGI(IR_GE), res, lj_ir_kint(J, 0));
 
   /* 5. Pop C frame back to Lua caller at retpc. */
@@ -915,6 +956,10 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
       TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
       J->base[cbase + i] = emitir(IRT(IR_XLOAD, IRT_NUM), ptr, 0);
     }
+    break;
+  case SJ_DRET_UDATA:
+    if (nwant >= 1)
+      J->base[cbase] = res;
     break;
   }
 

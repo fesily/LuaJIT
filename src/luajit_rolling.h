@@ -112,6 +112,8 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
                                          const char *prop_store_key);
 
 #define STARVEJIT_HAS_ENTITY_SKIP_PROBES 1
+#define STARVEJIT_HAS_UDATA_HELPERS 1
+#define STARVEJIT_HAS_R12_TABLE_HELPERS 1
 LUA_API int starvejit_table_has_any_nonzero_field(lua_State *L, int map_idx,
                                                   uint32_t key,
                                                   const char *const *fields,
@@ -123,9 +125,37 @@ LUA_API int starvejit_table_nested_has_key(lua_State *L, int map_idx,
                                            uint32_t key,
                                            const char *subtable_field,
                                            const char *nested_key);
+LUA_API void *starvejit_newuserdata_mt_nothrow(lua_State *L, size_t sz,
+                                               int mt_ref, void **payload_out);
+LUA_API void *starvejit_newuserdata_mt_push(lua_State *L, size_t sz, int mt_ref);
+LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
+                                                uint32_t guid,
+                                                const char *field_name,
+                                                size_t field_len,
+                                                const void *class_idx_fn,
+                                                const void **mt_ptrs,
+                                                uint8_t *mt_states,
+                                                uint32_t mt_mask);
+LUA_API int starvejit_filter_dirty_events(lua_State *L, int ents_idx,
+                                          uint32_t guid, int sg_brain_ok,
+                                          const void *stock_sg_mt,
+                                          const void *stock_sg_islist_fn,
+                                          const void *stock_brain_push_fn,
+                                          const void **brain_mt_cache,
+                                          uint8_t *brain_mt_state,
+                                          uint32_t brain_mt_mask,
+                                          const char *const *ev_ptrs,
+                                          const uint32_t *ev_lens,
+                                          size_t ev_count,
+                                          uint8_t *skip_mask);
+LUA_API int starvejit_read_dense_u16_array(lua_State *L, int idx,
+                                           uint16_t *out, int max_n);
+LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
+                                           uint16_t *out, int max_n);
 
 /* StarveJIT host-registered direct-to-native C++ JIT intrinsic bridge. */
 #define STARVEJIT_HAS_DIRECT_CFUNC 1
+#define STARVEJIT_HAS_DIRECT_CFUNC_R12 1
 
 typedef enum SJDirectArgKind {
   SJ_DARG_NONE = 0,
@@ -138,7 +168,10 @@ typedef enum SJDirectArgKind {
   SJ_DARG_STR_LEN,        /* Lua string -> uint32_t length. */
   SJ_DARG_STR_HASH,       /* Const Lua string -> record-time uint32_t hash. */
   SJ_DARG_NUM_OR_STRHASH, /* Const Lua string -> hash, OR number -> uint32_t. */
-  SJ_DARG_OUT3_PTR        /* Implicit double * scratch buffer (no Lua arg). */
+  SJ_DARG_OUT3_PTR,       /* Implicit double * scratch buffer (no Lua arg). */
+  SJ_DARG_LUA_STATE,      /* Implicit lua_State * (from g->cur_L, no Lua arg). */
+  SJ_DARG_OPT_STR_PTR,    /* Optional Lua string -> const char *, or nil/absent -> NULL. */
+  SJ_DARG_TAB_PTR         /* Lua table -> GCtab * (passed as void *). */
 } SJDirectArgKind;
 
 typedef enum SJDirectRetKind {
@@ -147,7 +180,8 @@ typedef enum SJDirectRetKind {
   SJ_DRET_OPT_NUM,        /* Native int32_t: 1=num in out[0], 0=nil, <0=deopt. */
   SJ_DRET_BOOL,           /* Native int32_t: 1=true, 0=false, <0=deopt. */
   SJ_DRET_OPT_BOOL,       /* Native int32_t: 1=true, 0=false, 2=nil, <0=deopt. */
-  SJ_DRET_NUM3            /* Native int32_t: 0=ok (out[0..2]), <0=deopt. */
+  SJ_DRET_NUM3,           /* Native int32_t: 0=ok (out[0..2]), <0=deopt. */
+  SJ_DRET_UDATA           /* Native void * (GCudata *): non-NULL=udata res, NULL=deopt. */
 } SJDirectRetKind;
 
 #define SJ_DCALL_NOFPRCLOBBER 0x01u  /* Leaf uses GPRs only (zero XMM clobber). */
@@ -160,7 +194,7 @@ typedef struct SJDirectCFuncDesc {
   uint8_t match_uv0_lud;          /* 1: also require upvalue[0] == expected_uv0_lud. */
   void *expected_uv0_lud;         /* Expected lightuserdata in upvalue[0]. */
   void *native_fn;                /* Bare C function pointer (<= 4 native args). */
-  uint8_t nlua_args;              /* Exact Lua arg count required (0..4). */
+  uint8_t nlua_args;              /* Max/exact Lua arg count (0..4). */
   uint8_t nnative_args;           /* Native arg count (0..4). */
   uint8_t arg_kinds[SJ_DIRECT_MAX_NATIVE_ARGS];   /* SJDirectArgKind per native arg. */
   uint8_t arg_lua_pos[SJ_DIRECT_MAX_NATIVE_ARGS]; /* 0=auto, else 1-based Lua arg idx. */
@@ -172,9 +206,15 @@ typedef struct SJDirectCFuncDesc {
   uint16_t this_ofs;              /* C++ this pointer offset inside ud payload. */
   void *expected_tag;             /* If non-NULL, guard *(void**)(payload+tag_ofs). */
   uint32_t (*str_hash_fn)(const char *s, size_t len); /* Record-time string hash. */
+  uint8_t min_lua_args;           /* Min Lua arg count (0 = exact nlua_args). */
 } SJDirectCFuncDesc;
 
 LUA_API int starvejit_register_direct_cfunc(lua_State *L, const SJDirectCFuncDesc *desc);
+
+/* StarveJIT DST VM Core Fast-Primitives Module (Track 13A). */
+#define STARVEJIT_HAS_DST_CORE_FAST 1
+LUA_API int starvejit_install_dst_core_fast(lua_State *L);
+LUA_API int starvejit_is_dst_core_fast_fn(lua_State *L, int idx);
 
 /* StarveJIT Advanced Profiler (SJProf) C API for engine integration. */
 LUA_API void starvejit_profiler_set_static_range(uintptr_t base, size_t size);

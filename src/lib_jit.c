@@ -34,6 +34,9 @@
 #include "lj_vmevent.h"
 #include "lj_lib.h"
 #ifdef STARVEJIT
+#include "lj_mjit.h"
+#endif
+#ifdef STARVEJIT
 #include "sj_profiler.h"
 #endif
 
@@ -420,6 +423,31 @@ LJLIB_CF(jit_util_ircalladdr)
   }
   return 0;
 }
+
+#if defined(STARVEJIT)
+/* local t = jit.util.mjitstats() */
+LJLIB_CF(jit_util_mjitstats)
+{
+  GCtab *t = lj_tab_new(L, 0, 8);
+  settabV(L, L->top++, t);
+#if SJ_HAS_MJIT
+  {
+    SJMjitStats st;
+    lj_mjit_getstats(G(L), &st);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "compiled")), (lua_Number)st.compiled_funcs);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "failed")), (lua_Number)st.failed_funcs);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "mcode_bytes")), (lua_Number)st.mcode_bytes);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "compile_ns")), (lua_Number)st.compile_ns);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "arenas")), (lua_Number)st.arenas_alloc);
+    setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "enabled")), G(L)->sj_mjit_enabled ? 1 : 0);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "gc_epoch")), (lua_Number)G(L)->sj_mjit_gc_epoch);
+  }
+#else
+  setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "enabled")), 0);
+#endif
+  return 1;
+}
+#endif
 
 #endif
 

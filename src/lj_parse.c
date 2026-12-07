@@ -1775,6 +1775,12 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   pt->sizekext = 0;
   pt->sj_luac51 = NULL;
   pt->sj_luac51_len = 0;
+  pt->sj_mjit_entry = NULL;
+  pt->sj_mjit_meta = NULL;
+  pt->sj_mjit_calls = 0;
+  pt->sj_mjit_flags = 0;
+  pt->sj_mjit_t2_cnt = 0;
+  pt->sj_mjit_t2_tries = 0;
   if (fs->nkext > 0) {
     pt->kext = lj_mem_newvec_t(fs->L, fs->nkext, TValue, SJ_PROF_ALLOC_PROTO);
     pt->sizekext = fs->nkext;

@@ -25,6 +25,7 @@ typedef struct SJDirectEntry {
   uint16_t this_ofs;
   uint8_t match_uv0_lud;
   uint8_t nlua_args;
+  uint8_t min_lua_args;
   uint8_t nnative_args;
   uint8_t ret_kind;
   uint8_t arg_kinds[4];

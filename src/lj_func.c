@@ -13,6 +13,9 @@
 #include "lj_gc.h"
 #include "lj_func.h"
 #include "lj_trace.h"
+#ifdef STARVEJIT
+#include "lj_mjit.h"
+#endif
 #include "lj_vm.h"
 
 /* -- Prototypes ---------------------------------------------------------- */
@@ -20,6 +23,7 @@
 void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt)
 {
 #ifdef STARVEJIT
+  lj_mjit_freeproto(g, pt);
   if (pt->kext)
     lj_mem_freevec(g, pt->kext, pt->sizekext, TValue);
   if (pt->sj_luac51)
@@ -120,6 +124,10 @@ GCfunc *lj_func_newC(lua_State *L, MSize nelems, GCtab *env)
   fn->c.gct = ~LJ_TFUNC;
   fn->c.ffid = FF_C;
   fn->c.nupvalues = (uint8_t)nelems;
+#if defined(STARVEJIT) && LJ_GC64
+  fn->c.sj_tnew_slot = 0;
+  fn->c.sj_tnew_pcoffs = 0;
+#endif
   /* NOBARRIER: The GCfunc is new (marked white). */
   setmref(fn->c.pc, &G(L)->bc_cfunc_ext);
   setgcref(fn->c.env, obj2gco(env));
@@ -133,6 +141,10 @@ static GCfunc *func_newL(lua_State *L, GCproto *pt, GCtab *env)
   fn->l.gct = ~LJ_TFUNC;
   fn->l.ffid = FF_LUA;
   fn->l.nupvalues = 0;  /* Set to zero until upvalues are initialized. */
+#if defined(STARVEJIT) && LJ_GC64
+  fn->l.sj_tnew_slot = 0;
+  fn->l.sj_tnew_pcoffs = 0;
+#endif
   /* NOBARRIER: Really a setgcref. But the GCfunc is new (marked white). */
   setmref(fn->l.pc, proto_bc(pt));
   setgcref(fn->l.env, obj2gco(env));

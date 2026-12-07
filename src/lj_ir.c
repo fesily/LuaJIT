@@ -242,14 +242,45 @@ static LJ_AINLINE IRRef ir_nextk64(jit_State *J)
 #define ir_nextkgc ir_nextk
 #endif
 
+#ifdef STARVEJIT
+static LJ_AINLINE uint32_t sj_khash_idx(IROp op, uint64_t payload)
+{
+  uint64_t h = ((uint64_t)(uint32_t)op * U64x(9e3779b9,7f4a7c15)) ^
+               (payload * U64x(bf58476d,1ce4e5b9));
+  return (uint32_t)((h ^ (h >> 32) ^ (h >> 16)) & SJ_KHASH_MASK);
+}
+#endif
+
 /* Intern int32_t constant. */
 TRef LJ_FASTCALL lj_ir_kint(jit_State *J, int32_t k)
 {
   IRIns *ir, *cir = J->cur.ir;
   IRRef ref;
+#ifdef STARVEJIT
+  uint32_t h0 = sj_khash_idx(IR_KINT, (uint64_t)(uint32_t)k);
+  uint32_t p, empty_idx = ~0u;
+  for (p = 0; p < 4u; p++) {
+    uint32_t idx = (h0 + p) & SJ_KHASH_MASK;
+    IRRef r = J->sj_khash[idx];
+    if (r == 0) { empty_idx = idx; break; }
+    if (r >= J->cur.nk && r < REF_BIAS &&
+        cir[r].o == IR_KINT && cir[r].i == k) {
+      ref = r;
+      goto found;
+    }
+  }
+  if (empty_idx == ~0u) {
+    for (ref = J->chain[IR_KINT]; ref; ref = cir[ref].prev)
+      if (cir[ref].i == k) {
+        J->sj_khash[h0] = (IRRef1)ref;
+        goto found;
+      }
+  }
+#else
   for (ref = J->chain[IR_KINT]; ref; ref = cir[ref].prev)
     if (cir[ref].i == k)
       goto found;
+#endif
   ref = ir_nextk(J);
   ir = IR(ref);
   ir->i = k;
@@ -257,6 +288,9 @@ TRef LJ_FASTCALL lj_ir_kint(jit_State *J, int32_t k)
   ir->o = IR_KINT;
   ir->prev = J->chain[IR_KINT];
   J->chain[IR_KINT] = (IRRef1)ref;
+#ifdef STARVEJIT
+  J->sj_khash[empty_idx != ~0u ? empty_idx : h0] = (IRRef1)ref;
+#endif
 found:
   return TREF(ref, IRT_INT);
 }
@@ -267,9 +301,31 @@ TRef lj_ir_k64(jit_State *J, IROp op, uint64_t u64)
   IRIns *ir, *cir = J->cur.ir;
   IRRef ref;
   IRType t = op == IR_KNUM ? IRT_NUM : IRT_I64;
+#ifdef STARVEJIT
+  uint32_t h0 = sj_khash_idx(op, u64);
+  uint32_t p, empty_idx = ~0u;
+  for (p = 0; p < 4u; p++) {
+    uint32_t idx = (h0 + p) & SJ_KHASH_MASK;
+    IRRef r = J->sj_khash[idx];
+    if (r == 0) { empty_idx = idx; break; }
+    if (r >= J->cur.nk && r < REF_BIAS &&
+        cir[r].o == op && ir_k64(&cir[r])->u64 == u64) {
+      ref = r;
+      goto found;
+    }
+  }
+  if (empty_idx == ~0u) {
+    for (ref = J->chain[op]; ref; ref = cir[ref].prev)
+      if (ir_k64(&cir[ref])->u64 == u64) {
+        J->sj_khash[h0] = (IRRef1)ref;
+        goto found;
+      }
+  }
+#else
   for (ref = J->chain[op]; ref; ref = cir[ref].prev)
     if (ir_k64(&cir[ref])->u64 == u64)
       goto found;
+#endif
   ref = ir_nextk64(J);
   ir = IR(ref);
   ir[1].tv.u64 = u64;
@@ -278,6 +334,9 @@ TRef lj_ir_k64(jit_State *J, IROp op, uint64_t u64)
   ir->op12 = 0;
   ir->prev = J->chain[op];
   J->chain[op] = (IRRef1)ref;
+#ifdef STARVEJIT
+  J->sj_khash[empty_idx != ~0u ? empty_idx : h0] = (IRRef1)ref;
+#endif
 found:
   return TREF(ref, t);
 }
@@ -314,6 +373,39 @@ TRef lj_ir_kgc(jit_State *J, GCobj *o, IRType t)
   IRIns *ir, *cir = J->cur.ir;
   IRRef ref;
   lj_assertJ(!isdead(J2G(J), o), "interning of dead GC object");
+#ifdef STARVEJIT
+  {
+    uint32_t h0 = sj_khash_idx(IR_KGC, (uint64_t)(uintptr_t)o);
+    uint32_t p, empty_idx = ~0u;
+    for (p = 0; p < 4u; p++) {
+      uint32_t idx = (h0 + p) & SJ_KHASH_MASK;
+      IRRef r = J->sj_khash[idx];
+      if (r == 0) { empty_idx = idx; break; }
+      if (r >= J->cur.nk && r < REF_BIAS &&
+          cir[r].o == IR_KGC && ir_kgc(&cir[r]) == o) {
+        ref = r;
+        goto found;
+      }
+    }
+    if (empty_idx == ~0u) {
+      for (ref = J->chain[IR_KGC]; ref; ref = cir[ref].prev)
+        if (ir_kgc(&cir[ref]) == o) {
+          J->sj_khash[h0] = (IRRef1)ref;
+          goto found;
+        }
+    }
+    ref = ir_nextkgc(J);
+    ir = IR(ref);
+    /* NOBARRIER: Current trace is a GC root. */
+    ir->op12 = 0;
+    setgcref(ir[LJ_GC64].gcr, o);
+    ir->t.irt = (uint8_t)t;
+    ir->o = IR_KGC;
+    ir->prev = J->chain[IR_KGC];
+    J->chain[IR_KGC] = (IRRef1)ref;
+    J->sj_khash[empty_idx != ~0u ? empty_idx : h0] = (IRRef1)ref;
+  }
+#else
   for (ref = J->chain[IR_KGC]; ref; ref = cir[ref].prev)
     if (ir_kgc(&cir[ref]) == o)
       goto found;
@@ -326,6 +418,7 @@ TRef lj_ir_kgc(jit_State *J, GCobj *o, IRType t)
   ir->o = IR_KGC;
   ir->prev = J->chain[IR_KGC];
   J->chain[IR_KGC] = (IRRef1)ref;
+#endif
 found:
   return TREF(ref, t);
 }
@@ -351,6 +444,42 @@ TRef lj_ir_kptr_(jit_State *J, IROp op, void *ptr)
 #if LJ_64 && !LJ_GC64
   lj_assertJ((void *)(uintptr_t)u32ptr(ptr) == ptr, "out-of-range GC pointer");
 #endif
+#ifdef STARVEJIT
+  {
+    uint32_t h0 = sj_khash_idx(op, (uint64_t)(uintptr_t)ptr);
+    uint32_t p, empty_idx = ~0u;
+    for (p = 0; p < 4u; p++) {
+      uint32_t idx = (h0 + p) & SJ_KHASH_MASK;
+      IRRef r = J->sj_khash[idx];
+      if (r == 0) { empty_idx = idx; break; }
+      if (r >= J->cur.nk && r < REF_BIAS &&
+          cir[r].o == op && ir_kptr(&cir[r]) == ptr) {
+        ref = r;
+        goto found;
+      }
+    }
+    if (empty_idx == ~0u) {
+      for (ref = J->chain[op]; ref; ref = cir[ref].prev)
+        if (ir_kptr(&cir[ref]) == ptr) {
+          J->sj_khash[h0] = (IRRef1)ref;
+          goto found;
+        }
+    }
+#if LJ_GC64
+    ref = ir_nextk64(J);
+#else
+    ref = ir_nextk(J);
+#endif
+    ir = IR(ref);
+    ir->op12 = 0;
+    setmref(ir[LJ_GC64].ptr, ptr);
+    ir->t.irt = IRT_PGC;
+    ir->o = op;
+    ir->prev = J->chain[op];
+    J->chain[op] = (IRRef1)ref;
+    J->sj_khash[empty_idx != ~0u ? empty_idx : h0] = (IRRef1)ref;
+  }
+#else
   for (ref = J->chain[op]; ref; ref = cir[ref].prev)
     if (ir_kptr(&cir[ref]) == ptr)
       goto found;
@@ -366,6 +495,7 @@ TRef lj_ir_kptr_(jit_State *J, IROp op, void *ptr)
   ir->o = op;
   ir->prev = J->chain[op];
   J->chain[op] = (IRRef1)ref;
+#endif
 found:
   return TREF(ref, IRT_PGC);
 }
@@ -398,6 +528,37 @@ TRef lj_ir_kslot(jit_State *J, TRef key, IRRef slot)
   /* Const part is not touched by CSE/DCE, so 0-65535 is ok for IRMlit here. */
   lj_assertJ(tref_isk(key) && slot == (IRRef)(IRRef1)slot,
 	     "out-of-range key/slot");
+#ifdef STARVEJIT
+  {
+    uint32_t h0 = sj_khash_idx(IR_KSLOT, (uint64_t)op12);
+    uint32_t p, empty_idx = ~0u;
+    for (p = 0; p < 4u; p++) {
+      uint32_t idx = (h0 + p) & SJ_KHASH_MASK;
+      IRRef r = J->sj_khash[idx];
+      if (r == 0) { empty_idx = idx; break; }
+      if (r >= J->cur.nk && r < REF_BIAS &&
+          cir[r].o == IR_KSLOT && cir[r].op12 == op12) {
+        ref = r;
+        goto found;
+      }
+    }
+    if (empty_idx == ~0u) {
+      for (ref = J->chain[IR_KSLOT]; ref; ref = cir[ref].prev)
+        if (cir[ref].op12 == op12) {
+          J->sj_khash[h0] = (IRRef1)ref;
+          goto found;
+        }
+    }
+    ref = ir_nextk(J);
+    ir = IR(ref);
+    ir->op12 = op12;
+    ir->t.irt = IRT_P32;
+    ir->o = IR_KSLOT;
+    ir->prev = J->chain[IR_KSLOT];
+    J->chain[IR_KSLOT] = (IRRef1)ref;
+    J->sj_khash[empty_idx != ~0u ? empty_idx : h0] = (IRRef1)ref;
+  }
+#else
   for (ref = J->chain[IR_KSLOT]; ref; ref = cir[ref].prev)
     if (cir[ref].op12 == op12)
       goto found;
@@ -408,6 +569,7 @@ TRef lj_ir_kslot(jit_State *J, TRef key, IRRef slot)
   ir->o = IR_KSLOT;
   ir->prev = J->chain[IR_KSLOT];
   J->chain[IR_KSLOT] = (IRRef1)ref;
+#endif
 found:
   return TREF(ref, IRT_P32);
 }

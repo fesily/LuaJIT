@@ -1,0 +1,69 @@
+/*
+** StarveJIT Tier-1 Baseline Method JIT (x64 System V, LJ_GC64).
+** Single-pass bytecode-to-x64 compiler with Inline Caches, direct native
+** Lua-to-Lua calls, diamond control-flow merge, and Tier-2 Tracing JIT OSR.
+*/
+
+#ifndef _LJ_MJIT_H
+#define _LJ_MJIT_H
+
+#include "lj_obj.h"
+
+#if defined(STARVEJIT) && LJ_TARGET_X64 && LJ_GC64 && !LJ_ABI_WIN && !LJ_DUALNUM
+#define SJ_HAS_MJIT	1
+#else
+#define SJ_HAS_MJIT	0
+#endif
+
+/* Per-prototype Tier-1 flags (GCproto.sj_mjit_flags). */
+#define SJ_MJIT_F_COMPILED	0x0001u
+#define SJ_MJIT_F_FAILED	0x0002u
+#define SJ_MJIT_F_DISABLED	0x0004u
+
+/* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes). */
+typedef struct SJMjitIC {
+  uint32_t hmask;	/* Cached t->hmask for direct field hit. */
+  uint32_t node_ofs;	/* Cached byte offset into t->node (idx * sizeof(Node)). */
+  uint64_t epoch;	/* Cached g->sj_mjit_gc_epoch for UAF-proof mt pointer. */
+  GCtab   *mt;		/* Cached t->metatable (valid iff epoch == g->sj_mjit_gc_epoch). */
+  uint32_t mt_hmask;	/* Cached mt->hmask for self-indexing __index method lookup. */
+  uint32_t mt_node_ofs;	/* Cached byte offset into mt->node. */
+} SJMjitIC;
+
+/* Direct-Bridge / C-call inline cache entry (16 bytes). */
+typedef struct SJMjitCallIC {
+  const void *direct;	/* Cached const SJDirectEntry * (or NULL). */
+  lua_CFunction cfunc;	/* Cached fn->c.f that matched direct. */
+} SJMjitCallIC;
+
+/* Statistics exposed for diagnostics / benchmarks. */
+typedef struct SJMjitStats {
+  uint64_t compiled_funcs;
+  uint64_t failed_funcs;
+  uint64_t mcode_bytes;
+  uint64_t compile_ns;
+  uint64_t arenas_alloc;
+} SJMjitStats;
+
+#if SJ_HAS_MJIT
+
+/* Lifecycle & compilation API. */
+LJ_FUNC void lj_mjit_initstate(global_State *g);
+LJ_FUNC void lj_mjit_freestate(global_State *g);
+LJ_FUNCA void * LJ_FASTCALL lj_mjit_compile(lua_State *L, GCproto *pt);
+LJ_FUNC void lj_mjit_freeproto(global_State *g, GCproto *pt);
+LJ_FUNC void lj_mjit_flushproto(global_State *g, GCproto *pt, int disable);
+LJ_FUNC void lj_mjit_flushall(global_State *g);
+LJ_FUNC void lj_mjit_getstats(global_State *g, SJMjitStats *out);
+
+#else
+
+#define lj_mjit_initstate(g)		UNUSED(g)
+#define lj_mjit_freestate(g)		UNUSED(g)
+#define lj_mjit_freeproto(g, pt)	do { UNUSED(g); UNUSED(pt); } while (0)
+#define lj_mjit_flushproto(g, pt, d)	do { UNUSED(g); UNUSED(pt); UNUSED(d); } while (0)
+#define lj_mjit_flushall(g)		UNUSED(g)
+
+#endif
+
+#endif

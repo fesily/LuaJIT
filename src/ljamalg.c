@@ -44,6 +44,7 @@
 #include "lj_profile.c"
 #ifdef STARVEJIT
 #include "sj_profiler.c"
+#include "sj_dst_core_fast.c"
 #endif
 #include "lj_lex.c"
 #include "lj_parse.c"
@@ -71,6 +72,9 @@
 #include "lj_opt_split.c"
 #include "lj_opt_sink.c"
 #include "lj_mcode.c"
+#ifdef STARVEJIT
+#include "lj_mjit.c"
+#endif
 #include "lj_snap.c"
 #include "lj_record.c"
 #include "lj_crecord.c"

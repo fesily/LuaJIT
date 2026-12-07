@@ -705,6 +705,9 @@ typedef struct jit_State {
   uint64_t sj_frame_budget_ns;        /* Per-frame JIT budget ns (0 = disabled). */
   uint32_t sj_frame_compiles;         /* Completed trace compiles this frame. */
   SJHrefkSeen sj_hrefk_seen[SJ_HREFK_SEEN_SLOTS]; /* Last-seen HREFK layout per PC. */
+#define SJ_KHASH_SIZE		256u
+#define SJ_KHASH_MASK		(SJ_KHASH_SIZE - 1u)
+  IRRef1 sj_khash[SJ_KHASH_SIZE]; /* O(1) 4-probe open-addressed constant interning cache (MUST stay after ksimd!). */
 #endif
 } jit_State;
 

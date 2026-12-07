@@ -222,8 +222,8 @@ void lj_snap_add(jit_State *J)
 #define SNAP_USEDEF_SLOTS	(LJ_MAX_JSLOTS+LJ_STACK_EXTRA)
 
 /* Find unused slots with reaching-definitions bytecode data-flow analysis. */
-static BCReg snap_usedef(jit_State *J, uint8_t *udf,
-			 const BCIns *pc, BCReg maxslot)
+static BCReg snap_usedef_frame(jit_State *J, GCproto *pt, TValue *fbase,
+			       uint8_t *udf, const BCIns *pc, BCReg maxslot)
 {
   BCReg s;
   GCobj *o;
@@ -239,8 +239,10 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
   /* Treat open upvalues as used. */
   o = gcref(J->L->openupval);
   while (o) {
-    if (uvval(gco2uv(o)) < J->L->base) break;
-    udf[uvval(gco2uv(o)) - J->L->base] = 0;
+    TValue *uvv = uvval(gco2uv(o));
+    if (uvv < fbase) break;
+    if (uvv < fbase + maxslot)
+      udf[uvv - fbase] = 0;
     o = gcref(o->gch.nextgc);
   }
 
@@ -248,7 +250,7 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
 #define DEF_SLOT(s)		udf[(s)] *= 3
 
   /* Scan through following bytecode and check for uses/defs. */
-  lj_assertJ(pc >= proto_bc(J->pt) && pc < proto_bc(J->pt) + J->pt->sizebc,
+  lj_assertJ(pc >= proto_bc(pt) && pc < proto_bc(pt) + pt->sizebc,
 	     "snapshot PC out of range");
   for (;;) {
     BCIns ins = *pc++;
@@ -319,7 +321,7 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
       break;
     default: break;
     }
-    lj_assertJ(pc >= proto_bc(J->pt) && pc < proto_bc(J->pt) + J->pt->sizebc,
+    lj_assertJ(pc >= proto_bc(pt) && pc < proto_bc(pt) + pt->sizebc,
 	       "use/def analysis PC out of range");
   }
 
@@ -327,6 +329,12 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
 #undef DEF_SLOT
 
   return 0;  /* unreachable */
+}
+
+static BCReg snap_usedef(jit_State *J, uint8_t *udf,
+			 const BCIns *pc, BCReg maxslot)
+{
+  return snap_usedef_frame(J, J->pt, J->L->base, udf, pc, maxslot);
 }
 
 /* Mark slots used by upvalues of child prototypes as used. */
@@ -384,6 +392,61 @@ void lj_snap_shrink(jit_State *J)
   maxslot += baseslot;
   minslot += baseslot;
   snap->nslots = (uint8_t)maxslot;
+#ifdef STARVEJIT
+  if (!J->loopref && J->framedepth > 0 && baseslot > 1 + LJ_FR2) {
+    uint8_t caller_dead[LJ_MAX_JSLOTS];
+    TValue *root_slot0 = J->L->base - baseslot;
+    TValue *lim = root_slot0 + LJ_FR2;
+    TValue *frame = J->L->base - 1;
+    memset(caller_dead, 0, baseslot);
+    while (frame > lim) {
+      const BCIns *retpc;
+      BCIns callins;
+      BCOp cop;
+      TValue *cframe, *cfbase;
+      GCfunc *cfn;
+      GCproto *cpt;
+      BCReg cbase, cbaseslot, cmin;
+      uint8_t cudf[SNAP_USEDEF_SLOTS];
+      if (!frame_islua(frame)) break;
+      retpc = frame_pc(frame);
+      callins = retpc[-1];
+      cop = bc_op(callins);
+      if (cop != BC_CALL && cop != BC_CALLM) break;
+      cframe = frame_prevl(frame);
+      cfbase = cframe + 1;
+      if (cfbase < root_slot0 + 1 + LJ_FR2) break;
+      cfn = frame_func(cframe);
+      if (!isluafunc(cfn)) break;
+      cpt = funcproto(cfn);
+      cbase = bc_a(callins);
+      cbaseslot = (BCReg)(cfbase - root_slot0);
+      if (cbaseslot + cbase > baseslot) break;
+      cmin = snap_usedef_frame(J, cpt, cfbase, cudf, retpc, cbase);
+      if (cmin < cbase) {
+        BCReg cs;
+        snap_useuv(cpt, cudf);
+        for (cs = cmin; cs < cbase; cs++) {
+          if (cudf[cs] != 0)
+            caller_dead[cbaseslot + cs] = 1;
+        }
+      }
+      frame = cframe;
+    }
+    for (n = m = 0; n < nent; n++) {  /* Remove unused slots from snapshot. */
+      BCReg s = snap_slot(map[n]);
+      if (s < baseslot) {
+        if ((map[n] & (SNAP_FRAME | SNAP_CONT)) ||
+            (LJ_FR2 && s + 1 < baseslot &&
+             (J->slot[s + 1] & (TREF_FRAME | TREF_CONT))) ||
+            !caller_dead[s])
+          map[m++] = map[n];
+      } else if (s < minslot || (s < maxslot && udf[s-baseslot] == 0)) {
+        map[m++] = map[n];  /* Only copy used slots. */
+      }
+    }
+  } else
+#endif
   for (n = m = 0; n < nent; n++) {  /* Remove unused slots from snapshot. */
     BCReg s = snap_slot(map[n]);
     if (s < minslot || (s < maxslot && udf[s-baseslot] == 0))

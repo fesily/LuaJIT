@@ -2125,6 +2125,468 @@ LUA_API int starvejit_table_nested_has_key(lua_State *L, int map_idx,
   return (val_tv && !tvisnil(val_tv)) ? 1 : 0;
 }
 
+/* Direct non-throwing userdata allocation with registry metatable ref.
+** Returns GCudata* (for SJ_DRET_UDATA) or NULL on invalid mt_ref / OOM.
+** NEVER reads curr_func(L), NEVER calls lj_gc_check / lj_err_mem (IR_CALLXS-safe).
+*/
+LUA_API void *starvejit_newuserdata_mt_nothrow(lua_State *L, size_t sz,
+                                               int mt_ref, void **payload_out)
+{
+  cTValue *mt_tv;
+  GCudata *ud;
+  if (LJ_UNLIKELY(!L || sz > LJ_MAX_UDATA))
+    return NULL;
+  mt_tv = lj_tab_getint(tabV(registry(L)), (int32_t)mt_ref);
+  if (LJ_UNLIKELY(!mt_tv || !tvistab(mt_tv)))
+    return NULL;
+  ud = lj_udata_new_nothrow(L, (MSize)sz, tabV(mt_tv), tabref(L->env));
+  if (LJ_UNLIKELY(ud == NULL))
+    return NULL;
+  if (payload_out)
+    *payload_out = uddata(ud);
+  return (void *)ud;
+}
+
+/* Allocate userdata with registry metatable ref, push on stack, return payload. */
+LUA_API void *starvejit_newuserdata_mt_push(lua_State *L, size_t sz, int mt_ref)
+{
+  cTValue *mt_tv;
+  GCtab *mt;
+  GCudata *ud;
+  if (LJ_UNLIKELY(!L || sz > LJ_MAX_UDATA))
+    return NULL;
+  lj_gc_check(L);
+  mt_tv = lj_tab_getint(tabV(registry(L)), (int32_t)mt_ref);
+  if (LJ_UNLIKELY(!mt_tv || !tvistab(mt_tv)))
+    return NULL;
+  mt = tabV(mt_tv);
+  ud = lj_udata_new(L, (MSize)sz, getcurrenv(L));
+  /* NOBARRIER: ud is freshly allocated white. */
+  setgcref(ud->metatable, obj2gco(mt));
+  setudataV(L, L->top, ud);
+  incr_top(L);
+  return uddata(ud);
+}
+
+static int sj_check_one_comp_no_field(cTValue *elem, GCstr *s_field,
+                                      GCstr *s_under, GCstr *mm_idx,
+                                      const void *class_idx_fn,
+                                      const void **mt_ptrs, uint8_t *mt_states,
+                                      uint32_t mt_mask)
+{
+  GCtab *comp, *mt;
+  cTValue *v;
+  if (!tvistab(elem))
+    return 0;
+  comp = tabV(elem);
+  v = lj_tab_getstr(comp, s_field);
+  if (v && !tvisnil(v))
+    return 0;
+  mt = tabref(comp->metatable);
+  if (mt != NULL) {
+    uint8_t st = 0u;
+    uint32_t slot = 0u;
+    int use_cache = (mt_ptrs != NULL && mt_states != NULL);
+    if (use_cache) {
+      slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) & mt_mask);
+      if (mt_ptrs[slot] == (const void *)mt && mt_states[slot] != 0u)
+        st = mt_states[slot];
+    }
+    if (st == 0u) {
+      cTValue *idx_tv = lj_tab_getstr(mt, mm_idx);
+      st = 3u;
+      if (!idx_tv || tvisnil(idx_tv)) {
+        st = 1u;
+      } else if (tvistab(idx_tv) && tabV(idx_tv) == mt) {
+        cTValue *mv = lj_tab_getstr(mt, s_field);
+        st = (!mv || tvisnil(mv)) ? 1u : 3u;
+      } else if (class_idx_fn != NULL && tvisfunc(idx_tv) &&
+                 (const void *)funcV(idx_tv) == class_idx_fn) {
+        cTValue *mv = lj_tab_getstr(mt, s_field);
+        st = (!mv || tvisnil(mv)) ? 2u : 3u;
+      }
+      if (use_cache) {
+        mt_ptrs[slot] = (const void *)mt;
+        mt_states[slot] = st;
+      }
+    }
+    if (st == 3u)
+      return 0;
+    if (st == 2u) {
+      cTValue *utv = lj_tab_getstr(comp, s_under);
+      if (utv && !tvisnil(utv)) {
+        GCtab *ut;
+        cTValue *uv;
+        if (!tvistab(utv))
+          return 0;
+        ut = tabV(utv);
+        if (tabref(ut->metatable) != NULL)
+          return 0;
+        uv = lj_tab_getstr(ut, s_field);
+        if (uv && !tvisnil(uv))
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+/* Direct GCtab* scan verifying inst.components has no field_name (with
+** caller-supplied per-metatable direct-mapped cache).
+** Returns: 1 = proven absent, 0 = present/indeterminate, -1 = fallback.
+*/
+LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
+                                                uint32_t guid,
+                                                const char *field_name,
+                                                size_t field_len,
+                                                const void *class_idx_fn,
+                                                const void **mt_ptrs,
+                                                uint8_t *mt_states,
+                                                uint32_t mt_mask)
+{
+  global_State *g;
+  cTValue *map_tv, *inst_tv, *comps_tv;
+  GCtab *inst, *comps;
+  GCstr *s_comps, *s_field, *s_under, *mm_idx;
+  uint32_t i, asize, hmask;
+
+  if (LJ_UNLIKELY(!L || !field_name))
+    return -1;
+  map_tv = index2adr(L, ents_idx);
+  if (!tvistab(map_tv))
+    return -1;
+  inst_tv = sj_tab_rawget_u32(L, tabV(map_tv), guid);
+  if (!inst_tv || !tvistab(inst_tv))
+    return -1;
+  inst = tabV(inst_tv);
+
+  s_comps = lj_str_new(L, "components", 10);
+  comps_tv = lj_tab_getstr(inst, s_comps);
+  if (!comps_tv || tvisnil(comps_tv))
+    return 1;
+  if (!tvistab(comps_tv))
+    return -1;
+  comps = tabV(comps_tv);
+  if (tabref(comps->metatable) != NULL)
+    return -1;
+
+  g = G(L);
+  s_field = lj_str_new(L, field_name, field_len);
+  s_under = lj_str_new(L, "_", 1);
+  mm_idx = mmname_str(g, MM_index);
+
+  asize = comps->asize;
+  if (asize > 0) {
+    const TValue *arr = tvref(comps->array);
+    for (i = 0; i < asize; i++) {
+      if (!tvisnil(&arr[i])) {
+        if (!sj_check_one_comp_no_field(&arr[i], s_field, s_under, mm_idx,
+                                        class_idx_fn, mt_ptrs, mt_states,
+                                        mt_mask))
+          return 0;
+      }
+    }
+  }
+  hmask = comps->hmask;
+  if (hmask > 0) {
+    const Node *node = noderef(comps->node);
+    for (i = 0; i <= hmask; i++) {
+      if (!tvisnil(&node[i].val)) {
+        if (!sj_check_one_comp_no_field(&node[i].val, s_field, s_under, mm_idx,
+                                        class_idx_fn, mt_ptrs, mt_states,
+                                        mt_mask))
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int sj_tab_is_completely_empty(const GCtab *t)
+{
+  uint32_t i, asize = t->asize, hmask = t->hmask;
+  if (asize > 0) {
+    const TValue *arr = tvref(t->array);
+    for (i = 0; i < asize; i++) {
+      if (!tvisnil(&arr[i]))
+        return 0;
+    }
+  }
+  if (hmask > 0) {
+    const Node *node = noderef(t->node);
+    for (i = 0; i <= hmask; i++) {
+      if (!tvisnil(&node[i].val))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+/* Direct GCtab* dirty-event filter across inst.event_listeners, sg, and brain.
+** Returns:
+**   -1 : invalid args or Ents[guid] is not a table
+**    0 : bailed (override / non-stock sg or brain / metatable -> skip_mask zeroed)
+**    1 : filter completed (skip_mask[i] = 1 iff event i proven no-op;
+**        for ev_count == 0, returns 1 iff proven safe to skip ALL events).
+*/
+LUA_API int starvejit_filter_dirty_events(lua_State *L, int ents_idx,
+                                          uint32_t guid, int sg_brain_ok,
+                                          const void *stock_sg_mt,
+                                          const void *stock_sg_islist_fn,
+                                          const void *stock_brain_push_fn,
+                                          const void **brain_mt_cache,
+                                          uint8_t *brain_mt_state,
+                                          uint32_t brain_mt_mask,
+                                          const char *const *ev_ptrs,
+                                          const uint32_t *ev_lens,
+                                          size_t ev_count,
+                                          uint8_t *skip_mask)
+{
+  global_State *g;
+  cTValue *map_tv, *inst_tv, *tv;
+  GCtab *inst;
+  GCtab *el = NULL, *cs_ev = NULL, *sg_ev = NULL, *br_ev = NULL;
+  GCstr *s_pe, *s_pe_int, *s_sg, *s_br, *s_el, *s_ev, *mm_idx;
+  size_t i;
+
+  if (ev_count > 0 && skip_mask)
+    memset(skip_mask, 0, ev_count);
+  if (LJ_UNLIKELY(!L || (ev_count > 0 && (!ev_ptrs || !skip_mask))))
+    return -1;
+  map_tv = index2adr(L, ents_idx);
+  if (!tvistab(map_tv))
+    return -1;
+  inst_tv = sj_tab_rawget_u32(L, tabV(map_tv), guid);
+  if (!inst_tv || !tvistab(inst_tv))
+    return -1;
+  inst = tabV(inst_tv);
+  g = G(L);
+
+  s_pe = lj_str_new(L, "PushEvent", 9);
+  tv = lj_tab_getstr(inst, s_pe);
+  if (tv && !tvisnil(tv))
+    return 0;
+
+  s_pe_int = lj_str_new(L, "PushEvent_Internal", 18);
+  tv = lj_tab_getstr(inst, s_pe_int);
+  if (tv && !tvisnil(tv))
+    return 0;
+
+  mm_idx = mmname_str(g, MM_index);
+  s_sg = lj_str_new(L, "sg", 2);
+  s_ev = lj_str_new(L, "events", 6);
+
+  /* 1. Validate inst.sg if truthy. */
+  tv = lj_tab_getstr(inst, s_sg);
+  if (tv && tvistruecond(tv)) {
+    GCtab *sg, *cs, *sgdef;
+    GCstr *s_islist, *s_cs;
+    cTValue *v;
+    int raw_nil, raw_stock;
+    if (!sg_brain_ok || !tvistab(tv))
+      return 0;
+    sg = tabV(tv);
+    v = lj_tab_getstr(sg, s_pe);
+    if (v && !tvisnil(v))
+      return 0;
+    s_islist = lj_str_new(L, "IsListeningForEvent", 19);
+    v = lj_tab_getstr(sg, s_islist);
+    raw_nil = (!v || tvisnil(v));
+    raw_stock = (!raw_nil && stock_sg_islist_fn != NULL && tvisfunc(v) &&
+                 (const void *)funcV(v) == stock_sg_islist_fn);
+    if (!raw_stock) {
+      GCtab *mt;
+      if (!raw_nil)
+        return 0;
+      mt = tabref(sg->metatable);
+      if (!mt)
+        return 0;
+      if (stock_sg_mt == NULL || (const void *)mt != stock_sg_mt) {
+        cTValue *idx_tv = lj_tab_getstr(mt, mm_idx);
+        cTValue *fn_tv;
+        if (!idx_tv || !tvistab(idx_tv) || tabV(idx_tv) != mt)
+          return 0;
+        fn_tv = lj_tab_getstr(mt, s_islist);
+        if (!fn_tv || !tvisfunc(fn_tv) || stock_sg_islist_fn == NULL ||
+            (const void *)funcV(fn_tv) != stock_sg_islist_fn)
+          return 0;
+      }
+    }
+    s_cs = lj_str_new(L, "currentstate", 12);
+    v = lj_tab_getstr(sg, s_cs);
+    if (!v || !tvistab(v))
+      return 0;
+    cs = tabV(v);
+    v = lj_tab_getstr(cs, s_ev);
+    if (!v || !tvistab(v) || tabref(tabV(v)->metatable) != NULL)
+      return 0;
+    cs_ev = tabV(v);
+
+    v = lj_tab_getstr(sg, s_sg);
+    if (!v || !tvistab(v))
+      return 0;
+    sgdef = tabV(v);
+    v = lj_tab_getstr(sgdef, s_ev);
+    if (!v || !tvistab(v) || tabref(tabV(v)->metatable) != NULL)
+      return 0;
+    sg_ev = tabV(v);
+  }
+
+  /* 2. Validate inst.brain if truthy. */
+  s_br = lj_str_new(L, "brain", 5);
+  tv = lj_tab_getstr(inst, s_br);
+  if (tv && tvistruecond(tv)) {
+    GCtab *br;
+    cTValue *v;
+    int raw_nil, raw_stock;
+    if (!sg_brain_ok || !tvistab(tv))
+      return 0;
+    br = tabV(tv);
+    v = lj_tab_getstr(br, s_pe);
+    raw_nil = (!v || tvisnil(v));
+    raw_stock = (!raw_nil && stock_brain_push_fn != NULL && tvisfunc(v) &&
+                 (const void *)funcV(v) == stock_brain_push_fn);
+    if (!raw_stock) {
+      GCtab *mt;
+      uint8_t st = 0u;
+      uint32_t slot = 0u;
+      int use_cache = (brain_mt_cache != NULL && brain_mt_state != NULL);
+      if (!raw_nil)
+        return 0;
+      mt = tabref(br->metatable);
+      if (!mt)
+        return 0;
+      if (use_cache) {
+        slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) &
+                          brain_mt_mask);
+        if (brain_mt_cache[slot] == (const void *)mt &&
+            brain_mt_state[slot] != 0u)
+          st = brain_mt_state[slot];
+      }
+      if (st == 0u) {
+        cTValue *idx_tv = lj_tab_getstr(mt, mm_idx);
+        cTValue *fn_tv = NULL;
+        int ok = 0;
+        if (idx_tv && tvistab(idx_tv) && tabV(idx_tv) == mt) {
+          fn_tv = lj_tab_getstr(mt, s_pe);
+          if (fn_tv && tvisfunc(fn_tv) && stock_brain_push_fn != NULL &&
+              (const void *)funcV(fn_tv) == stock_brain_push_fn)
+            ok = 1;
+        }
+        st = ok ? 1u : 2u;
+        if (use_cache) {
+          brain_mt_cache[slot] = (const void *)mt;
+          brain_mt_state[slot] = st;
+        }
+      }
+      if (st != 1u)
+        return 0;
+    }
+    v = lj_tab_getstr(br, s_ev);
+    if (!v || !tvistab(v) || tabref(tabV(v)->metatable) != NULL)
+      return 0;
+    br_ev = tabV(v);
+  }
+
+  /* 3. Extract inst.event_listeners (nil/false or plain table). */
+  s_el = lj_str_new(L, "event_listeners", 15);
+  tv = lj_tab_getstr(inst, s_el);
+  if (tv && tvistruecond(tv)) {
+    if (!tvistab(tv) || tabref(tabV(tv)->metatable) != NULL)
+      return 0;
+    el = tabV(tv);
+  }
+
+  /* Early all-events skip probe mode (ev_count == 0). */
+  if (ev_count == 0) {
+    if (cs_ev || sg_ev || br_ev)
+      return 0;
+    if (el != NULL && !sj_tab_is_completely_empty(el))
+      return 0;
+    return 1;
+  }
+
+  /* 4. Per-event exact listener check. */
+  for (i = 0; i < ev_count; i++) {
+    const char *ep = ev_ptrs[i];
+    GCstr *sev;
+    size_t elen;
+    cTValue *v;
+    if (!ep) {
+      skip_mask[i] = 0;
+      continue;
+    }
+    elen = ev_lens ? (size_t)ev_lens[i] : strlen(ep);
+    sev = lj_str_new(L, ep, elen);
+    if (el && (v = lj_tab_getstr(el, sev)) != NULL && tvistruecond(v))
+      continue;
+    if (cs_ev && (v = lj_tab_getstr(cs_ev, sev)) != NULL && !tvisnil(v))
+      continue;
+    if (sg_ev && (v = lj_tab_getstr(sg_ev, sev)) != NULL && !tvisnil(v))
+      continue;
+    if (br_ev && (v = lj_tab_getstr(br_ev, sev)) != NULL && tvistruecond(v))
+      continue;
+    skip_mask[i] = 1;
+  }
+  return 1;
+}
+
+/* Direct GCtab* dense 1-based uint16 array reader (IR_CALLXS-safe, no L needed).
+** Returns: 0..max_n on dense pure-numeric 1..N array (no key 0, no holes,
+**          no hash entries), or -1 on fallback/invalid/overflow.
+*/
+LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
+                                           uint16_t *out, int max_n)
+{
+  const GCtab *t = (const GCtab *)tab_ptr;
+  uint32_t asize, hmask, i, len = 0;
+  const TValue *arr;
+
+  if (LJ_UNLIKELY(!t || max_n < 0 || (max_n > 0 && !out)))
+    return -1;
+  hmask = t->hmask;
+  if (hmask > 0) {
+    const Node *node = noderef(t->node);
+    for (i = 0; i <= hmask; i++) {
+      if (!tvisnil(&node[i].val))
+        return -1;
+    }
+  }
+  asize = t->asize;
+  if (asize == 0)
+    return 0;
+  arr = tvref(t->array);
+  if (!tvisnil(&arr[0]))
+    return -1;
+  for (i = 1; i < asize; i++) {
+    const TValue *v = &arr[i];
+    if (tvisnil(v))
+      break;
+    if (!tvisnumber(v))
+      return -1;
+    if ((int)len >= max_n)
+      return -1;
+    out[len++] = tvisint(v) ? (uint16_t)intV(v) : (uint16_t)lj_num2int(numV(v));
+  }
+  for (; i < asize; i++) {
+    if (!tvisnil(&arr[i]))
+      return -1;  /* Sparse tail: fallback. */
+  }
+  return (int)len;
+}
+
+LUA_API int starvejit_read_dense_u16_array(lua_State *L, int idx,
+                                           uint16_t *out, int max_n)
+{
+  cTValue *tv;
+  if (LJ_UNLIKELY(!L))
+    return -1;
+  tv = index2adr(L, idx);
+  if (!tvistab(tv))
+    return -1;
+  return starvejit_read_dense_u16_table((void *)tabV(tv), out, max_n);
+}
+
 /* -- Host-registered direct-to-native C++ intrinsic table ---------------- */
 
 LJ_STATIC_ASSERT(SJ_DIRECT_MAX_NATIVE_ARGS == 4);
@@ -2197,7 +2659,9 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
   if (desc->nlua_args > SJ_DIRECT_MAX_NATIVE_ARGS ||
       desc->nnative_args > SJ_DIRECT_MAX_NATIVE_ARGS)
     return -1;
-  if (desc->ret_kind > SJ_DRET_NUM3)
+  if (desc->min_lua_args > desc->nlua_args)
+    return -1;
+  if (desc->ret_kind > SJ_DRET_UDATA)
     return -1;
 
   memset(&entry, 0, sizeof(entry));
@@ -2206,6 +2670,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
   entry.expected_uv0_lud = entry.match_uv0_lud ? desc->expected_uv0_lud : NULL;
   entry.native_fn = desc->native_fn;
   entry.nlua_args = desc->nlua_args;
+  entry.min_lua_args = desc->min_lua_args ? desc->min_lua_args : desc->nlua_args;
   entry.nnative_args = desc->nnative_args;
   entry.ret_kind = desc->ret_kind;
   entry.flags = desc->flags & (SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ);
@@ -2215,12 +2680,13 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     uint8_t kind = desc->arg_kinds[i];
     uint8_t pos = desc->arg_lua_pos[i];
     uint8_t lidx;
-    if (kind == SJ_DARG_NONE || kind > SJ_DARG_OUT3_PTR)
+    if (kind == SJ_DARG_NONE || kind > SJ_DARG_TAB_PTR)
       return -1;
     entry.arg_kinds[i] = kind;
-    if (kind == SJ_DARG_OUT3_PTR) {
+    if (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE) {
       entry.arg_lua_idx[i] = 0xff;
-      has_out3 = 1;
+      if (kind == SJ_DARG_OUT3_PTR)
+        has_out3 = 1;
       last_str_lua = 0xff;
       continue;
     }

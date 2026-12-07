@@ -336,6 +336,13 @@ const char *lj_debug_uvname(GCproto *pt, uint32_t idx)
 /* Get name and value of upvalue. */
 const char *lj_debug_uvnamev(cTValue *o, uint32_t idx, TValue **tvp, GCobj **op)
 {
+#ifdef STARVEJIT
+  if (tvisfunc(o) && iscfunc(funcV(o))) {
+    extern cTValue *sj_core_fast_unwrap_orig(cTValue *o);
+    cTValue *orig = sj_core_fast_unwrap_orig(o);
+    if (orig) o = orig;
+  }
+#endif
   if (tvisfunc(o)) {
     GCfunc *fn = funcV(o);
     if (isluafunc(fn)) {

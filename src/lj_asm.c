@@ -1951,7 +1951,13 @@ static void asm_ir(ASMState *as, IRIns *ir)
 #endif
     asm_call(as, ir);
     break;
-  case IR_CALLXS: asm_callx(as, ir); break;
+  case IR_CALLXS:
+#ifdef STARVEJIT
+    if (irt_type(ir->t) == IRT_UDATA)
+      as->gcsteps++;
+#endif
+    asm_callx(as, ir);
+    break;
   case IR_CARG: break;
 
   default:
@@ -2388,7 +2394,11 @@ static void asm_setup_regsp(ASMState *as)
 #endif
     /* fallthrough */
     /* C calls evict all scratch regs and return results in RID_RET. */
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+    case IR_SNEW: case IR_XSNEW: case IR_BUFPUT:
+#else
     case IR_SNEW: case IR_XSNEW: case IR_NEWREF: case IR_BUFPUT:
+#endif
       if (REGARG_NUMGPR < 3 && as->evenspill < 3)
 	as->evenspill = 3;  /* lj_str_new and lj_tab_newkey need 3 args. */
 #if LJ_TARGET_X86 && LJ_HASFFI
@@ -2404,25 +2414,50 @@ static void asm_setup_regsp(ASMState *as)
 #endif
       /* fallthrough */
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+    case IR_CNEWI: case IR_TOSTR:
+    case IR_BUFSTR:
+      ir->prev = REGSP_HINT(RID_RET);
+      if (inloop)
+	as->modset |= RSET_SCRATCH;
+      continue;
+    case IR_NEWREF:
+      ir->prev = REGSP_HINT(RID_RET);
+      if (inloop) {
+	if (irref_isk(ir->op2) && irt_isstr(IR(ir->op2)->t))
+	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
+	else
+	  as->modset |= RSET_SCRATCH;
+      }
+      continue;
     case IR_TNEW:
       ir->prev = REGSP_HINT(RID_RET);
       if (inloop) {
-	if (ir->op2 == 0 && ir->op1 <= LJ_MAX_COLOSIZE)
+	if (ir->op1 <= LJ_MAX_COLOSIZE && ir->op2 <= SJ_TNEW_FB_MAX_HBITS)
 	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX));
 	else
-	  as->modset = RSET_SCRATCH;
+	  as->modset |= RSET_SCRATCH;
       }
       continue;
-    case IR_TDUP: case IR_CNEWI: case IR_TOSTR:
-    case IR_BUFSTR:
+    case IR_TDUP:
+      ir->prev = REGSP_HINT(RID_RET);
+      if (inloop) {
+	const GCtab *kt = irref_isk(ir->op1) ? ir_ktab(IR(ir->op1)) : NULL;
+	if (kt && ((kt->asize <= LJ_MAX_COLOSIZE && kt->hmask == 0) ||
+		   (kt->asize == 0 && kt->hmask > 0 &&
+		    kt->hmask <= ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u))))
+	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
+	else
+	  as->modset |= RSET_SCRATCH;
+      }
+      continue;
 #else
     case IR_TNEW: case IR_TDUP: case IR_CNEWI: case IR_TOSTR:
     case IR_BUFSTR:
-#endif
       ir->prev = REGSP_HINT(RID_RET);
       if (inloop)
 	as->modset = RSET_SCRATCH;
       continue;
+#endif
     case IR_STRTO: case IR_OBAR:
       if (inloop)
 	as->modset = RSET_SCRATCH;
@@ -2549,9 +2584,18 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   }
 
   /* Ensure an initialized instruction beyond the last one for HIOP checks. */
-  /* This also allows one RENAME to be added without reallocating curfinal. */
+  /* Reserve spare slots for RENAMEs to avoid reallocating curfinal. */
   as->orignins = lj_ir_nextins(J);
   lj_ir_nop(&J->cur.ir[as->orignins]);
+#ifdef STARVEJIT
+  {
+    int spare;
+    for (spare = 1; spare < 8; spare++) {
+      IRRef sref = lj_ir_nextins(J);
+      lj_ir_nop(&J->cur.ir[sref]);
+    }
+  }
+#endif
 
   /* Setup initial state. Copy some fields to reduce indirections. */
   as->J = J;
@@ -2675,8 +2719,21 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
 
     if (J->curfinal->nins >= T->nins) {  /* IR didn't grow? */
       lj_assertA(J->curfinal->nk == T->nk, "unexpected IR constant growth");
+#ifdef STARVEJIT
+      {
+        IRRef nren = T->nins - as->orignins;
+        IRRef dst = J->curfinal->nins - nren;
+        IRRef r;
+        for (r = as->orignins; r < dst; r++)
+          lj_ir_nop(&J->curfinal->ir[r]);
+        if (nren > 0)
+          memcpy(J->curfinal->ir + dst, T->ir + as->orignins,
+                 nren * sizeof(IRIns));  /* Place RENAMEs flush at end for snap_rename*. */
+      }
+#else
       memcpy(J->curfinal->ir + as->orignins, T->ir + as->orignins,
 	     (T->nins - as->orignins) * sizeof(IRIns));  /* Copy RENAMEs. */
+#endif
       T->nins = J->curfinal->nins;
       /* Fill mcofs of any unprocessed snapshots. */
       as->curins = REF_FIRST;

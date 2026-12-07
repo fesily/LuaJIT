@@ -2293,6 +2293,25 @@ LJFOLDF(fload_tab_tdup_hmask)
   return NEXTFOLD;
 }
 
+LJFOLD(FLOAD TNEW IRFL_TAB_NODE)
+LJFOLDF(fload_tab_tnew_node)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && fleft->op2 == 0 &&
+      lj_opt_fwd_tptr(J, fins->op1))
+    return lj_ir_kkptr(J, &J2G(J)->nilnode);
+  return NEXTFOLD;
+}
+
+LJFOLD(FLOAD TDUP IRFL_TAB_NODE)
+LJFOLDF(fload_tab_tdup_node)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
+      ir_ktab(IR(fleft->op1))->hmask == 0 &&
+      lj_opt_fwd_tptr(J, fins->op1))
+    return lj_ir_kkptr(J, &J2G(J)->nilnode);
+  return NEXTFOLD;
+}
+
 LJFOLD(HREF any any)
 LJFOLD(FLOAD any IRFL_TAB_ARRAY)
 LJFOLD(FLOAD any IRFL_TAB_NODE)
@@ -2671,11 +2690,22 @@ TRef LJ_FASTCALL lj_opt_cse(jit_State *J)
     IRRef ref = J->chain[op];
     IRRef lim = fins->op1;
     if (fins->op2 > lim) lim = fins->op2;  /* Relies on lit < REF_BIAS. */
+#ifdef STARVEJIT
+    {
+      int steps = 64;
+      while (ref > lim && --steps >= 0) {
+        if (IR(ref)->op12 == op12)
+          return TREF(ref, irt_t(IR(ref)->t));  /* Common subexpression found. */
+        ref = IR(ref)->prev;
+      }
+    }
+#else
     while (ref > lim) {
       if (IR(ref)->op12 == op12)
 	return TREF(ref, irt_t(IR(ref)->t));  /* Common subexpression found. */
       ref = IR(ref)->prev;
     }
+#endif
   }
   /* Otherwise emit IR (inlined for speed). */
   {
