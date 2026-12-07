@@ -1371,10 +1371,11 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 #ifdef STARVEJIT
     /* P3a: Prevent a non-Lua root call (e.g. C++/pcall entry into recursive
     ** BehaviourNode:Stop) from poisoning a loop root's return exit with an
-    ** unconditional LJ_TRLINK_RETURN side trace! Abort so the next recursive
-    ** Lua-to-Lua return compiles IR_RETF -> direct jump back into the loop. */
+    ** unconditional LJ_TRLINK_RETURN side trace! Abort ONLY for protos that
+    ** have recorded self-recursion (SJ_PROTO_SELF_REC) so non-recursive loops
+    ** (e.g. FireDetector) never suffer spurious NYIRETL aborts. */
     if (J->parent != 0 && J->parent == J->cur.root && !frame_islua(frame) &&
-        J->retdepth == 0) {
+        J->retdepth == 0 && (J->pt->sj_flags & SJ_PROTO_SELF_REC)) {
       GCtrace *R = traceref(J, J->cur.root);
       if (R && J->pt == &gcref(R->startpt)->pt) {
         BCOp rop = bc_op(R->startins);
@@ -1384,27 +1385,10 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     }
     if (!frame_islua(frame) ||
         (J->parent == 0 && J->exitno == 0 &&
-         !bc_isret(bc_op(J->cur.startins)))) {
+         !bc_isret(bc_op(J->cur.startins))) ||
+        (J->parent != 0 &&
+         J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 700 : 1500))) {
       sj_stop_ret = 1;
-    } else if (J->parent != 0 &&
-               (J->retdepth >= 2 ||
-                J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 350 : 1500))) {
-      /* P4: Cap side-trace return cascades unless returning directly into
-      ** the root trace's own loop proto (keeps recursive tree walks linked!). */
-      int to_root_loop = 0;
-      if (J->cur.root) {
-        GCtrace *R = traceref(J, J->cur.root);
-        BCIns callins = *(frame_pc(frame) - 1);
-        BCReg cbase = bc_a(callins);
-        GCproto *rpt = funcproto(frame_func(frame - (cbase + 1 + LJ_FR2)));
-        if (R && rpt == &gcref(R->startpt)->pt) {
-          BCOp rop = bc_op(R->startins);
-          if (rop == BC_LOOP || rop == BC_FORL || rop == BC_ITERL || rop == BC_ITERN)
-            to_root_loop = 1;
-        }
-      }
-      if (!to_root_loop)
-        sj_stop_ret = 1;
     }
 #else
     if (!frame_islua(frame) ||
@@ -3002,6 +2986,10 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
     if (mref(frame_func(frame)->l.pc, void) == pc)
       count++;
   }
+#ifdef STARVEJIT
+  if (count > 0 && J->pt)
+    J->pt->sj_flags |= (uint8_t)SJ_PROTO_SELF_REC;
+#endif
   if (J->pc == J->startpc) {
     if (count + J->tailcalled > J->param[JIT_P_recunroll]) {
       J->pc++;
@@ -3905,8 +3893,8 @@ void lj_record_ins(jit_State *J)
     */
     if (J->parent != 0 && op == BC_CALL) {
       IRRef cut_lim = J2G(J)->sj_mjit_enabled
-        ? (IRRef)(J->retdepth > 0 ? 400 : 1100)
-        : (IRRef)(J->retdepth > 0 ? 400 : 1500);
+        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1100)
+        : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
       if (J->cur.nins >= REF_FIRST + cut_lim) {
         lj_record_stop(J, LJ_TRLINK_INTERP, 0);
         return;
@@ -3922,7 +3910,7 @@ void lj_record_ins(jit_State *J)
   case BC_CALLT:
 #ifdef STARVEJIT
     if (J->parent != 0 && op == BC_CALLT &&
-        J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 400 : 1500)) {
+        J->cur.nins >= REF_FIRST + (J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500)) {
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }

@@ -1513,10 +1513,8 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
       fb = &g->sj_tnew_fb[fb_slot - 1u];
       if (fb_gen == fb->gen) {
 	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
-	uint8_t vidx = (uint8_t)((t->sj_fb_voted & 0x07u) |
-				 (((t->sj_fb_voted >> 4) & 0x07u) << 3));
-	uint8_t voted_h = (uint8_t)(vidx % 10u);
-	uint8_t voted_a = (uint8_t)(vidx / 10u);
+	uint8_t voted_h = t->sj_fb_voted & 0x07u;
+	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x07u;
 	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 3u);
 	uint8_t a_thresh = (fb->tpl_state == 3u) ? 10u : (fb->asize_idx == 0u ? 1u : 5u);
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
@@ -1552,8 +1550,7 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	    }
 	  }
 	}
-	vidx = (uint8_t)(voted_h + voted_a * 10u);
-	t->sj_fb_voted = (uint8_t)(flags | (vidx & 0x07u) | ((vidx & 0x38u) << 1));
+	t->sj_fb_voted = (uint8_t)(flags | (voted_a << 4) | voted_h);
       } else {
 	t->sj_fb_slot = 0;
       }

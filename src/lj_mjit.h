@@ -20,7 +20,6 @@
 #define SJ_MJIT_F_FAILED	0x0002u
 #define SJ_MJIT_F_DISABLED	0x0004u
 #define SJ_MJIT_F_NO_COMPILE	(SJ_MJIT_F_COMPILED | SJ_MJIT_F_FAILED | SJ_MJIT_F_DISABLED)
-#define SJ_MJIT_F_T15_DIRECT	0x0008u	/* Small non-looping BC_JFUNCF: Tier-1.5 callers invoke direct! */
 #define SJ_MJIT_F_PROP_CHECKED	0x0010u	/* Checked for property-proxy metamethod pattern. */
 #define SJ_MJIT_F_PROP_INDEX	0x0020u	/* Generic property-proxy __index(t, k). */
 #define SJ_MJIT_F_PROP_NEWINDEX	0x0040u	/* Generic property-proxy __newindex(t, k, v). */

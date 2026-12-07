@@ -415,6 +415,7 @@ typedef struct GCproto {
 #ifdef STARVEJIT
 #define SJ_PROTO_HASARG		0x01	/* Vararg func has implicit local 'arg'. */
 #define SJ_PROTO_NEEDSARG	0x02	/* Populate implicit 'arg' table on entry. */
+#define SJ_PROTO_SELF_REC	0x04	/* Proto has recorded self-recursion. */
 #endif
 #define PROTO_FFI		0x04	/* Uses BC_KCDATA for FFI datatypes. */
 #define PROTO_NOJIT		0x08	/* JIT disabled for this function. */
@@ -764,7 +765,7 @@ typedef struct SJUdMtCache {
 #define SJ_TNEW_FB_SLOTS		16384u
 #define SJ_TNEW_FB_MASK			(SJ_TNEW_FB_SLOTS - 1u)
 #define SJ_SLAB_MAX_HBITS		6u	/* 64 nodes = 1536B (+64B GCtab = 1600B = SJ_SLAB_MAX_SIZE) */
-#define SJ_TNEW_FB_MAX_HBITS		9u	/* Presize up to 512 nodes (12KB; hbits 7..9 non-slab!) */
+#define SJ_TNEW_FB_MAX_HBITS		6u	/* Cap presize at 64 nodes (1600B colo); avoids 12KB bloat on sparse tick buckets */
 #define SJ_TNEW_FB_MAX_AIDX		4u	/* array levels {0, 2, 4, 8, 16} */
 
 #define SJ_PROTO_TPL_MAX		2048u
@@ -810,10 +811,9 @@ typedef struct SJTNewFB {
   uint8_t decay_cnt;	/* Allocation counter (decays votes every 64 allocs). */
   uint8_t tpl_state;	/* 0=idle, 1=probing1, 2=probing2, 3=ready, 4=disabled. */
   uint8_t alloc_cnt;	/* Saturating allocation counter for template learning. */
-  uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..9). */
-  uint8_t pad[5];
+  uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..6). */
 } SJTNewFB;
-LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 32);
+LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 24);
 #endif
 
 #if !defined(LUAJIT_USE_VALGRIND)

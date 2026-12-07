@@ -4135,8 +4135,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  jnz >2
   |  mov r8d, 1
   |2:					// r8 = tag
-  |  mov r10d, r9d
-  |  shl r10, 5				// sizeof(SJTNewFB) == 32
+  |  lea r10, [r9+r9*2]
+  |  shl r10, 3				// sizeof(SJTNewFB) == 24
   |  add r10, rax			// r10 = SJTNewFB *fb
   |  cmp r8, qword [r10+(int)offsetof(SJTNewFB, tag)]
   |  jne >8
