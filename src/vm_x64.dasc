@@ -3154,10 +3154,13 @@ static void build_subroutines(BuildCtx *ctx)
   |  add rdx, r8
   |  mov qword TAB:rax->sj_freetop_ofs, r8	// sj_freetop_ofs = nsz, sj_str_bloom = 0
   |5:
-  |  mov qword NODE:rcx->val, LJ_TNIL
-  |  mov qword NODE:rcx->key, LJ_TNIL
-  |  mov qword NODE:rcx->next, 0
-  |  add rcx, #NODE
+  |  mov qword [rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov qword [rcx+(int)offsetof(Node, key)], LJ_TNIL
+  |  mov qword [rcx+(int)offsetof(Node, next)], 0
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, key)], LJ_TNIL
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, next)], 0
+  |  add rcx, 2*#NODE
   |  cmp rcx, rdx
   |  jb <5
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
@@ -3250,10 +3253,13 @@ static void build_subroutines(BuildCtx *ctx)
   |  // Clear Node[0..hsize-1]
   |  mov rcx, r8
   |5:
-  |  mov qword NODE:rcx->val, LJ_TNIL
-  |  mov qword NODE:rcx->key, LJ_TNIL
-  |  mov qword NODE:rcx->next, 0
-  |  add rcx, #NODE
+  |  mov qword [rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov qword [rcx+(int)offsetof(Node, key)], LJ_TNIL
+  |  mov qword [rcx+(int)offsetof(Node, next)], 0
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, key)], LJ_TNIL
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, next)], 0
+  |  add rcx, 2*#NODE
   |  cmp rcx, rdx
   |  jb <5
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
@@ -4306,12 +4312,16 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov rcx, r8			// dst cursor
   |  lea rdx, [r8+r9]			// dst end
   |5:
-  |  mov qword NODE:rcx->val, LJ_TNIL
-  |  mov r11, NODE:rsi->key
-  |  mov NODE:rcx->key, r11
-  |  mov qword NODE:rcx->next, 0
-  |  add rsi, #NODE
-  |  add rcx, #NODE
+  |  mov qword [rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov r11, [rsi+(int)offsetof(Node, key)]
+  |  mov [rcx+(int)offsetof(Node, key)], r11
+  |  mov qword [rcx+(int)offsetof(Node, next)], 0
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  mov r11, [rsi+#NODE+(int)offsetof(Node, key)]
+  |  mov [rcx+#NODE+(int)offsetof(Node, key)], r11
+  |  mov qword [rcx+#NODE+(int)offsetof(Node, next)], 0
+  |  add rsi, 2*#NODE
+  |  add rcx, 2*#NODE
   |  cmp rcx, rdx
   |  jb <5
   |  pop rsi
@@ -4483,6 +4493,59 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop r8
   |2:
   |  mov qword [rcx+rax*8], LJ_TNIL
+  |  ret
+  |
+  |// Shared register-preserving fast stub for IRCALL_lj_tab_isempty (`if next(t) == nil`).
+  |// Input: rcx = GCtab *t. Output: eax = 1 (empty) or 0 (non-empty).
+  |// Zero pushes/pops! Clobbers ONLY rax, rcx, rdx, flags. Preserves ALL other GPRs & XMMs.
+  |->vm_tab_isempty_fast:
+  |  endbr
+  |  mov eax, TAB:rcx->asize
+  |  test eax, eax
+  |  jz >2
+  |  mov rdx, TAB:rcx->array
+  |  cmp qword [rdx+rax*8-8], LJ_TNIL
+  |  jne >9
+  |  cmp eax, 1
+  |  je >2
+  |  cmp qword [rdx+8], LJ_TNIL
+  |  jne >9
+  |  lea rdx, [rdx+rax*8]
+  |  neg rax
+  |1:
+  |  cmp qword [rdx+rax*8], LJ_TNIL
+  |  jne >9
+  |  add rax, 1
+  |  jnz <1
+  |2:
+  |  mov eax, TAB:rcx->hmask
+  |  test eax, eax
+  |  jz >8
+  |  mov rdx, TAB:rcx->node
+  |  lea rcx, [rax+rax*2]
+  |  shl rcx, 3
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  mov ecx, eax
+  |  shr ecx, 1
+  |  lea rcx, [rcx+rcx*2]
+  |  shl rcx, 3
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  lea rcx, [rax+rax*2]
+  |  shl rcx, 3
+  |  add rcx, rdx
+  |3:
+  |  cmp qword NODE:rcx->val, LJ_TNIL
+  |  jne >9
+  |  sub rcx, #NODE
+  |  cmp rcx, rdx
+  |  jae <3
+  |8:
+  |  mov eax, 1
+  |  ret
+  |9:
+  |  xor eax, eax
   |  ret
 #endif
   |.endif

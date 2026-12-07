@@ -3443,6 +3443,38 @@ static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir,
     ra_allocref(as, tabref, RID2RSET(RID_ECX));
   }
 }
+
+/* Shared register-preserving DynASM stub call for IRCALL_lj_tab_isempty.
+** Input: rcx = tab. Output: eax = 1/0. Clobbers ONLY RID_RET, RID_ECX, RID_EDX.
+*/
+static void asm_tab_isempty_stub(ASMState *as, IRIns *ir, IRRef tabref)
+{
+  IRIns *irtab = IR(tabref);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub isempty scratch regs not free");
+  checkmclim(as);
+  emit_call(as, lj_vm_tab_isempty_fast);
+  if (irref_isk(tabref)) {
+    emit_loada(as, RID_ECX, ir_kgc(irtab));
+  } else if (ra_hasreg(irtab->r)) {
+    ra_noweak(as, irtab->r);
+    emit_movrr(as, irtab, RID_ECX, irtab->r);
+  } else {
+    ra_allocref(as, tabref, RID2RSET(RID_ECX));
+  }
+}
 #endif
 
 /* -- GC handling --------------------------------------------------------- */

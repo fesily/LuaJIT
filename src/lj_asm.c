@@ -1163,6 +1163,7 @@ static void asm_tnew_stub(ASMState *as, IRIns *ir);
 static void asm_tdup_stub(ASMState *as, IRIns *ir);
 static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref);
 static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef posref, IRRef lenref);
+static void asm_tab_isempty_stub(ASMState *as, IRIns *ir, IRRef tabref);
 static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn);
 #endif
 
@@ -1504,6 +1505,10 @@ static void asm_call(ASMState *as, IRIns *ir)
   }
   if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift) {
     asm_tab_remove_shift_stub(as, ir, args[0], args[1], args[2]);
+    return;
+  }
+  if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_tab_isempty) {
+    asm_tab_isempty_stub(as, ir, args[0]);
     return;
   }
 #endif

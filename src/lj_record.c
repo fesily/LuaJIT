@@ -3119,10 +3119,10 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
     int is_poly_fn = (J->pt->flags >= PROTO_CLC_POLY) &&
                      (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
-    if (is_poly_fn && (tpl != NULL || hbits > 0 || asize > 0)) {
+    if (is_poly_fn) {
       /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184):
-      ** dispatch per-closure feedback/template instead of baking J->fn's
-      ** single template into the shared trace.
+      ** ALWAYS dispatch per-closure feedback/template instead of baking J->fn's
+      ** single size/template (or an unpresized TNEW(0,0)) into the shared trace.
       */
       return lj_ir_call(J, IRCALL_lj_tab_new_fb_jit,
                         getcurrf(J), lj_ir_kptr(J, (void *)(J->pc + 1)));

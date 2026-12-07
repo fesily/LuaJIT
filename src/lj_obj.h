@@ -751,7 +751,7 @@ typedef struct SJUdMtCache {
 
 #if LJ_GC64
 /* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (24B/slot, 192KB lazy). */
-#define SJ_TNEW_FB_SLOTS		8192u
+#define SJ_TNEW_FB_SLOTS		16384u
 #define SJ_TNEW_FB_MASK			(SJ_TNEW_FB_SLOTS - 1u)
 #define SJ_TNEW_FB_MAX_HBITS		6u	/* 64 nodes = 1536B = SJ_SLAB_MAX_SIZE */
 #define SJ_TNEW_FB_MAX_AIDX		4u	/* array levels {0, 2, 4, 8, 16} */

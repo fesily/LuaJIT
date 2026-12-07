@@ -2357,14 +2357,18 @@ static int trace_abort(jit_State *J)
   else if (J->parent != 0 && J->parent < J->sizetrace) {
     GCtrace *P = traceref(J, J->parent);
     if (P && J->exitno < P->nsnap) {
-      if (e == LJ_TRERR_TRACEOV) {
+      uint32_t lim = (uint32_t)(J->param[JIT_P_hotexit] + J->param[JIT_P_tryside]);
+      if (P->snap[J->exitno].count >= lim) {
+        /* Even the 0-instruction LJ_TRLINK_INTERP fallback aborted (e.g. NYICOAL
+        ** on parent snapshot registers): blacklist exit to stop 60-225x retries! */
+        P->snap[J->exitno].count = SNAPCOUNT_DONE;
+      } else if (e == LJ_TRERR_TRACEOV) {
 #if LJ_TARGET_X64 && LJ_GC64
         SJPIC *pic = sj_pic_find(P, J->exitno);
         if (pic && pic->stub != NULL) {
           /* Active PIC hub: jump straight to tryside threshold so the next miss
           ** installs an anti-poisoning INTERP entry for ONLY this failing class.
           */
-          uint32_t lim = (uint32_t)(J->param[JIT_P_hotexit] + J->param[JIT_P_tryside]);
           P->snap[J->exitno].count = (uint8_t)(lim < SNAPCOUNT_DONE ? lim : SNAPCOUNT_DONE);
         } else
 #endif
