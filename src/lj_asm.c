@@ -1161,7 +1161,8 @@ static void asm_snew(ASMState *as, IRIns *ir)
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
 static void asm_tnew_stub(ASMState *as, IRIns *ir);
 static void asm_tdup_stub(ASMState *as, IRIns *ir);
-static void asm_newref_str_stub(ASMState *as, IRIns *ir);
+static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref);
+static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn);
 #endif
 
 static void asm_tnew(ASMState *as, IRIns *ir)
@@ -1397,9 +1398,16 @@ static void asm_newref(ASMState *as, IRIns *ir)
   if (ir->r == RID_SINK)
     return;
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  if (irref_isk(ir->op2) && irt_isstr(IR(ir->op2)->t)) {
-    asm_newref_str_stub(as, ir);
-    return;
+  {
+    IRType kt = irt_type(IR(ir->op2)->t);
+    if (kt == IRT_STR) {
+      asm_newref_fast_stub(as, ir, lj_vm_newref_str_fast);
+      return;
+    }
+    if (kt == IRT_TAB || kt == IRT_UDATA || kt == IRT_FUNC) {
+      asm_newref_fast_stub(as, ir, lj_vm_newref_gc_fast);
+      return;
+    }
   }
 #endif
   asm_snap_prep(as);
@@ -1487,6 +1495,13 @@ static void asm_call(ASMState *as, IRIns *ir)
   IRRef args[CCI_NARGS_MAX];
   const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
   asm_collectargs(as, ir, ci, args);
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit &&
+      irref_isk(args[2])) {
+    asm_tnew_fb_stub(as, ir, args[1], args[2]);
+    return;
+  }
+#endif
   asm_setupresult(as, ir, ci);
   asm_gencall(as, ci, args);
 }

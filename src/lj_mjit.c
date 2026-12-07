@@ -416,6 +416,7 @@ static const BCIns *mjit_run_mm(lua_State *L, TValue *mm_base, int nargs, int nr
   }
   L->top = mm_base + nargs;
   lj_vm_call(L, mm_base, nres1);
+  setvmstate(G(L), INTERP);
   if (nres1 == 2) {
     TValue *res = L->top - 1;
     if (cond_out) {
@@ -1620,6 +1621,7 @@ static const BCIns *mjit_h_call(lua_State *L, TValue *base, uint32_t ra_nres1,
   if (nres1 == 0) {
     ptrdiff_t base_ofs = (char *)base - (char *)tvref(L->stack);
     lj_vm_call(L, new_base, 0);
+    setvmstate(g, INTERP);
     base = (TValue *)((char *)tvref(L->stack) + base_ofs);
     {
       TValue *dst = base + ra;
@@ -1630,6 +1632,7 @@ static const BCIns *mjit_h_call(lua_State *L, TValue *base, uint32_t ra_nres1,
     if (curr_topL(L) > L->top) L->top = curr_topL(L);
   } else {
     lj_vm_call(L, new_base, (int)nres1);
+    setvmstate(g, INTERP);
     L->top = curr_topL(L);
   }
   return g->sj_mjit_active ? NULL : pc_next;
@@ -2643,52 +2646,69 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_bt32_rr(c, X_R11, X_R10);
     j_pp_mt_bl = e_jcc_rel32(c, CC_B);		/* jc (CF=1) => might have __metatable! */
 
-    /* Self-indexing OOP class (or verified prop-proxy): bloom + hash probe on mt! */
+    /* Self-indexing OOP class (or verified prop-proxy): multi-hop bloom + hash probe on mt chain! */
     e_patch_here(c, j_selfidx);
-    e_mov32_rm(c, X_R10, X_R8, OFS_TAB_BLOOM);
-    e_bt32_rr(c, X_R10, X_RAX);
-    j_mt_bloom0 = e_jcc_rel32(c, CC_AE);
-
-    e_mov32_rm(c, X_R10, X_R8, OFS_TAB_HMASK);
-    e_and32_rr(c, X_R10, X_RAX);
-    e_mul3_reg(c, X_R10);
-    e_shl_ri(c, X_R10, 3);
-    e_add_rm(c, X_R10, X_R8, OFS_TAB_NODE);
+    e_mov_ri32(c, R_KBASE, 8);			/* Max 8 hops before C IDXLOOP fallback */
     {
-      uint32_t lp = (uint32_t)c->len;
-      e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
-      j_found_mt = e_jcc_rel32(c, CC_E);
-      e_mov_rm(c, X_R10, X_R10, OFS_NODE_NEXT);
-      e_test_rr(c, X_R10, X_R10);
-      { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      uint32_t lp_mt = (uint32_t)c->len;
+      uint32_t j_mt_end, j_mt_nomm, j_mt_depth;
+      e_mov32_rm(c, X_R10, X_R8, OFS_TAB_BLOOM);
+      e_bt32_rr(c, X_R10, X_RAX);
+      j_mt_bloom0 = e_jcc_rel32(c, CC_AE);
+
+      e_mov32_rm(c, X_R10, X_R8, OFS_TAB_HMASK);
+      e_and32_rr(c, X_R10, X_RAX);
+      e_mul3_reg(c, X_R10);
+      e_shl_ri(c, X_R10, 3);
+      e_add_rm(c, X_R10, X_R8, OFS_TAB_NODE);
+      {
+        uint32_t lp = (uint32_t)c->len;
+        e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
+        j_found_mt = e_jcc_rel32(c, CC_E);
+        e_mov_rm(c, X_R10, X_R10, OFS_NODE_NEXT);
+        e_test_rr(c, X_R10, X_R10);
+        { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      }
+      j_mt_miss = e_jmp_rel32(c);
+
+      e_patch_here(c, j_found_mt);
+      e_mov_rm(c, X_R10, X_R10, OFS_NODE_VAL);
+      e_cmp_ri(c, X_R10, -1);
+      j_mt_nil = e_jcc_rel32(c, CC_E);
+      e_mov32_rr(c, X_RAX, X_RDI);
+      e_and32_ri(c, X_RAX, 0xffu);
+      e_mov_mr_sib(c, R_BASE, X_RAX, 3, 0, X_R10);
+      e_pop(c, R_KBASE);
+      e_ret(c);
+
+      /* Walk parent class metatable chain (e.g. SubClass -> BehaviourNode -> nil)! */
+      e_patch_here(c, j_mt_bloom0);
+      e_patch_here(c, j_mt_miss);
+      e_patch_here(c, j_mt_nil);
+      e_mov_rm(c, X_R8, X_R8, OFS_TAB_MT);
+      e_test_rr(c, X_R8, X_R8);
+      j_mt_end = e_jcc_rel32(c, CC_E);
+      e_test8_mi(c, X_R8, OFS_TAB_NOMM, (uint8_t)(1u << MM_index));
+      j_mt_nomm = e_jcc_rel32(c, CC_NE);
+      e_test8_mi(c, X_R8, OFS_TAB_NOMM, (uint8_t)SJ_TAB_SELFIDX_BIT);
+      j_mt_parent = e_jcc_rel32(c, CC_E);
+      e_sub32_ri(c, R_KBASE, 1);
+      j_mt_depth = e_jcc_rel32(c, CC_E);
+      { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp_mt); }
+
+      e_patch_here(c, j_mt_end);
+      e_patch_here(c, j_mt_nomm);
+      e_patch_here(c, j_nomt);
+      e_patch_here(c, j_nomm);
+      e_mov32_rr(c, X_RAX, X_RDI);
+      e_and32_ri(c, X_RAX, 0xffu);
+      e_mov64_mi32_sib(c, R_BASE, X_RAX, 3, 0, -1);
+      e_pop(c, R_KBASE);
+      e_ret(c);
+
+      /* Slow path -> mjit_h_tgets(L, BASE, ra|(rb<<8)|(is_gget<<16), key, pc_next). */
+      e_patch_here(c, j_mt_depth);
     }
-    j_mt_miss = e_jmp_rel32(c);
-
-    e_patch_here(c, j_found_mt);
-    e_mov_rm(c, X_R10, X_R10, OFS_NODE_VAL);
-    e_cmp_ri(c, X_R10, -1);
-    j_mt_nil = e_jcc_rel32(c, CC_E);
-    e_mov32_rr(c, X_RAX, X_RDI);
-    e_and32_ri(c, X_RAX, 0xffu);
-    e_mov_mr_sib(c, R_BASE, X_RAX, 3, 0, X_R10);
-    e_pop(c, R_KBASE);
-    e_ret(c);
-
-    e_patch_here(c, j_mt_bloom0);
-    e_patch_here(c, j_mt_miss);
-    e_patch_here(c, j_mt_nil);
-    e_cmp64_mi32(c, X_R8, OFS_TAB_MT, 0);
-    j_mt_parent = e_jcc_rel32(c, CC_NE);
-
-    e_patch_here(c, j_nomt);
-    e_patch_here(c, j_nomm);
-    e_mov32_rr(c, X_RAX, X_RDI);
-    e_and32_ri(c, X_RAX, 0xffu);
-    e_mov64_mi32_sib(c, R_BASE, X_RAX, 3, 0, -1);
-    e_pop(c, R_KBASE);
-    e_ret(c);
-
-    /* Slow path -> mjit_h_tgets(L, BASE, ra|(rb<<8)|(is_gget<<16), key, pc_next). */
     e_patch_here(c, j_notab);
     e_patch_here(c, j_noprop);
     e_patch_here(c, j_pp_s1);
@@ -3031,18 +3051,66 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_pop(c, R_KBASE);
     e_ret(c);
 
-    /* String miss/nil: if no metatable, result is guaranteed nil! */
+    /* String miss/nil: walk multi-hop self-indexing OOP metatable chain in pure x64! */
     e_patch_here(c, j_bloom0);
     e_patch_here(c, j_miss);
     e_patch_here(c, j_val_nil);
-    e_cmp64_mi32(c, X_RCX, OFS_TAB_MT, 0);
-    j_has_mt = e_jcc_rel32(c, CC_NE);
-    e_mov32_rr(c, X_RAX, X_RDI);
-    e_shr32_ri(c, X_RAX, 8);
-    e_and32_ri(c, X_RAX, 0xffu);
-    e_mov64_mi32_sib(c, R_BASE, X_RAX, 3, 0, -1);
-    e_pop(c, R_KBASE);
-    e_ret(c);
+    e_mov_ri32(c, R_KBASE, 8);
+    {
+      uint32_t lp_mt = (uint32_t)c->len;
+      uint32_t j_mt_null, j_mt_nomm, j_mt_depth, j_mt_bl0, j_mt_hit, j_mt_miss, j_mt_nil;
+      e_mov_rm(c, X_RCX, X_RCX, OFS_TAB_MT);
+      e_test_rr(c, X_RCX, X_RCX);
+      j_mt_null = e_jcc_rel32(c, CC_E);
+      e_test8_mi(c, X_RCX, OFS_TAB_NOMM, (uint8_t)(1u << MM_index));
+      j_mt_nomm = e_jcc_rel32(c, CC_NE);
+      e_test8_mi(c, X_RCX, OFS_TAB_NOMM, (uint8_t)SJ_TAB_SELFIDX_BIT);
+      j_has_mt = e_jcc_rel32(c, CC_E);
+      e_sub32_ri(c, R_KBASE, 1);
+      j_mt_depth = e_jcc_rel32(c, CC_E);
+      e_mov32_rm(c, X_R10, X_RCX, OFS_TAB_BLOOM);
+      e_bt32_rr(c, X_R10, X_RAX);
+      j_mt_bl0 = e_jcc_rel32(c, CC_AE);
+      e_mov32_rm(c, X_R10, X_RCX, OFS_TAB_HMASK);
+      e_and32_rr(c, X_R10, X_RAX);
+      e_mul3_reg(c, X_R10);
+      e_shl_ri(c, X_R10, 3);
+      e_add_rm(c, X_R10, X_RCX, OFS_TAB_NODE);
+      {
+        uint32_t lp = (uint32_t)c->len;
+        e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
+        j_mt_hit = e_jcc_rel32(c, CC_E);
+        e_mov_rm(c, X_R10, X_R10, OFS_NODE_NEXT);
+        e_test_rr(c, X_R10, X_R10);
+        { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      }
+      j_mt_miss = e_jmp_rel32(c);
+      e_patch_here(c, j_mt_hit);
+      e_mov_rm(c, X_R8, X_R10, OFS_NODE_VAL);
+      e_cmp_ri(c, X_R8, -1);
+      j_mt_nil = e_jcc_rel32(c, CC_E);
+      e_mov32_rr(c, X_RAX, X_RDI);
+      e_shr32_ri(c, X_RAX, 8);
+      e_and32_ri(c, X_RAX, 0xffu);
+      e_mov_mr_sib(c, R_BASE, X_RAX, 3, 0, X_R8);
+      e_pop(c, R_KBASE);
+      e_ret(c);
+      e_patch_here(c, j_mt_bl0);
+      e_patch_here(c, j_mt_miss);
+      e_patch_here(c, j_mt_nil);
+      { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp_mt); }
+
+      e_patch_here(c, j_mt_null);
+      e_patch_here(c, j_mt_nomm);
+      e_mov32_rr(c, X_RAX, X_RDI);
+      e_shr32_ri(c, X_RAX, 8);
+      e_and32_ri(c, X_RAX, 0xffu);
+      e_mov64_mi32_sib(c, R_BASE, X_RAX, 3, 0, -1);
+      e_pop(c, R_KBASE);
+      e_ret(c);
+
+      e_patch_here(c, j_mt_depth);
+    }
 
     e_patch_here(c, j_s1);
     e_patch_here(c, j_not_str);

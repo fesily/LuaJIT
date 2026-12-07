@@ -1818,6 +1818,7 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
   TValue ktv;
   setstrV(L, &ktv, key);
   sj_check_invalidate_udmt(g, t);
+  sj_check_invalidate_prop_env(g, t, key);
   if (LJ_LIKELY(hmask != 0)) {
     Node *nodebase = noderef(t->node);
     Node *n = &nodebase[key->sid & hmask];
@@ -1962,6 +1963,190 @@ need_rehash:
       }
       n->key.u64 = ktv.u64;
       sj_tab_bloom_add(t, key);
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    }
+  }
+}
+
+/* Non-throwing slow path for JIT IR_NEWREF with GCtab/GCudata/GCfunc key.
+** Returns &slot->val on success, or NULL so JIT side-exits cleanly to interpreter.
+*/
+TValue * LJ_FASTCALL lj_tab_newkey_gc_slow(lua_State *L, GCtab *t, GCobj *key)
+{
+  LJ_STATIC_ASSERT(HASH_ROT1 == 14 && HASH_ROT2 == 5 && HASH_ROT3 == 13);
+  LJ_STATIC_ASSERT(sizeof(GCtab) == 64 && sizeof(Node) == 24);
+  global_State *g = G(L);
+  uint32_t hmask = t->hmask;
+  TValue ktv;
+  setgcV(L, &ktv, key, (uint32_t)~key->gch.gct);
+  sj_check_invalidate_udmt(g, t);
+  if (LJ_LIKELY(hmask != 0)) {
+    Node *nodebase = noderef(t->node);
+    Node *n = hashgcref(t, ktv.gcr);
+    if (tvisnil(&n->val)) {
+      n->key.u64 = ktv.u64;
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    } else {
+      Node *collide, *freenode = getfreetop(t, nodebase);
+      lj_assertL(freenode >= nodebase && freenode <= nodebase + hmask + 1,
+                 "bad freenode");
+      for (;;) {
+        if (freenode == nodebase)
+          goto need_rehash;
+        if (tvisnil(&(--freenode)->key))
+          break;
+      }
+      setfreetop(t, nodebase, freenode);
+      lj_assertL(freenode != &g->nilnode, "store to fallback hash");
+      collide = hashkey(t, &n->key);
+      if (collide != n) {
+        while (noderef(collide->next) != n)
+          collide = nextnode(collide);
+        setmref(collide->next, freenode);
+        freenode->val = n->val;
+        freenode->key = n->key;
+        freenode->next = n->next;
+        setmref(n->next, NULL);
+        setnilV(&n->val);
+        while (nextnode(freenode)) {
+          Node *nn = nextnode(freenode);
+          if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
+            freenode->next = nn->next;
+            nn->next = n->next;
+            setmref(n->next, nn);
+            while ((nn = nextnode(freenode))) {
+              if (!tvisnil(&nn->val)) {
+                Node *mn = hashkey(t, &nn->key);
+                if (mn != freenode && mn != nn) {
+                  freenode->next = nn->next;
+                  nn->next = mn->next;
+                  setmref(mn->next, nn);
+                } else {
+                  freenode = nn;
+                }
+              } else {
+                freenode = nn;
+              }
+            }
+            break;
+          } else {
+            freenode = nn;
+          }
+        }
+      } else {
+        setmrefr(freenode->next, n->next);
+        setmref(n->next, freenode);
+        n = freenode;
+      }
+      n->key.u64 = ktv.u64;
+      lj_gc_objbarriert(L, t, key);
+      lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+      return &n->val;
+    }
+  }
+need_rehash:
+  {
+    uint32_t bins[LJ_MAX_ABITS];
+    uint32_t total, asize, na, i, hbits, hsize;
+    GCSize nsz;
+    Node *newnode, *oldnode;
+    uint32_t oldhmask;
+    for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
+    asize = countarray(t, bins);
+    total = 1 + asize;
+    total += counthash(t, bins, &asize);
+    na = bestasize(bins, &asize);
+    total -= na;
+    hbits = hsize2hbits(total);
+    if (asize != t->asize || hbits == 0 || hbits > SJ_TNEW_FB_MAX_HBITS)
+      return NULL;
+    hsize = 1u << hbits;
+    nsz = (GCSize)hsize * (GCSize)sizeof(Node);
+    newnode = (Node *)sj_slab_alloc_nothrow(g, nsz);
+    if (LJ_UNLIKELY(newnode == NULL))
+      return NULL;
+    sj_tab_rehash_vote(L, t, asize, hbits);
+    oldnode = noderef(t->node);
+    oldhmask = t->hmask;
+    {
+      int old_colo_hash = (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH));
+      g->gc.total += nsz;
+      setmref(t->node, newnode);
+      t->hmask = hsize - 1u;
+      setfreetop(t, newnode, &newnode[hsize]);
+      t->sj_str_bloom = 0;
+      if (old_colo_hash)
+        t->colo = (int8_t)(t->colo | (int8_t)0x80);
+      clearhpart(t);
+      t->nomm = 0;
+      if (oldhmask > 0) {
+        for (i = oldhmask + 1u; i-- > 0; ) {
+          Node *on = &oldnode[i];
+          if (!tvisnil(&on->val)) {
+            int ok = tab_rehash_insert_any(t, &on->key, &on->val);
+            lj_assertL(ok, "slab rehash insert failed");
+            UNUSED(ok);
+          }
+        }
+        if (!old_colo_hash)
+          lj_mem_freevec(g, oldnode, oldhmask + 1u, Node);
+      }
+    }
+    sj_prof_on_alloc(L, (size_t)nsz, SJ_PROF_ALLOC_TAB_DATA);
+    {
+      Node *n = hashgcref(t, ktv.gcr);
+      if (!tvisnil(&n->val)) {
+        Node *collide, *freenode = getfreetop(t, newnode);
+        do {
+          lj_assertL(freenode != newnode, "freshly rehashed table full");
+        } while (!tvisnil(&(--freenode)->key));
+        setfreetop(t, newnode, freenode);
+        collide = hashkey(t, &n->key);
+        if (collide != n) {
+          while (noderef(collide->next) != n)
+            collide = nextnode(collide);
+          setmref(collide->next, freenode);
+          freenode->val = n->val;
+          freenode->key = n->key;
+          freenode->next = n->next;
+          setmref(n->next, NULL);
+          setnilV(&n->val);
+          while (nextnode(freenode)) {
+            Node *nn = nextnode(freenode);
+            if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
+              freenode->next = nn->next;
+              nn->next = n->next;
+              setmref(n->next, nn);
+              while ((nn = nextnode(freenode))) {
+                if (!tvisnil(&nn->val)) {
+                  Node *mn = hashkey(t, &nn->key);
+                  if (mn != freenode && mn != nn) {
+                    freenode->next = nn->next;
+                    nn->next = mn->next;
+                    setmref(mn->next, nn);
+                  } else {
+                    freenode = nn;
+                  }
+                } else {
+                  freenode = nn;
+                }
+              }
+              break;
+            } else {
+              freenode = nn;
+            }
+          }
+        } else {
+          setmrefr(freenode->next, n->next);
+          setmref(n->next, freenode);
+          n = freenode;
+        }
+      }
+      n->key.u64 = ktv.u64;
       lj_gc_objbarriert(L, t, key);
       lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
       return &n->val;

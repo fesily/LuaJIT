@@ -667,14 +667,32 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
       if (bc_j(*pc) != -1 && !innerloopleft(J, pc))
 	lj_trace_err(J, LJ_TRERR_LINNER);  /* Root trace hit an inner loop. */
       if ((ev != LOOPEV_ENTERLO &&
-	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0)
+	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0) {
+#ifdef STARVEJIT
+	if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+	  J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+	  J->pt->sj_mjit_t2_cnt = 0;
+	  J->pt->sj_mjit_t2_tries = 0;
+	}
+#endif
 	lj_trace_err(J, LJ_TRERR_LUNROLL);  /* Limit loop unrolling. */
+      }
       J->loopref = J->cur.nins;
     }
   } else if (ev != LOOPEV_LEAVE) {  /* Side trace enters an inner loop. */
     J->loopref = J->cur.nins;
-    if (--J->loopunroll < 0)
+    if (--J->loopunroll < 0) {
+#ifdef STARVEJIT
+      if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	  !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+	J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+	J->pt->sj_mjit_t2_cnt = 0;
+	J->pt->sj_mjit_t2_tries = 0;
+      }
+#endif
       lj_trace_err(J, LJ_TRERR_LUNROLL);  /* Limit loop unrolling. */
+    }
   }  /* Side trace continues across a loop that's left or not entered. */
 }
 
@@ -2929,7 +2947,11 @@ static void rec_func_jit(jit_State *J, TraceNo lnk)
   GCtrace *T;
   rec_func_setup(J);
   T = traceref(J, lnk);
-  if (T->linktype == LJ_TRLINK_RETURN) {  /* Trace returns to interpreter? */
+  if (T->linktype == LJ_TRLINK_RETURN
+#ifdef STARVEJIT
+      && !(J->pt && (J->pt->sj_mjit_flags & SJ_MJIT_F_BRIDGE_ME))
+#endif
+     ) {  /* Trace returns to interpreter? */
     check_call_unroll(J, lnk);
     /* Temporarily unpatch JFUNC* to continue recording across function. */
     J->patchins = *J->pc;
@@ -3723,12 +3745,16 @@ void lj_record_ins(jit_State *J)
   case BC_CALL:
 #ifdef STARVEJIT
     /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV.
-    ** Up-returned side traces (retdepth > 0) at framedepth == 0 cut earlier at 700 IR.
+    ** When Tier-1.5 is enabled, cut tighter (500/800 IR) to preserve L1i/L2 cache.
     */
-    if (J->parent != 0 && op == BC_CALL &&
-        J->cur.nins >= REF_FIRST + (J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500)) {
-      lj_record_stop(J, LJ_TRLINK_INTERP, 0);
-      return;
+    if (J->parent != 0 && op == BC_CALL) {
+      IRRef cut_lim = J2G(J)->sj_mjit_enabled
+        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 500 : 800)
+        : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
+      if (J->cur.nins >= REF_FIRST + cut_lim) {
+        lj_record_stop(J, LJ_TRLINK_INTERP, 0);
+        return;
+      }
     }
 #endif
     lj_record_call(J, ra, (ptrdiff_t)rc-1);
@@ -3978,10 +4004,11 @@ void lj_record_ins(jit_State *J)
   {
     IRRef maxrec = (IRRef)J->param[JIT_P_maxrecord];
 #ifdef STARVEJIT
-    /* Cap trace recording length when Tier-1.5 is active so monster traces
-    ** cannot bloat L1i/L2 cache (root <= 2200 IR, side <= 1200 IR). */
-    if (J2G(J)->sj_mjit_active) {
-      IRRef lim = (J->parent != 0) ? 1200 : 2200;
+    /* Cap trace recording length when Tier-1.5 is enabled (NOTE: check sj_mjit_enabled,
+    ** NOT sj_mjit_active, because DISPMODE_REC clears sj_mjit_active during recording!).
+    ** Keeps root <= 1650 IR and side <= 950 IR for tight L1i/L2 cache footprint. */
+    if (J2G(J)->sj_mjit_enabled) {
+      IRRef lim = (J->parent != 0) ? 950 : 1650;
       if (maxrec > lim) maxrec = lim;
     } else if (J->parent != 0 && maxrec > 2000) {
       maxrec = 2000;

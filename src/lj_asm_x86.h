@@ -3246,13 +3246,51 @@ static void asm_tdup_stub(ASMState *as, IRIns *ir)
   }
 }
 
-/* Shared register-preserving DynASM stub call for IR_NEWREF with const string key.
-** Clobbers ONLY RID_RET (rax), RID_ECX (rcx), RID_EDX (rdx); preserves ALL XMMs.
+/* Shared register-preserving DynASM stub call for polymorphic TNEW(0,0)
+** feedback (IRCALL_lj_tab_new_fb_jit, e.g. class.lua:182/:184).
+** Clobbers ONLY RID_RET, RID_ECX, RID_EDX; preserves ALL XMMs & other GPRs.
 */
-static void asm_newref_str_stub(ASMState *as, IRIns *ir)
+static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref)
 {
-  GCstr *kstr = ir_kstr(IR(ir->op2));
+  IRIns *irfn = IR(fnref);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  asm_snap_prep(as);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub TNEW_FB scratch regs not free");
+  checkmclim(as);
+  asm_guardcc(as, CC_E);
+  emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
+  emit_call(as, lj_vm_tnew_fb_fast);
+  emit_loada(as, RID_EDX, ir_kptr(IR(pcref)));
+  if (irref_isk(fnref)) {
+    emit_loada(as, RID_ECX, ir_kgc(irfn));
+  } else if (ra_hasreg(irfn->r)) {
+    ra_noweak(as, irfn->r);
+    emit_movrr(as, irfn, RID_ECX, irfn->r);
+  } else {
+    ra_allocref(as, fnref, RID2RSET(RID_ECX));
+  }
+}
+
+/* Shared register-preserving DynASM stub call for IR_NEWREF with const or
+** dynamic string key (lj_vm_newref_str_fast) or GCtab/GCudata/GCfunc key
+** (lj_vm_newref_gc_fast). Clobbers ONLY RID_RET, RID_ECX, RID_EDX; preserves ALL XMMs.
+*/
+static void asm_newref_fast_stub(ASMState *as, IRIns *ir, ASMFunction stub_fn)
+{
   IRIns *irtab = IR(ir->op1);
+  IRIns *irkey = IR(ir->op2);
   RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
   asm_snap_prep(as);
   as->invmcp = as->flagmcp = NULL;
@@ -3271,8 +3309,18 @@ static void asm_newref_str_stub(ASMState *as, IRIns *ir)
   checkmclim(as);
   asm_guardcc(as, CC_E);
   emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
-  emit_call(as, lj_vm_newref_str_fast);
-  emit_loada(as, RID_EDX, kstr);
+  emit_call(as, stub_fn);
+  /* Emitted backwards: load RID_EDX (key) first (= runs 2nd), then RID_ECX (tab) (= runs 1st). */
+  if (ir->op1 == ir->op2) {
+    emit_movrr(as, irtab, RID_EDX, RID_ECX);
+  } else if (irref_isk(ir->op2)) {
+    emit_loada(as, RID_EDX, ir_kgc(irkey));
+  } else if (ra_hasreg(irkey->r)) {
+    ra_noweak(as, irkey->r);
+    emit_movrr(as, irkey, RID_EDX, irkey->r);
+  } else {
+    ra_allocref(as, ir->op2, RID2RSET(RID_EDX));
+  }
   if (irref_isk(ir->op1)) {
     emit_loada(as, RID_ECX, ir_kgc(irtab));
   } else if (ra_hasreg(irtab->r)) {
