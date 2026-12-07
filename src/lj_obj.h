@@ -306,7 +306,12 @@ typedef uint32_t StrID;		/* String ID. */
 typedef struct GCstr {
   GCHeader;
   uint8_t reserved;	/* Used by lexer for fast lookup of reserved words. */
-  uint8_t hashalg;	/* Hash algorithm. */
+  uint8_t hashalg;	/* Hash algorithm (bit 0) + SJ_STR_IN_MT (bit 7). */
+#ifdef STARVEJIT
+/* Bit 7 of GCstr.hashalg marks strings ever present in any SJ_TAB_EVER_MT table
+** (metatable or __index target). Bit 0 remains the string hash algorithm selector. */
+#define SJ_STR_IN_MT		0x80u
+#endif
   StrID sid;		/* Interned string ID. */
   StrHash hash;		/* Hash of string. */
   MSize len;		/* Size of string. */
@@ -570,14 +575,17 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #define SJ_TAB_PROP_PROXY_BIT	0x40u
 #define SJ_TAB_NOMM_INIT	((uint8_t)~(SJ_TAB_SELFIDX_BIT | SJ_TAB_PROP_PROXY_BIT))
 #if LJ_GC64
-/* Free bits in GCtab.sj_fb_voted (votes use bits 0..2 and 4..6 only):
+/* Free bits in GCtab.sj_fb_voted (votes use bits 0..2 for hash and 4..5 for arr):
 **   bit 7 (0x80): SJ_TAB_NOMETA_INDEX — t->metatable (mt2) has no __index.
+**   bit 6 (0x40): SJ_TAB_EVER_MT      — t was ever installed as a metatable / __index
+**                                       table; string inserts set SJ_STR_IN_MT on key.
 **   bit 3 (0x08): SJ_TAB_IS_MT2       — t is cached as an mt2; any write sets
 **                                       g->sj_mt2_index_epoch = 1.
 */
 #define SJ_TAB_IS_MT2		0x08u
+#define SJ_TAB_EVER_MT		0x40u
 #define SJ_TAB_NOMETA_INDEX	0x80u
-#define SJ_TAB_FB_VOTED_FLAGS	(SJ_TAB_IS_MT2 | SJ_TAB_NOMETA_INDEX)
+#define SJ_TAB_FB_VOTED_FLAGS	(SJ_TAB_IS_MT2 | SJ_TAB_EVER_MT | SJ_TAB_NOMETA_INDEX)
 #endif
 #else
 #define SJ_TAB_NOMM_INIT	((uint8_t)~0u)

@@ -713,6 +713,87 @@ poly_exit:
   return 1;
 }
 
+#if LJ_GC64 && LJ_TARGET_X64 && !LJ_ABI_WIN
+/* Cold post-call handler for lj_vm_jit_ccall_c (stack growth, unexpected
+** re-entry/vmstate/jit_base mutation, forced exit, or polymorphic result). */
+int32_t sj_jit_ccall_post_slow(lua_State *L, uint32_t meta, uint32_t type_sig,
+                               int32_t nres, TValue *c_base, TValue *saved_top)
+{
+  global_State *g = G(L);
+  GCfunc *fn = g->sj_active_ccall_fn;
+  TValue *res_top = L->top;
+  TValue *src, *dst;
+  uint32_t nwant = (meta >> 4) & 0xfu;
+  uint32_t is_multres = (meta >> 16) & 1u;
+  uint32_t i, copy_n;
+  ptrdiff_t avail;
+  uint8_t my_force_exit = 0;
+
+  UNUSED(type_sig);
+  if (g->sj_ccall_depth > 0) {
+    TValue *saved_stack = g->sj_saved_stack;
+    TValue *saved_base = g->sj_saved_base;
+    TValue *jit_base = g->sj_saved_jit_base;
+    TValue *cur_stack = tvref(L->stack);
+    uint8_t grew = 0;
+    if (cur_stack != saved_stack) {
+      ptrdiff_t delta = (char *)cur_stack - (char *)saved_stack;
+      c_base = (TValue *)((char *)c_base + delta);
+      saved_base = (TValue *)((char *)saved_base + delta);
+      saved_top = (TValue *)((char *)saved_top + delta);
+      jit_base = (TValue *)((char *)jit_base + delta);
+      sj_ccall_blacklist(L, fn);
+      grew = 1;
+    }
+    if (tvref(g->jit_base) != jit_base) {
+      setmref(g->jit_base, jit_base);
+      sj_ccall_blacklist(L, fn);
+      grew = 1;
+    }
+    my_force_exit = sj_ccall_frame_pop(g, grew);
+    L->base = saved_base;
+  }
+  L->top = saved_top;
+
+  avail = res_top - c_base;
+  if (nres < 0) nres = 0;
+  if ((ptrdiff_t)nres > avail) nres = (int32_t)avail;
+  src = res_top - nres;
+
+  copy_n = is_multres ? (uint32_t)nres : nwant;
+  if (LJ_LIKELY(copy_n <= SJ_CCALL_MAXRES)) {
+    dst = g->sj_ccall_poly;
+  } else {
+    if (copy_n > g->sj_ccall_poly_ext_cap) {
+      uint32_t ncap = g->sj_ccall_poly_ext_cap ? g->sj_ccall_poly_ext_cap : 16u;
+      while (ncap < copy_n) ncap <<= 1;
+      g->sj_ccall_poly_ext = (TValue *)lj_mem_realloc(
+        L, g->sj_ccall_poly_ext,
+        (GCSize)g->sj_ccall_poly_ext_cap * sizeof(TValue),
+        (GCSize)ncap * sizeof(TValue));
+      g->sj_ccall_poly_ext_cap = ncap;
+    }
+    dst = g->sj_ccall_poly_ext;
+  }
+  for (i = 0; i < copy_n; i++) {
+    if ((int32_t)i < nres)
+      copyTV(L, &dst[i], &src[i]);
+    else
+      setnilV(&dst[i]);
+  }
+  if (!my_force_exit && fn && iscfunc(fn)) {
+    SJCCallEntry *e = sj_ccall_lookup(L2J(L), fn, 1);
+    if (e && ++e->poly_exits >= 16)
+      e->flags |= SJ_CCALL_BLACKLIST;
+  }
+  g->sj_ccall_poly_nwant = copy_n;
+  g->sj_ccall_poly_cbase = (uint8_t)((meta >> 8) & 0xffu);
+  g->sj_ccall_poly_multres = (uint8_t)is_multres;
+  g->sj_ccall_poly_flag = 1;
+  return 1;
+}
+#endif
+
 /* -- Host-registered direct-to-native C++ intrinsic recorder ------------- */
 
 /* Zero-allocation registry lookup for userdata metatable by C string key. */
@@ -1538,6 +1619,18 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
     ix.tab = tr;
     copyTV(J->L, &ix.tabv, &rd->argv[0]);
     lj_record_mm_lookup(J, &ix, MM_metatable); /* Guard for no __metatable. */
+#if defined(STARVEJIT) && LJ_GC64
+    if (tref_istab(mt)) {
+      GCtab *mtab = tabV(&rd->argv[1]);
+      if (!(mtab->sj_fb_voted & SJ_TAB_EVER_MT))
+        sj_tab_mark_ever_mt(J2G(J), mtab);
+      if (!tref_isk(mt) && (mtab->sj_fb_voted & SJ_TAB_EVER_MT)) {
+        TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_SJFLAGS);
+        TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
+        emitir(IRTGI(IR_NE), mbit, lj_ir_kint(J, 0));
+      }
+    }
+#endif
     fref = emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_META);
     mtref = tref_isnil(mt) ? lj_ir_knull(J, IRT_TAB) : mt;
     emitir(IRT(IR_FSTORE, IRT_TAB), fref, mtref);

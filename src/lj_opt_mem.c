@@ -122,6 +122,18 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
     { IRRef tref = ta; ta = tb; tb = tref; }
 #endif
   } else if (!newa) {
+#ifdef STARVEJIT
+    /* P4: Guarded disjoint-table disambiguation — if IR_NE(ta, tb) was emitted
+    ** earlier in this SSA trace (or hoisted before LOOP), ta and tb cannot alias! */
+    IRRef ref = J->chain[IR_NE];
+    int lim = 16;
+    while (ref && --lim >= 0) {
+      IRIns *ne = IR(ref);
+      if ((ne->op1 == ta && ne->op2 == tb) || (ne->op1 == tb && ne->op2 == ta))
+        return ALIAS_NO;
+      ref = ne->prev;
+    }
+#endif
     return ALIAS_MAY;  /* Anything else: we just don't know. */
   }
 #ifdef STARVEJIT
@@ -898,6 +910,23 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
     lim = sj_last_uv_barrier(J, lim);
   else
     lim = sj_last_ccall(J, lim);
+  if (fid == IRFL_STR_HASHALG) {
+    /* Any C call or string-key IR_NEWREF may insert into an SJ_TAB_EVER_MT table
+    ** and flip SJ_STR_IN_MT from 0 to 1! Otherwise 100% CSE'd & LICM-hoisted. */
+    if (J->chain[IR_CALLS] > lim) lim = J->chain[IR_CALLS];
+    if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
+    if (J->chain[IR_NEWREF] > lim) {
+      IRRef nref = J->chain[IR_NEWREF];
+      while (nref > lim) {
+        IRIns *nr = IR(nref);
+        if (irt_isstr(IR(nr->op2)->t)) {
+          lim = nref;
+          break;
+        }
+        nref = nr->prev;
+      }
+    }
+  }
   if (fid == IRFL_TAB_NOMM && J->sj_last_tab_clear_ref > lim) {
     IRRef cref = J->sj_last_tab_clear_ref;
     while (cref > lim) {

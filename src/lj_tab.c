@@ -1514,7 +1514,7 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
       if (fb_gen == fb->gen) {
 	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
 	uint8_t voted_h = t->sj_fb_voted & 0x07u;
-	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x07u;
+	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x03u;
 	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 3u);
 	uint8_t a_thresh = (fb->tpl_state == 3u) ? 10u : (fb->asize_idx == 0u ? 1u : 5u);
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
@@ -1538,8 +1538,9 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	}
 	if (fb->asize_idx < SJ_TNEW_FB_MAX_AIDX &&
 	    asize > sj_tnew_asizes[fb->asize_idx] &&
-	    voted_a <= fb->asize_idx) {
-	  voted_a = (uint8_t)(fb->asize_idx + 1u);
+	    (fb->asize_idx < 3u ? (voted_a <= fb->asize_idx) : (t->asize <= 8u))) {
+	  if (fb->asize_idx < 3u)
+	    voted_a = (uint8_t)(fb->asize_idx + 1u);
 	  if (++fb->a_votes >= a_thresh) {
 	    fb->asize_idx++;
 	    fb->a_votes = 0;
@@ -1550,12 +1551,48 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	    }
 	  }
 	}
-	t->sj_fb_voted = (uint8_t)(flags | (voted_a << 4) | voted_h);
+	t->sj_fb_voted = (uint8_t)(flags | ((voted_a & 0x03u) << 4) | (voted_h & 0x07u));
       } else {
 	t->sj_fb_slot = 0;
       }
     }
   }
+}
+#endif
+
+#if defined(STARVEJIT) && LJ_GC64
+void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t)
+{
+  int has_str_tombstone = 0;
+  if (t == NULL || (t->sj_fb_voted & SJ_TAB_EVER_MT))
+    return;
+  t->sj_fb_voted |= (uint8_t)SJ_TAB_EVER_MT;
+  t->sj_fb_slot = 0;  /* Metatables do not participate in TNEW(0,0) presize voting. */
+  if (t->hmask > 0) {
+    Node *node = noderef(t->node);
+    uint32_t i, hmask = t->hmask;
+    GCstr *idx_str = mmname_str(g, MM_index);
+    for (i = 0; i <= hmask; i++) {
+      if (tvisstr(&node[i].key)) {
+        if (!tvisnil(&node[i].val)) {
+          GCstr *ks = strV(&node[i].key);
+          ks->hashalg |= (uint8_t)SJ_STR_IN_MT;
+          if (ks == idx_str && tvistab(&node[i].val))
+            sj_tab_mark_ever_mt(g, tabV(&node[i].val));
+        } else {
+          /* Tombstone (val == nil): GC does NOT mark node[i].key, so it may
+          ** dangle into freed/reused memory — NEVER dereference! And if it is
+          ** still a live string without SJ_STR_IN_MT, later tombstone reuse via
+          ** HSTORE could revive it, so leave SJ_TAB_EVER_MT unset on t. */
+          has_str_tombstone = 1;
+        }
+      }
+    }
+  }
+  if (tabref(t->metatable) != NULL)
+    sj_tab_mark_ever_mt(g, tabref(t->metatable));
+  if (has_str_tombstone)
+    t->sj_fb_voted &= (uint8_t)~SJ_TAB_EVER_MT;
 }
 #endif
 
@@ -1677,6 +1714,10 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
     uint32_t hmask = t->hmask;
     sj_check_invalidate_prop_env(G(L), t, s);
     sj_tab_check_mt2_write(G(L), t);
+#if LJ_GC64
+    if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+      s->hashalg |= (uint8_t)SJ_STR_IN_MT;
+#endif
     if (LJ_LIKELY(hmask != 0)) {
       Node *nodebase = noderef(t->node);
       n = &nodebase[s->sid & hmask];
@@ -1831,6 +1872,9 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
   setstrV(L, &ktv, key);
   sj_check_invalidate_udmt(g, t);
   sj_check_invalidate_prop_env(g, t, key);
+  sj_tab_check_mt2_write(g, t);
+  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+    key->hashalg |= (uint8_t)SJ_STR_IN_MT;
   if (LJ_LIKELY(hmask != 0)) {
     Node *nodebase = noderef(t->node);
     Node *n = &nodebase[key->sid & hmask];
@@ -2164,6 +2208,53 @@ need_rehash:
       return &n->val;
     }
   }
+}
+
+/* Non-throwing slow path for fused single-probe dynamic t[str] = val.
+** Checks existing key (or tombstone) first, otherwise delegates to lj_tab_newkey_str_slow. */
+TValue * LJ_FASTCALL lj_tab_hset_str_slow(lua_State *L, GCtab *t, GCstr *key)
+{
+  global_State *g = G(L);
+  uint32_t hmask = t->hmask;
+  if (LJ_LIKELY(hmask != 0)) {
+    Node *n = &noderef(t->node)[key->sid & hmask];
+    do {
+      if (tvisstr(&n->key) && strV(&n->key) == key) {
+        sj_check_invalidate_udmt(g, t);
+        sj_check_invalidate_prop_env(g, t, key);
+        sj_tab_check_mt2_write(g, t);
+        if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
+          key->hashalg |= (uint8_t)SJ_STR_IN_MT;
+        if (tvisnil(&n->val))
+          lj_gc_objbarriert(L, t, key);
+        return &n->val;
+      }
+    } while ((n = nextnode(n)));
+  }
+  return lj_tab_newkey_str_slow(L, t, key);
+}
+
+/* Non-throwing slow path for fused single-probe dynamic t[gcobj] = val.
+** Checks existing key (or tombstone) first, otherwise delegates to lj_tab_newkey_gc_slow. */
+TValue * LJ_FASTCALL lj_tab_hset_gc_slow(lua_State *L, GCtab *t, GCobj *key)
+{
+  global_State *g = G(L);
+  uint32_t hmask = t->hmask;
+  if (LJ_LIKELY(hmask != 0)) {
+    TValue ktv;
+    Node *n;
+    setgcVraw(&ktv, key, ~key->gch.gct);
+    n = hashgcref(t, ktv.gcr);
+    do {
+      if (n->key.u64 == ktv.u64) {
+        sj_check_invalidate_udmt(g, t);
+        if (tvisnil(&n->val))
+          lj_gc_objbarriert(L, t, key);
+        return &n->val;
+      }
+    } while ((n = nextnode(n)));
+  }
+  return lj_tab_newkey_gc_slow(L, t, key);
 }
 #endif
 

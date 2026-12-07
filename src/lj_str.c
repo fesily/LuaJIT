@@ -190,7 +190,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
       GCobj *o = (GCobj *)(gcrefu(oldtab[i]) & ~(uintptr_t)1);
       while (o) {
 	GCstr *s = gco2str(o);
-	MSize hash = s->hashalg ? hash_sparse(g->str.seed, strdata(s), s->len) :
+	MSize hash = (s->hashalg & 1u) ? hash_sparse(g->str.seed, strdata(s), s->len) :
 				  s->hash;
 	hash &= newmask;
 	setgcrefp(newtab[hash], gcrefu(newtab[hash]) + 1);
@@ -216,12 +216,12 @@ void lj_str_resize(lua_State *L, MSize newmask)
       MSize hash = s->hash;
 #if LUAJIT_SECURITY_STRHASH
       uintptr_t u;
-      if (LJ_LIKELY(!s->hashalg)) {  /* String hashed with primary hash. */
+      if (LJ_LIKELY(!(s->hashalg & 1u))) {  /* String hashed with primary hash. */
 	hash &= newmask;
 	u = gcrefu(newtab[hash]);
 	if (LJ_UNLIKELY(u & 1)) {  /* Switch string to secondary hash. */
 	  s->hash = hash = hash_dense(g->str.seed, s->hash, strdata(s), s->len);
-	  s->hashalg = 1;
+	  s->hashalg |= 1u;
 	  hash &= newmask;
 	  u = gcrefu(newtab[hash]);
 	}
@@ -233,7 +233,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
 	  u = gcrefu(newtab[hash]);
 	} else {  /* Revert string back to primary hash. */
 	  s->hash = shash;
-	  s->hashalg = 0;
+	  s->hashalg &= (uint8_t)~1u;
 	  hash = (shash & newmask);
 	}
       }
@@ -301,10 +301,10 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
       }
     }
     hash = s->hash;
-    if (!s->hashalg) {  /* Rehash with secondary hash. */
+    if (!(s->hashalg & 1u)) {  /* Rehash with secondary hash. */
       hash = hash_dense(g->str.seed, hash, strdata(s), s->len);
       s->hash = hash;
-      s->hashalg = 1;
+      s->hashalg |= 1u;
     }
     /* Rechain. */
     hash &= strmask;

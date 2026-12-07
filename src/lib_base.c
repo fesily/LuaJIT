@@ -136,7 +136,12 @@ LJLIB_ASM(setmetatable)		LJLIB_REC(.)
     lj_err_caller(L, LJ_ERR_PROTMT);
   setgcref(t->metatable, obj2gco(mt));
   sj_tab_clear_nometa_index(t);
-  if (mt) { lj_gc_objbarriert(L, t, mt); }
+  if (mt) {
+#ifdef STARVEJIT
+    sj_tab_mark_ever_mt(G(L), mt);
+#endif
+    lj_gc_objbarriert(L, t, mt);
+  }
   settabV(L, L->base-1-LJ_FR2, t);
   return FFH_RES(1);
 }

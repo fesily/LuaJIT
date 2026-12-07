@@ -200,6 +200,7 @@ IRFPMDEF(FPMENUM)
 
 #define IRFLDEF(_) \
   _(STR_LEN,	offsetof(GCstr, len)) \
+  _(STR_HASHALG, offsetof(GCstr, hashalg)) \
   _(FUNC_ENV,	offsetof(GCfunc, l.env)) \
   _(FUNC_PC,	offsetof(GCfunc, l.pc)) \
   _(FUNC_FFID,	offsetof(GCfunc, l.ffid)) \

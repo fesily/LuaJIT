@@ -652,6 +652,9 @@ void lj_ctype_initfin(lua_State *L)
   /* NOBARRIER: The table is new (marked white). */
   GCtab *t = lj_tab_new(L, 0, 1);
   setgcref(t->metatable, obj2gco(t));
+#ifdef STARVEJIT
+  sj_tab_mark_ever_mt(G(L), t);
+#endif
   setstrV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "__mode")),
 	  lj_str_newlit(L, "k"));
   t->nomm = (uint8_t)(SJ_TAB_NOMM_INIT & ~(1u<<MM_mode));

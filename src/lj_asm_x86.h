@@ -3216,7 +3216,9 @@ static void asm_tnew_stub(ASMState *as, IRIns *ir)
   checkmclim(as);
   asm_guardcc(as, CC_E);
   emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
-  if (ir->op2 == 0) {
+  if (ir->op1 == 0 && ir->op2 == 0) {
+    emit_call(as, lj_vm_tnew_empty_fast);
+  } else if (ir->op2 == 0) {
     uint32_t asize = ir->op1;
     uint32_t size = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
     uint32_t cls = sj_slab_sz2cls[(size + 7u) >> 3];
@@ -3364,15 +3366,24 @@ static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref)
   checkmclim(as);
   asm_guardcc(as, CC_E);
   emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
-  emit_call(as, lj_vm_tnew_fb_fast);
-  emit_loada(as, RID_EDX, ir_kptr(IR(pcref)));
   if (irref_isk(fnref)) {
-    emit_loada(as, RID_ECX, ir_kgc(irfn));
-  } else if (ra_hasreg(irfn->r)) {
-    ra_noweak(as, irfn->r);
-    emit_movrr(as, irfn, RID_ECX, irfn->r);
+    /* P6: Compile-time pre-hashed (slot, tag) skips two 64-bit imuls per alloc! */
+    uint64_t key = ((uint64_t)(uintptr_t)ir_kgc(irfn) * 0x9e3779b97f4a7c15ULL) ^
+                   ((uint64_t)(uintptr_t)ir_kptr(IR(pcref)) * 0xbf58476d1ce4e5b9ULL);
+    uint32_t slot = (uint32_t)((key ^ (key >> 32)) & SJ_TNEW_FB_MASK);
+    uint64_t tag = key ? key : 1ULL;
+    emit_call(as, lj_vm_tnew_fb_hashed_fast);
+    emit_loadu64(as, RID_EDX, tag);
+    emit_loadi(as, RID_ECX, (int32_t)slot);
   } else {
-    ra_allocref(as, fnref, RID2RSET(RID_ECX));
+    emit_call(as, lj_vm_tnew_fb_fast);
+    emit_loada(as, RID_EDX, ir_kptr(IR(pcref)));
+    if (ra_hasreg(irfn->r)) {
+      ra_noweak(as, irfn->r);
+      emit_movrr(as, irfn, RID_ECX, irfn->r);
+    } else {
+      ra_allocref(as, fnref, RID2RSET(RID_ECX));
+    }
   }
 }
 

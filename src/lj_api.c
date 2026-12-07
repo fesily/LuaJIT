@@ -1295,6 +1295,10 @@ static int api_setmetatable(lua_State *L, int idx)
     mt = tabV(L->top-1);
   }
   g = G(L);
+#ifdef STARVEJIT
+  if (mt)
+    sj_tab_mark_ever_mt(g, mt);
+#endif
   if (tvistab(o)) {
     setgcref(tabV(o)->metatable, obj2gco(mt));
     sj_tab_clear_nometa_index(tabV(o));
@@ -1350,6 +1354,8 @@ LUALIB_API void luaL_setmetatable(lua_State *L, const char *tname)
 	n = sj_udmt_cache_fill(L, tname, ent);
       if (LJ_LIKELY(n != NULL && tvistab(&n->val))) {
 	GCtab *mt = tabV(&n->val);
+	if (LJ_UNLIKELY(!(mt->sj_fb_voted & SJ_TAB_EVER_MT)))
+	  sj_tab_mark_ever_mt(g, mt);
 	o = L->top - 1;
 	lj_gc_mark_fin_dirty(g);
 	if (tvisudata(o)) {

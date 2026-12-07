@@ -688,6 +688,10 @@ void lj_ir_rollback(jit_State *J, IRRef ref)
   }
   J->cur.nins = nins;
 #ifdef STARVEJIT
+  while (J->sj_child_cnt > 0 &&
+         (J->sj_child_tab[J->sj_child_cnt - 1] >= ref ||
+          J->sj_parent_tab[J->sj_child_cnt - 1] >= ref))
+    J->sj_child_cnt--;
   if (LJ_UNLIKELY(J->sj_last_ccall_ref >= ref ||
                   J->sj_last_uv_barrier_ref >= ref ||
                   J->sj_last_closeuv_ref >= ref ||

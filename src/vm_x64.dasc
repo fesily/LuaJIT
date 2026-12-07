@@ -1343,6 +1343,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp aword TAB:RB->metatable, 0; jne ->fff_fallback
   |  mov TAB:RA, [BASE+8]
   |  checktab TAB:RA, ->fff_fallback
+#if defined(STARVEJIT) && LJ_GC64
+  |  test byte TAB:RA->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz ->fff_fallback
+#endif
   |  mov TAB:RB->metatable, TAB:RA
   |  mov PC, [BASE-8]
   |  mov [BASE-16], TAB:TMPR			// Return original table.
@@ -3050,6 +3054,55 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |.endif
   |
+  |// P6: Ultra-compact zero-push slab allocator for IR_TNEW(0, 0) (64B bin 6).
+  |// Input: DISPATCH. Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |->vm_tnew_empty_fast:
+  |  endbr
+  |  lea rcx, [DISPATCH+6*(int)sizeof(SJSlabBin)+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [rcx]			// bin[6].freelist
+  |  test rax, rax
+  |  jz >1
+  |  mov rcx, [rax]
+  |  mov [DISPATCH+6*(int)sizeof(SJSlabBin)+DISPATCH_GL(sj_slab.bins)], rcx
+  |  sub dword [DISPATCH+6*(int)sizeof(SJSlabBin)+(int)offsetof(SJSlabBin, free_cnt)+DISPATCH_GL(sj_slab.bins)], 1
+  |  jmp >2
+  |1:
+  |  mov rax, [rcx+(int)offsetof(SJSlabBin, bump)]
+  |  cmp rax, [rcx+(int)offsetof(SJSlabBin, bump_end)]
+  |  jae >8
+  |  lea rcx, [rax+#TAB]
+  |  mov [DISPATCH+6*(int)sizeof(SJSlabBin)+(int)offsetof(SJSlabBin, bump)+DISPATCH_GL(sj_slab.bins)], rcx
+  |2:
+  |  mov rcx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rcx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  add qword [DISPATCH+DISPATCH_GL(gc.total)], #TAB
+  |  movzx ecx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and ecx, LJ_GC_WHITES
+  |  or ecx, (((uint32_t)(uint8_t)(~LJ_TTAB) << 8) | ((uint32_t)SJ_TAB_NOMM_INIT << 16))
+  |  mov dword TAB:rax->marked, ecx	// marked, gct, nomm, colo=0
+  |  mov dword TAB:rax->sj_fb_slot, 0
+  |  mov qword TAB:rax->array, 0
+  |  mov qword TAB:rax->metatable, 0
+  |  mov qword TAB:rax->asize, 0	// asize = 0, hmask = 0
+  |  lea rcx, [DISPATCH+DISPATCH_GL(nilnode)]
+  |  mov TAB:rax->node, rcx
+  |  mov qword TAB:rax->sj_freetop_ofs, 0
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >6
+  |  ret
+  |6:
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], #TAB
+  |  jle >7
+  |  ret
+  |7:
+  |  mov ecx, #TAB
+  |  jmp ->vm_slab_prof_sample
+  |8:
+  |  xor ecx, ecx
+  |  jmp ->vm_tnew_slow
+  |
   |// Shared register-preserving slab allocator for IR_TNEW(asize<=16, hbits==0).
   |// Input: ecx = asize | (cls << 8) | (slot_sz << 16), DISPATCH.
   |// Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
@@ -3863,6 +3916,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov r8d, STR:rdx->sid
   |  and r8d, 31
   |  bts dword TAB:rcx->sj_str_bloom, r8d
+  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz >6
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |6:
   |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r8
   |  mov NODE:rax->key, rdx
@@ -3900,6 +3957,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov eax, TAB:rcx->sj_str_bloom
   |  bts eax, r9d
   |  mov dword TAB:rcx->sj_str_bloom, eax
+  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz >7
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |7:
   |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r9
   |  mov NODE:r8->key, rdx
@@ -4101,6 +4162,362 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |.endif
   |
+  |// P1: Fused single-probe fast path for dynamic IR_NEWREF (t[str] = non_nil).
+  |// Handles existing mainpos/chain hits AND empty/same-mainpos inserts in 1 probe!
+  |// Input: rcx = GCtab *t, rdx = GCstr *kstr, DISPATCH.
+  |// Output: rax = TValue * (&n->val, or NULL -> side exit to interpreter).
+  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL XMMs.
+  |->vm_hset_str_fast:
+  |  endbr
+  |  test byte TAB:rcx->marked, LJ_GC_BLACK
+  |  jz >5
+  |  test byte STR:rdx->marked, LJ_GC_WHITES
+  |  jnz ->vm_hset_str_slow
+  |5:
+  |  mov eax, TAB:rcx->hmask
+  |  test eax, eax
+  |  jz ->vm_hset_str_slow
+  |  push r8
+  |  and eax, STR:rdx->sid
+  |  lea rax, [rax+rax*2]
+  |  shl rax, 3
+  |  add rax, TAB:rcx->node			// rax = mp
+  |  cmp qword NODE:rax->val, LJ_TNIL
+  |  jne >1					// Occupied mainpos -> hit / scan chain / insert
+  |  cmp qword NODE:rax->key, LJ_TNIL
+  |  jne >5					// Tombstone at mainpos -> check if same key
+  |  // Empty mainpos insert (0 extra pushes, skip registry table)
+  |  mov r8, [DISPATCH+DISPATCH_GL(registrytv)]
+  |  shl r8, 17
+  |  shr r8, 17
+  |  cmp r8, rcx
+  |  je >9
+  |  mov r8d, STR:rdx->sid
+  |  and r8d, 31
+  |  bts dword TAB:rcx->sj_str_bloom, r8d
+  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz >7
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |7:
+  |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
+  |  or r8, rdx
+  |  mov NODE:rax->key, r8
+  |  pop r8
+  |  ret
+  |5:
+  |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
+  |  or r8, rdx
+  |  cmp NODE:rax->key, r8
+  |  jne >9					// Foreign tombstone at mainpos -> slow
+  |  pop r8
+  |  ret
+  |1:
+  |  // Occupied mainpos (mp->val != nil): check instant hit, else scan chain / insert!
+  |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
+  |  or r8, rdx
+  |  cmp NODE:rax->key, r8
+  |  jne >4
+  |  pop r8
+  |  ret
+  |4:
+  |  push r9
+  |  mov r9, NODE:rax->next
+  |  test r9, r9
+  |  jz >2
+  |3:
+  |  cmp NODE:r9->key, r8
+  |  je >5
+  |  mov r9, NODE:r9->next
+  |  test r9, r9
+  |  jnz <3
+  |  jmp >2
+  |5:
+  |  mov rax, r9
+  |  pop r9
+  |  pop r8
+  |  ret
+  |2:
+  |  // Absent in chain: non-evicting same-mainpos string collision insert!
+  |  mov r9, [DISPATCH+DISPATCH_GL(registrytv)]
+  |  shl r9, 17
+  |  shr r9, 17
+  |  cmp r9, rcx
+  |  je >8
+  |  mov r8, NODE:rax->key
+  |  mov r9, r8
+  |  sar r9, 47
+  |  cmp r9d, LJ_TSTR
+  |  jne >8
+  |  shl r8, 17
+  |  shr r8, 17
+  |  mov r9d, STR:r8->sid
+  |  xor r9d, STR:rdx->sid
+  |  test r9d, dword TAB:rcx->hmask
+  |  jnz >8
+  |  mov r8d, TAB:rcx->sj_freetop_ofs
+  |  mov r9, TAB:rcx->node
+  |6:
+  |  test r8d, r8d
+  |  jz >8
+  |  sub r8d, #NODE
+  |  cmp qword [r9+r8+(int)offsetof(Node, key)], LJ_TNIL
+  |  jne <6
+  |  mov dword TAB:rcx->sj_freetop_ofs, r8d
+  |  add r8, r9
+  |  mov r9, NODE:rax->next
+  |  mov NODE:r8->next, r9
+  |  mov NODE:rax->next, r8
+  |  mov r9d, STR:rdx->sid
+  |  and r9d, 31
+  |  bts dword TAB:rcx->sj_str_bloom, r9d
+  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
+  |  jz >7
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |7:
+  |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
+  |  or rdx, r9
+  |  mov NODE:r8->key, rdx
+  |  mov rax, r8
+  |  pop r9
+  |  pop r8
+  |  ret
+  |8:
+  |  pop r9
+  |9:
+  |  pop r8
+  |->vm_hset_str_slow:
+  |.if X64WIN
+  |  push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG3, rdx
+  |  mov CARG2, rcx
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_hset_str_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |.else
+  |  push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2, rcx
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_hset_str_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi
+  |  ret
+  |.endif
+  |
+  |// P1: Fused single-probe fast path for dynamic IR_NEWREF (t[gcobj] = non_nil).
+  |// Input: rcx = GCtab *t, rdx = GCobj *key (untagged), DISPATCH.
+  |// Output: rax = TValue * (&n->val, or NULL -> side exit to interpreter).
+  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL XMMs.
+  |->vm_hset_gc_fast:
+  |  endbr
+  |  test byte TAB:rcx->marked, LJ_GC_BLACK
+  |  jz >5
+  |  test byte [rdx+(int)offsetof(GChead, marked)], LJ_GC_WHITES
+  |  jnz ->vm_hset_gc_slow
+  |5:
+  |  mov eax, TAB:rcx->hmask
+  |  test eax, eax
+  |  jz ->vm_hset_gc_slow
+  |  push r8
+  |  push r9
+  |  // Build exact LJ_GC64 tagged key in r8: ((uint64_t)(~gct) << 47) | key
+  |  movzx r8d, byte [rdx+(int)offsetof(GChead, gct)]
+  |  not r8
+  |  shl r8, 47
+  |  or r8, rdx
+  |  // Exact hashgcref / hashrot(lo=r9d, hi=eax)
+  |  mov r9d, r8d
+  |  mov rax, r8
+  |  shr rax, 32
+  |  xor r9d, eax
+  |  rol eax, 14
+  |  sub r9d, eax
+  |  rol eax, 5
+  |  xor eax, r9d
+  |  rol r9d, 13
+  |  sub eax, r9d
+  |  mov r9d, eax				// save h_key
+  |  and eax, TAB:rcx->hmask
+  |  lea rax, [rax+rax*2]
+  |  shl rax, 3
+  |  add rax, TAB:rcx->node			// rax = mp
+  |  cmp NODE:rax->key, r8
+  |  je >7					// Instant mainpos hit / tombstone!
+  |  cmp qword NODE:rax->val, LJ_TNIL
+  |  jne >1					// Occupied mainpos -> scan chain / insert
+  |  cmp qword NODE:rax->key, LJ_TNIL
+  |  jne >9					// Foreign tombstone -> slow
+  |  // Empty mainpos insert (skip registry table)
+  |  mov r9, [DISPATCH+DISPATCH_GL(registrytv)]
+  |  shl r9, 17
+  |  shr r9, 17
+  |  cmp r9, rcx
+  |  je >9
+  |  mov NODE:rax->key, r8
+  |7:
+  |  pop r9
+  |  pop r8
+  |  ret
+  |1:
+  |  push r10
+  |  push r11
+  |  // Scan collision chain for existing key == r8 first!
+  |  mov r10, NODE:rax->next
+  |  test r10, r10
+  |  jz >2
+  |3:
+  |  cmp NODE:r10->key, r8
+  |  je >4
+  |  mov r10, NODE:r10->next
+  |  test r10, r10
+  |  jnz <3
+  |  jmp >2
+  |4:
+  |  mov rax, r10
+  |  pop r11
+  |  pop r10
+  |  pop r9
+  |  pop r8
+  |  ret
+  |2:
+  |  // Absent in chain: non-evicting same-mainpos GC-key collision insert!
+  |  mov r10, [DISPATCH+DISPATCH_GL(registrytv)]
+  |  shl r10, 17
+  |  shr r10, 17
+  |  cmp r10, rcx
+  |  je >8
+  |  mov r10, NODE:rax->key
+  |  mov r11, r10
+  |  sar r11, 47
+  |  cmp r11d, LJ_TUDATA
+  |  jl >8
+  |  cmp r11d, LJ_TSTR
+  |  jge >8
+  |  mov r11d, r10d
+  |  shr r10, 32
+  |  xor r11d, r10d
+  |  rol r10d, 14
+  |  sub r11d, r10d
+  |  rol r10d, 5
+  |  xor r10d, r11d
+  |  rol r11d, 13
+  |  sub r10d, r11d
+  |  xor r10d, r9d
+  |  test r10d, dword TAB:rcx->hmask
+  |  jnz >8
+  |  mov r10d, TAB:rcx->sj_freetop_ofs
+  |  mov r11, TAB:rcx->node
+  |6:
+  |  test r10d, r10d
+  |  jz >8
+  |  sub r10d, #NODE
+  |  cmp qword [r11+r10+(int)offsetof(Node, key)], LJ_TNIL
+  |  jne <6
+  |  mov dword TAB:rcx->sj_freetop_ofs, r10d
+  |  add r10, r11
+  |  mov r11, NODE:rax->next
+  |  mov NODE:r10->next, r11
+  |  mov NODE:rax->next, r10
+  |  mov NODE:r10->key, r8
+  |  mov rax, r10
+  |  pop r11
+  |  pop r10
+  |  pop r9
+  |  pop r8
+  |  ret
+  |8:
+  |  pop r11
+  |  pop r10
+  |9:
+  |  pop r9
+  |  pop r8
+  |->vm_hset_gc_slow:
+  |.if X64WIN
+  |  push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG3, rdx
+  |  mov CARG2, rcx
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_hset_gc_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |.else
+  |  push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2, rcx
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern lj_tab_hset_gc_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi
+  |  ret
+  |.endif
+  |
+  |// P6: Pre-hashed TNEW(0,0) feedback entry (ecx = slot, rdx = tag) — skips 2 imuls!
+  |->vm_tnew_fb_hashed_fast:
+  |  endbr
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
+  |  je ->vm_tnew_empty_fast
+  |  mov rax, [DISPATCH+DISPATCH_GL(sj_tnew_fb)]
+  |  test rax, rax
+  |  jz >9
+  |  push r8
+  |  push r9
+  |  push r10
+  |  mov r8, rdx
+  |  mov r9d, ecx
+  |  jmp ->vm_tnew_fb_common
+  |9:
+  |  xor eax, eax
+  |  ret
+  |
   |// Shared register-preserving polymorphic TNEW(0,0) feedback fast stub (e.g. class.lua).
   |// Input: rcx = GCfunc *fn, rdx = const BCIns *pc, DISPATCH.
   |// Output: rax = GCtab * (or NULL -> clean side-exit to interpreter to train/grow).
@@ -4108,11 +4525,7 @@ static void build_subroutines(BuildCtx *ctx)
   |->vm_tnew_fb_fast:
   |  endbr
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
-  |  jne >1
-  |  // Presize disabled: direct 0-element slab alloc (asize=0, cls=6, slot_sz=64).
-  |  mov ecx, (0 | (6 << 8) | (64 << 16))
-  |  jmp ->vm_tnew_arr_fast
-  |1:
+  |  je ->vm_tnew_empty_fast
   |  mov rax, [DISPATCH+DISPATCH_GL(sj_tnew_fb)]
   |  test rax, rax
   |  jz >9
@@ -4132,9 +4545,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  xor r9d, r8d
   |  and r9d, SJ_TNEW_FB_MASK		// r9d = slot (0..8191)
   |  test r8, r8
-  |  jnz >2
+  |  jnz ->vm_tnew_fb_common
   |  mov r8d, 1
-  |2:					// r8 = tag
+  |->vm_tnew_fb_common:			// r8 = tag, r9d = slot, rax = sj_tnew_fb
   |  lea r10, [r9+r9*2]
   |  shl r10, 3				// sizeof(SJTNewFB) == 24
   |  add r10, rax			// r10 = SJTNewFB *fb
@@ -4167,8 +4580,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp byte [r10+(int)offsetof(SJTNewFB, asize_idx)], 0
   |  jne >8
   |  // Steady-state empty {}: direct 0-element slab alloc + keep feedback live!
-  |  mov ecx, (0 | (6 << 8) | (64 << 16))
-  |  call ->vm_tnew_arr_fast
+  |  call ->vm_tnew_empty_fast
   |  test rax, rax
   |  jz >7
   |  jmp >6
@@ -4179,8 +4591,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  movzx ecx, byte [r10+(int)offsetof(SJTNewFB, hbits)]
   |  test ecx, ecx
   |  jnz >2
-  |  mov ecx, (0 | (6 << 8) | (64 << 16))
-  |  call ->vm_tnew_arr_fast
+  |  call ->vm_tnew_empty_fast
   |  test rax, rax
   |  jz >7
   |  jmp >6
@@ -4860,7 +5271,230 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |  mov rbx, [rbp-8]; leave; ret
   |.endif
-  |// Note: vm_ffi_call must be the last function in this object file!
+  |
+#if defined(STARVEJIT) && LJ_HASJIT
+  |.if not X64WIN
+  |// P5: Lean DynASM C-call trampoline for IRCALL_sj_jit_ccall (POSIX x64).
+  |// Placed AFTER vm_ffi_call with its own personality-free .eh_frame FDE so
+  |// DWARF unwinding through throwing C functions restores callee-saved regs
+  |// cleanly into lj_err_unwind_dwarf_jit instead of interpreter lj_err_unwind_dwarf!
+  |// Fast path: iscfunc && depth==0 && nargs<=4 && nwant<=1 && !is_multres && headroom ok.
+  |// Input: rdi=L, rsi=fn, edx=meta, ecx=type_sig, r8d=arg_sig.
+  |->vm_jit_ccall_fallback:
+  |  jmp extern sj_jit_ccall
+  |->vm_jit_ccall_c:
+  |  endbr
+  |  cmp byte [rsi+(int)offsetof(GCfuncC, ffid)], FF_C
+  |  jne ->vm_jit_ccall_fallback
+  |  mov r9, L:rdi->glref
+  |  cmp byte [r9+(int)offsetof(global_State, sj_ccall_depth)], 0
+  |  jne ->vm_jit_ccall_fallback
+  |  mov eax, edx
+  |  and eax, 0xf
+  |  cmp eax, 4
+  |  ja ->vm_jit_ccall_fallback
+  |  test edx, (1 << 16)		// is_multres?
+  |  jnz ->vm_jit_ccall_fallback
+  |  mov r10d, edx
+  |  shr r10d, 4
+  |  and r10d, 0xf
+  |  cmp r10d, 1			// nwant <= 1?
+  |  ja ->vm_jit_ccall_fallback
+  |  mov r10d, edx
+  |  shr r10d, 18
+  |  and r10d, 0xfff			// safe_ofs
+  |  mov r11, [r9+(int)offsetof(global_State, jit_base)]
+  |  lea r10, [r11+r10*8+16]		// r10 = c_base = jit_base + (safe_ofs + 2)*8
+  |  lea rax, [r10+rax*8+LUA_MINSTACK*8]
+  |  cmp rax, L:rdi->maxstack
+  |  jae ->vm_jit_ccall_fallback
+  |  // Fast path committed! 6 pushes + 8B pad -> CFA = rsp + 64 (rsp % 16 == 0).
+  |  push rbx; push rbp; push r12; push r13; push r14; push r15
+  |  sub rsp, 8
+  |  mov rbx, rdi			// rbx = L
+  |  mov rbp, r9			// rbp = g
+  |  mov r12, L:rbx->top		// r12 = saved_top
+  |  mov r13, r10			// r13 = c_base
+  |  mov eax, ecx
+  |  shl rax, 32
+  |  mov r14d, edx
+  |  or r14, rax			// r14 = (type_sig << 32) | meta
+  |  mov r15d, [rbp+(int)offsetof(global_State, vmstate)]
+  |  // Build valid FRAME_C at cframe = c_base - 16
+  |  mov64 rax, ((uint64_t)LJ_TFUNC << 47)
+  |  or rax, rsi
+  |  mov [r13-16], rax
+  |  mov rax, r13
+  |  sub rax, r11
+  |  add rax, FRAME_C
+  |  mov [r13-8], rax
+  |  mov rax, L:rbx->base
+  |  mov [rbp+(int)offsetof(global_State, sj_saved_base)], rax
+  |  mov L:rbx->base, r13
+  |  // Box 0..4 args from g->sj_ccall_raw[i] + arg_sig (r8d) onto c_base[i]
+  |  mov ecx, r14d
+  |  and ecx, 0xf			// ecx = nargs
+  |  lea rdx, [r13+rcx*8]
+  |  mov L:rbx->top, rdx
+  |  test ecx, ecx
+  |  jz >4
+  |  xor eax, eax			// i = 0
+  |1:
+  |  mov r9d, r8d
+  |  and r9d, 0xf			// r9d = at
+  |  shr r8d, 4
+  |  cmp r9d, IRT_NUM
+  |  je >2
+  |  cmp r9d, IRT_TRUE
+  |  ja >3
+  |  // Primitive (NIL=0, FALSE=1, TRUE=2): ~((uint64_t)at << 47)
+  |  shl r9, 47
+  |  not r9
+  |  mov [r13+rax*8], r9
+  |  jmp >5
+  |2:
+  |  mov rdx, [rbp+rax*8+(int)offsetof(global_State, sj_ccall_raw)]
+  |  mov [r13+rax*8], rdx
+  |  jmp >5
+  |3:
+  |  // GCobj / lightud (at in 3..12): (((uint64_t)~at) << 47) | raw
+  |  not r9
+  |  shl r9, 47
+  |  or r9, [rbp+rax*8+(int)offsetof(global_State, sj_ccall_raw)]
+  |  mov [r13+rax*8], r9
+  |5:
+  |  add eax, 1
+  |  cmp eax, ecx
+  |  jb <1
+  |4:
+  |  // Exact sj_ccall_frame_push for depth == 0
+  |  mov rax, [rbp+(int)offsetof(global_State, gc.threshold)]
+  |  mov [rbp+(int)offsetof(global_State, sj_saved_gc_threshold)], rax
+  |  mov64 rax, LJ_MAX_MEM
+  |  mov [rbp+(int)offsetof(global_State, gc.threshold)], rax
+  |  mov rax, L:rbx->stack
+  |  mov [rbp+(int)offsetof(global_State, sj_saved_stack)], rax
+  |  mov [rbp+(int)offsetof(global_State, sj_saved_jit_base)], r11
+  |  mov [rbp+(int)offsetof(global_State, sj_active_ccall_fn)], rsi
+  |  mov [rbp+(int)offsetof(global_State, sj_active_ccall_L)], rbx
+  |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)], 0
+  |  mov byte [rbp+(int)offsetof(global_State, sj_in_jit_ccall)], 1
+  |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_depth)], 1
+  |  // Direct call to fn->c.f(L)!
+  |  mov CARG1, rbx
+  |  call qword [rsi+(int)offsetof(GCfuncC, f)]
+  |  // Post-call safety checks (eax = nres)
+  |  mov rdx, L:rbx->stack
+  |  cmp rdx, [rbp+(int)offsetof(global_State, sj_saved_stack)]
+  |  jne ->vm_jit_ccall_post_slow
+  |  mov rdx, [rbp+(int)offsetof(global_State, jit_base)]
+  |  cmp rdx, [rbp+(int)offsetof(global_State, sj_saved_jit_base)]
+  |  jne ->vm_jit_ccall_post_slow
+  |  cmp dword [rbp+(int)offsetof(global_State, vmstate)], r15d
+  |  jne ->vm_jit_ccall_vmstate_changed
+  |  movzx edx, byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)]
+  |  or dl, byte [rbp+(int)offsetof(global_State, sj_ccall_need_flush)]
+  |  jnz ->vm_jit_ccall_post_slow
+  |  cmp byte [rbp+(int)offsetof(global_State, sj_ccall_depth)], 1
+  |  jne ->vm_jit_ccall_post_slow
+  |  // Fast-path frame pop (depth 1 -> 0)
+  |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_depth)], 0
+  |  mov qword [rbp+(int)offsetof(global_State, sj_ccall_prev)], 0
+  |  mov byte [rbp+(int)offsetof(global_State, sj_in_jit_ccall)], 0
+  |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)], 0
+  |  mov qword [rbp+(int)offsetof(global_State, sj_active_ccall_L)], 0
+  |  mov rdx, [rbp+(int)offsetof(global_State, sj_saved_gc_threshold)]
+  |  mov [rbp+(int)offsetof(global_State, gc.threshold)], rdx
+  |  mov rdx, [rbp+(int)offsetof(global_State, sj_saved_base)]
+  |  mov L:rbx->base, rdx
+  |  // Check nwant == 0 vs nwant == 1
+  |  test r14d, 0xf0
+  |  jnz >6
+  |->vm_jit_ccall_ret0:
+  |  mov L:rbx->top, r12
+  |  xor eax, eax
+  |  add rsp, 8
+  |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
+  |  ret
+  |6:
+  |  // nwant == 1: clamp nres (eax), extract src[0] into r8
+  |  test eax, eax
+  |  jns >7
+  |  xor eax, eax
+  |7:
+  |  mov rcx, L:rbx->top		// res_top
+  |  mov rdx, rcx
+  |  sub rdx, r13
+  |  sar rdx, 3			// avail
+  |  cmp rax, rdx
+  |  jle >8
+  |  mov eax, edx
+  |  test eax, eax
+  |  jns >8
+  |  xor eax, eax
+  |8:
+  |  mov r8, -1				// default LJ_TNIL
+  |  test eax, eax
+  |  jz >9
+  |  neg rax
+  |  mov r8, [rcx+rax*8]		// src[0] = res_top[-nres]
+  |  neg rax				// restore eax = nres
+  |9:
+  |  // got (edx) = itype2irt(&r8)
+  |  mov rdx, r8
+  |  sar rdx, 47
+  |  cmp edx, LJ_TISNUM
+  |  ja >1
+  |  mov edx, IRT_NUM
+  |  jmp >2
+  |1:
+  |  not edx
+  |2:
+  |  mov r9, r14
+  |  shr r9, 32			// r9d = type_sig
+  |  mov ecx, r9d
+  |  and ecx, 0xf			// ecx = exp
+  |  cmp edx, ecx
+  |  jne >3
+  |  cmp ecx, IRT_NUM
+  |  je >4
+  |  cmp ecx, IRT_TRUE
+  |  jbe ->vm_jit_ccall_ret0
+  |  shl r8, 17
+  |  shr r8, 17				// r8 &= LJ_GCVMASK
+  |4:
+  |  mov [rbp+(int)offsetof(global_State, sj_ccall_raw)], r8
+  |  jmp ->vm_jit_ccall_ret0
+  |3:
+  |  // Result type mismatch: check alt_irt (meta bit 17, type_sig bits 28..31)
+  |  test r14d, (1 << 17)
+  |  jz ->vm_jit_ccall_post_slow
+  |  shr r9d, 28
+  |  cmp edx, r9d
+  |  jne ->vm_jit_ccall_post_slow
+  |  mov L:rbx->top, r12
+  |  mov eax, 2
+  |  add rsp, 8
+  |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
+  |  ret
+  |->vm_jit_ccall_vmstate_changed:
+  |  mov [rbp+(int)offsetof(global_State, vmstate)], r15d
+  |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)], 1
+  |->vm_jit_ccall_post_slow:
+  |  mov CARG1, rbx			// L
+  |  mov CARG2d, r14d			// meta
+  |  mov rdx, r14
+  |  shr rdx, 32			// CARG3d = type_sig
+  |  mov CARG4d, eax			// nres
+  |  mov CARG5, r13			// c_base
+  |  mov CARG6, r12			// saved_top
+  |  call extern sj_jit_ccall_post_slow
+  |  add rsp, 8
+  |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
+  |  ret
+  |.endif
+#endif
+  |// Note: vm_ffi_call / vm_jit_ccall_c must be the last functions in this object file!
   |
   |//-----------------------------------------------------------------------
 }
@@ -7211,6 +7845,14 @@ static int build_backend(BuildCtx *ctx)
 static void emit_asm_debug(BuildCtx *ctx)
 {
   int fcofs = (int)((uint8_t *)ctx->glob[GLOB_vm_ffi_call] - ctx->code);
+#if defined(STARVEJIT) && LJ_HASJIT && !LJ_ABI_WIN
+  int jcofs = (int)((uint8_t *)ctx->glob[GLOB_vm_jit_ccall_c] - ctx->code);
+#if LJ_HASFFI
+  int jcfbofs = (int)((uint8_t *)ctx->glob[GLOB_vm_jit_ccall_fallback] - ctx->code);
+#endif
+#elif LJ_HASFFI
+  int jcfbofs = (int)ctx->codesz;
+#endif
   switch (ctx->mode) {
   case BUILD_elfasm:
     fprintf(ctx->fp, "\t.section .debug_frame,\"\",@progbits\n");
@@ -7259,7 +7901,25 @@ static void emit_asm_debug(BuildCtx *ctx)
 	"\t.byte 0xd\n\t.uleb128 0x6\n"		/* def_cfa_register rbp */
 	"\t.byte 0x83\n\t.uleb128 0x3\n"	/* offset rbx */
 	"\t.align 8\n"
-	".LEFDE1:\n\n", (int)ctx->codesz - fcofs);
+	".LEFDE1:\n\n", jcfbofs - fcofs);
+#endif
+#if defined(STARVEJIT) && LJ_HASJIT && !LJ_ABI_WIN
+    fprintf(ctx->fp,
+	".LSFDE1b:\n"
+	"\t.long .LEFDE1b-.LASFDE1b\n"
+	".LASFDE1b:\n"
+	"\t.long .Lframe0\n"
+	"\t.quad lj_vm_jit_ccall_c\n"
+	"\t.quad %d\n"
+	"\t.byte 0xe\n\t.uleb128 64\n"		/* def_cfa_offset */
+	"\t.byte 0x83\n\t.uleb128 0x2\n"	/* offset rbx */
+	"\t.byte 0x86\n\t.uleb128 0x3\n"	/* offset rbp */
+	"\t.byte 0x8c\n\t.uleb128 0x4\n"	/* offset r12 */
+	"\t.byte 0x8d\n\t.uleb128 0x5\n"	/* offset r13 */
+	"\t.byte 0x8e\n\t.uleb128 0x6\n"	/* offset r14 */
+	"\t.byte 0x8f\n\t.uleb128 0x7\n"	/* offset r15 */
+	"\t.align 8\n"
+	".LEFDE1b:\n\n", (int)ctx->codesz - jcofs);
 #endif
 #if !LJ_NO_UNWIND
 #if LJ_TARGET_SOLARIS
@@ -7300,7 +7960,7 @@ static void emit_asm_debug(BuildCtx *ctx)
 	"\t.byte 0x8e\n\t.uleb128 0x5\n"	/* offset r14 */
 	"\t.align 8\n"
 	".LEFDE2:\n\n", fcofs, CFRAME_SIZE);
-#if LJ_HASFFI
+#if LJ_HASFFI || (defined(STARVEJIT) && LJ_HASJIT && !LJ_ABI_WIN)
     fprintf(ctx->fp,
 	".Lframe2:\n"
 	"\t.long .LECIE2-.LSCIE2\n"
@@ -7317,6 +7977,7 @@ static void emit_asm_debug(BuildCtx *ctx)
 	"\t.byte 0x80+0x10\n\t.uleb128 0x1\n"
 	"\t.align 8\n"
 	".LECIE2:\n\n");
+#if LJ_HASFFI
     fprintf(ctx->fp,
 	".LSFDE3:\n"
 	"\t.long .LEFDE3-.LASFDE3\n"
@@ -7330,7 +7991,27 @@ static void emit_asm_debug(BuildCtx *ctx)
 	"\t.byte 0xd\n\t.uleb128 0x6\n"		/* def_cfa_register rbp */
 	"\t.byte 0x83\n\t.uleb128 0x3\n"	/* offset rbx */
 	"\t.align 8\n"
-	".LEFDE3:\n\n", (int)ctx->codesz - fcofs);
+	".LEFDE3:\n\n", jcfbofs - fcofs);
+#endif
+#if defined(STARVEJIT) && LJ_HASJIT && !LJ_ABI_WIN
+    fprintf(ctx->fp,
+	".LSFDE4:\n"
+	"\t.long .LEFDE4-.LASFDE4\n"
+	".LASFDE4:\n"
+	"\t.long .LASFDE4-.Lframe2\n"
+	"\t.long lj_vm_jit_ccall_c-.\n"
+	"\t.long %d\n"
+	"\t.uleb128 0\n"			/* augmentation length */
+	"\t.byte 0xe\n\t.uleb128 64\n"		/* def_cfa_offset */
+	"\t.byte 0x83\n\t.uleb128 0x2\n"	/* offset rbx */
+	"\t.byte 0x86\n\t.uleb128 0x3\n"	/* offset rbp */
+	"\t.byte 0x8c\n\t.uleb128 0x4\n"	/* offset r12 */
+	"\t.byte 0x8d\n\t.uleb128 0x5\n"	/* offset r13 */
+	"\t.byte 0x8e\n\t.uleb128 0x6\n"	/* offset r14 */
+	"\t.byte 0x8f\n\t.uleb128 0x7\n"	/* offset r15 */
+	"\t.align 8\n"
+	".LEFDE4:\n\n", (int)ctx->codesz - jcofs);
+#endif
 #endif
 #endif
 #if LJ_TARGET_LINUX && (LJ_ABI_BRANCH_TRACK || LJ_ABI_SHADOW_STACK)

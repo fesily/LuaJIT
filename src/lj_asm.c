@@ -1404,11 +1404,13 @@ static void asm_newref(ASMState *as, IRIns *ir)
   {
     IRType kt = irt_type(IR(ir->op2)->t);
     if (kt == IRT_STR) {
-      asm_newref_fast_stub(as, ir, lj_vm_newref_str_fast);
+      asm_newref_fast_stub(as, ir,
+        irref_isk(ir->op2) ? lj_vm_newref_str_fast : lj_vm_hset_str_fast);
       return;
     }
     if (kt == IRT_TAB || kt == IRT_UDATA || kt == IRT_FUNC) {
-      asm_newref_fast_stub(as, ir, lj_vm_newref_gc_fast);
+      asm_newref_fast_stub(as, ir,
+        irref_isk(ir->op2) ? lj_vm_newref_gc_fast : lj_vm_hset_gc_fast);
       return;
     }
   }
@@ -1497,6 +1499,14 @@ static void asm_call(ASMState *as, IRIns *ir)
 {
   IRRef args[CCI_NARGS_MAX];
   const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64 && !LJ_ABI_WIN
+  CCallInfo ci_fast;
+  if (ir->o == IR_CALLS && ir->op2 == IRCALL_sj_jit_ccall) {
+    ci_fast = *ci;
+    ci_fast.func = (ASMFunction)lj_vm_jit_ccall_c;
+    ci = &ci_fast;
+  }
+#endif
   asm_collectargs(as, ir, ci, args);
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
   if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit &&

@@ -318,6 +318,9 @@ LJLIB_CF(buffer_new)
   ud->udtype = UDTYPE_BUFFER;
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcref(ud->metatable, obj2gco(env));
+#ifdef STARVEJIT
+  sj_tab_mark_ever_mt(G(L), env);
+#endif
   setudataV(L, L->top++, ud);
   sbx = (SBufExt *)uddata(ud);
   lj_bufx_init(L, sbx);

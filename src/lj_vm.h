@@ -111,6 +111,7 @@ LJ_ASMF int lj_vm_errno(void);
 LJ_ASMF TValue *lj_vm_next(GCtab *t, uint32_t idx);
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
 LJ_ASMF void lj_vm_tnew_slow(void);
+LJ_ASMF void lj_vm_tnew_empty_fast(void);
 LJ_ASMF void lj_vm_tnew_arr_fast(void);
 LJ_ASMF void lj_vm_tnew_hcolo_fast(void);
 LJ_ASMF void lj_vm_tnew_hash_fast(void);
@@ -122,7 +123,10 @@ LJ_ASMF void lj_vm_tdup_skel_idx_fast(void);
 LJ_ASMF void lj_vm_tdup_skel_fast(void);
 LJ_ASMF void lj_vm_newref_str_fast(void);
 LJ_ASMF void lj_vm_newref_gc_fast(void);
+LJ_ASMF void lj_vm_hset_str_fast(void);
+LJ_ASMF void lj_vm_hset_gc_fast(void);
 LJ_ASMF void lj_vm_tnew_fb_fast(void);
+LJ_ASMF void lj_vm_tnew_fb_hashed_fast(void);
 LJ_ASMF void lj_vm_tab_len_fast(void);
 LJ_ASMF void lj_vm_tab_len_hint_fast(void);
 LJ_ASMF void lj_vm_tab_remove_shift_fast(void);
@@ -130,6 +134,10 @@ LJ_ASMF void lj_vm_tab_isempty_fast(void);
 LJ_ASMF void lj_vm_next_fast(void);
 LJ_ASMF void lj_vm_href_str_nil_fast(void);
 LJ_ASMF void lj_vm_href_str_nil_probe(void);
+#if !LJ_ABI_WIN
+LJ_ASMF int32_t lj_vm_jit_ccall_c(lua_State *L, GCfunc *fn, uint32_t meta,
+				  uint32_t type_sig, uint32_t arg_sig);
+#endif
 #endif
 #endif
 
