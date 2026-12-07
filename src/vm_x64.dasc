@@ -2640,6 +2640,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  call RC
   |  // Return from Tier-1: rbx=callee BASE, rcx=resultofs (>=0), eax=nres+1 (MULTRES).
   |  mov BASE, rbx
+  |  mov L:r15->base, BASE
   |  mov PC, [BASE-8]			// Caller PC / frame marker (untouched).
   |  mov MULTRES, RDd
   |  test PCd, FRAME_TYPE
@@ -6097,7 +6098,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]
       |  test RC, RC
       |  jnz ->vm_mjit_enter
-      |  cmp word [PC-4+PC2PROTO(sj_mjit_flags)], 0
+      |  test byte [PC-4+PC2PROTO(sj_mjit_flags)], 7
       |  jne >4
       |  movzx RAd, word [PC-4+PC2PROTO(sj_mjit_calls)]
       |  add RAd, 1
@@ -6186,7 +6187,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]
       |  test RC, RC
       |  jnz ->vm_mjit_enter
-      |  cmp word [PC-4+PC2PROTO(sj_mjit_flags)], 0
+      |  test byte [PC-4+PC2PROTO(sj_mjit_flags)], 7
       |  jne >7
       |  movzx RAd, word [PC-4+PC2PROTO(sj_mjit_calls)]
       |  add RAd, 1

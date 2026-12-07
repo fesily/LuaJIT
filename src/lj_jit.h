@@ -193,6 +193,7 @@ typedef enum {
   LJ_POST_FFRETRY	/* Suppress recording of retried fast functions. */
 #ifdef STARVEJIT
   , LJ_POST_CCALL	/* Direct leaf lua_CFunction post-execution recording. */
+  , LJ_POST_MJITCALL	/* Tier-2 -> Tier-1 Lua callee bridge post-execution recording. */
 #endif
 } PostProc;
 
@@ -698,6 +699,8 @@ typedef struct jit_State {
   uint8_t sj_ccall_nargs;
   int8_t sj_ccall_nwant;              /* -1 for MULTRES, 0..7 for fixed. */
   uint8_t sj_ccall_cbase;
+  ptrdiff_t sj_mjit_caller_ofs;       /* Stack-relative caller L->base offset for LJ_POST_MJITCALL. */
+  uint16_t sj_mjit_bridge_steps;      /* Step budget while callee executes in LJ_POST_MJITCALL. */
   GCproto *sj_ret_pt;                 /* Lowest active returned-to proto (IR_RETF). */
   const void *sj_direct_match;        /* Matched SJDirectEntry for LJ_POST_CCALL. */
   uint64_t sj_frame_start_ns;         /* Frame start monotonic ns (0 = not frame-paced). */

@@ -560,12 +560,14 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 
 #ifdef STARVEJIT
 /* Bit 7 of GCtab.nomm caches whether t.__index == t (self-indexing OOP class).
+** Bit 6 of GCtab.nomm caches whether t uses a generic property-proxy metatable.
 ** Bits 0..MM_FAST (0..5) remain the negative metamethod cache.
 ** Cleared automatically on t->nomm = 0 (any metamethod-key write) and
-** initialized to 0x7f (all fast metamethods absent, bit 7 = 0) on new/cleared tables.
+** initialized to 0x3f (all fast metamethods absent, bits 6..7 = 0) on new/cleared tables.
 */
 #define SJ_TAB_SELFIDX_BIT	0x80u
-#define SJ_TAB_NOMM_INIT	((uint8_t)~SJ_TAB_SELFIDX_BIT)
+#define SJ_TAB_PROP_PROXY_BIT	0x40u
+#define SJ_TAB_NOMM_INIT	((uint8_t)~(SJ_TAB_SELFIDX_BIT | SJ_TAB_PROP_PROXY_BIT))
 #else
 #define SJ_TAB_NOMM_INIT	((uint8_t)~0u)
 #endif
@@ -643,7 +645,7 @@ MMDEF(MMENUM)
   MM_FAST = MM_len
 } MMS;
 #ifdef STARVEJIT
-LJ_STATIC_ASSERT(MM_FAST < 7);
+LJ_STATIC_ASSERT(MM_FAST < 6);
 #endif
 
 /* GC root IDs. */

@@ -19,6 +19,12 @@
 #define SJ_MJIT_F_COMPILED	0x0001u
 #define SJ_MJIT_F_FAILED	0x0002u
 #define SJ_MJIT_F_DISABLED	0x0004u
+#define SJ_MJIT_F_NO_COMPILE	(SJ_MJIT_F_COMPILED | SJ_MJIT_F_FAILED | SJ_MJIT_F_DISABLED)
+#define SJ_MJIT_F_PROP_CHECKED	0x0010u	/* Checked for property-proxy metamethod pattern. */
+#define SJ_MJIT_F_PROP_INDEX	0x0020u	/* Generic property-proxy __index(t, k). */
+#define SJ_MJIT_F_PROP_NEWINDEX	0x0040u	/* Generic property-proxy __newindex(t, k, v). */
+#define SJ_MJIT_F_BRIDGE_ME	0x0080u	/* Callee hit Tier-2 NYI -> bridge via Tier-1. */
+#define SJ_MJIT_F_NO_BRIDGE	0x0100u	/* Blacklisted from Tier-2 -> Tier-1 bridge. */
 
 /* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes). */
 typedef struct SJMjitIC {

@@ -34,6 +34,7 @@
 #include "lj_serialize.h"
 #ifdef STARVEJIT
 #include "luajit.h"
+#include "lj_mjit.h"
 #endif
 
 /* Some local macros to save typing. Undef'd at the end. */
@@ -242,6 +243,8 @@ void sj_ccall_blacklist(lua_State *L, GCfunc *fn)
     jit_State *J = L2J(L);
     SJCCallEntry *e = sj_ccall_lookup(J, fn, 1);
     if (e) e->flags |= SJ_CCALL_BLACKLIST;
+  } else if (fn && isluafunc(fn)) {
+    funcproto(fn)->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_NO_BRIDGE;
   }
 }
 
@@ -336,6 +339,117 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   GCSize saved_gc_threshold;
   uint32_t i, copy_n;
   int nres;
+
+#if SJ_HAS_MJIT
+  /* Tier-2 -> Tier-1 Native Call Bridge for PROTO_NOJIT / BC_FNEW / blacklisted Lua callees! */
+  if (LJ_UNLIKELY(isluafunc(fn))) {
+    GCproto *pt = funcproto(fn);
+    uint32_t fsz = nargs > pt->framesize ? nargs : pt->framesize;
+    uint32_t need = (1u + LJ_FR2) + fsz + LUA_MINSTACK + 16u;
+    int32_t saved_vmstate;
+    int err;
+    if (LJ_UNLIKELY(g->sj_ccall_depth > 0 || !g->sj_mjit_active ||
+                    !pt->sj_mjit_entry || cframe_canyield(L->cframe) ||
+                    cframe + need >= tvref(L->maxstack))) {
+      if (g->sj_ccall_depth == 0 && cframe + need >= tvref(L->maxstack))
+        g->sj_ccall_grow_need = safe_ofs + need + 8u;
+      return -1;
+    }
+    saved_stack = tvref(L->stack);
+    saved_base = L->base;
+    saved_top = L->top;
+    saved_vmstate = g->vmstate;
+
+    setfuncV(L, cframe, fn);
+    c_base = cframe + 1 + LJ_FR2;
+    for (i = 0; i < nargs; i++) {
+      uint32_t at = (arg_sig >> (i * 4)) & 0xfu;
+      uint64_t mask = (uint64_t)-(int64_t)(at > IRT_TRUE);
+      c_base[i].u64 = (g->sj_ccall_raw[i] & mask) | sj_irt_tag64[at];
+#ifdef LUA_USE_ASSERT
+      checklivetv(L, &c_base[i], "sj_jit_mjit_call arg dead GC object");
+#endif
+    }
+    L->top = c_base + nargs;
+
+    saved_gc_threshold = g->gc.threshold;
+    g->gc.threshold = LJ_MAX_MEM;
+    g->sj_saved_gc_threshold = saved_gc_threshold;
+    g->sj_saved_stack = saved_stack;
+    g->sj_saved_base = saved_base;
+    g->sj_saved_jit_base = jit_base;
+    g->sj_active_ccall_fn = fn;
+    setgcref(g->sj_active_ccall_L, obj2gco(L));
+    g->sj_ccall_force_exit = 0;
+    g->sj_ccall_depth++;
+    setvmstate(g, INTERP);
+    setmref(g->jit_base, NULL);
+
+    /* lj_vm_pcall pushes a genuine cframe, enters BC_FUNCF/IFUNCF -> vm_mjit_enter -> Tier-1! */
+    err = lj_vm_pcall(L, c_base, is_multres ? 0 : (int)(nwant + 1u), 0);
+
+    g->sj_ccall_depth--;
+    setgcrefnull(g->sj_active_ccall_L);
+    cur_stack = tvref(L->stack);
+    res_top = L->top;
+
+    if (LJ_UNLIKELY(cur_stack != saved_stack)) {
+      ptrdiff_t delta = (char *)cur_stack - (char *)saved_stack;
+      cframe = (TValue *)((char *)cframe + delta);
+      c_base = (TValue *)((char *)c_base + delta);
+      saved_base = (TValue *)((char *)saved_base + delta);
+      saved_top = (TValue *)((char *)saved_top + delta);
+      jit_base = (TValue *)((char *)jit_base + delta);
+      g->sj_ccall_force_exit = 1;
+    }
+    g->vmstate = saved_vmstate;
+    setmref(g->jit_base, jit_base);
+
+    if (LJ_UNLIKELY(err != 0)) {
+      g->gc.threshold = g->sj_saved_gc_threshold;
+      L->base = saved_base;
+      lj_err_throw(L, err);
+    }
+
+    L->base = saved_base;
+    L->top = saved_top;
+    src = cframe;
+    nres = (int)(res_top - cframe);
+    if (LJ_UNLIKELY(nres < 0)) nres = 0;
+    if (LJ_LIKELY(!g->sj_ccall_force_exit)) {
+      if (nwant == 0 && !is_multres) {
+        g->gc.threshold = g->sj_saved_gc_threshold;
+        return 0;
+      }
+      if (LJ_LIKELY(!is_multres || (uint32_t)nres == nwant)) {
+        uint32_t sig = type_sig;
+        int ok = 1;
+        for (i = 0; i < nwant; i++, sig >>= 4) {
+          uint32_t exp = sig & 0xfu;
+          uint32_t got = ((int)i < nres) ? (uint32_t)itype2irt(&src[i]) : (uint32_t)IRT_NIL;
+          if (LJ_UNLIKELY(got != exp)) {
+            if (nwant == 1 && ((meta >> 17) & 1u) && got == ((type_sig >> 28) & 0xfu)) {
+              g->gc.threshold = g->sj_saved_gc_threshold;
+              return 2;
+            }
+            ok = 0;
+            break;
+          }
+          if (exp == IRT_NUM) {
+            g->sj_ccall_raw[i] = src[i].u64;
+          } else if (!irtype_ispri((IRType)exp)) {
+            g->sj_ccall_raw[i] = src[i].u64 & LJ_GCVMASK;
+          }
+        }
+        if (LJ_LIKELY(ok)) {
+          g->gc.threshold = g->sj_saved_gc_threshold;
+          return 0;
+        }
+      }
+    }
+    goto poly_exit;
+  }
+#endif
 
   /* Block re-entrant sj_jit_ccall (nested JIT trace inside a re-entering C call)
   ** and check stack headroom BEFORE calling fn->c.f(L).
@@ -481,6 +595,9 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   /* Slow / polymorphic / force-exit path: copy tagged TValues into GC-rooted
   ** g->sj_ccall_poly[] (or overflow g->sj_ccall_poly_ext[] for MULTRES > 7).
   */
+#if SJ_HAS_MJIT
+poly_exit:
+#endif
   g->gc.threshold = g->sj_saved_gc_threshold;
   copy_n = is_multres ? (uint32_t)nres : nwant;
   if (LJ_LIKELY(copy_n <= SJ_CCALL_MAXRES)) {
@@ -506,7 +623,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
 
   if (g->sj_ccall_force_exit) {
     g->sj_ccall_force_exit = 0;
-  } else {
+  } else if (iscfunc(fn)) {
     SJCCallEntry *e = sj_ccall_lookup(L2J(L), fn, 1);
     if (e && ++e->poly_exits >= 16)
       e->flags |= SJ_CCALL_BLACKLIST;
@@ -1035,6 +1152,78 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
 
 fallback:
   recff_nyi(J, rd);
+}
+
+/* Tier-2 -> Tier-1 Native Call Bridge recorder for PROTO_NOJIT / BC_IFUNCF /
+** BC_FNEW-NYI fixed-arg Lua callees. Returns 1 if bridged (sets LJ_POST_MJITCALL),
+** or 0 to fall back cleanly to normal abort. */
+int lj_ffrecord_mjitcall(jit_State *J)
+{
+#if SJ_HAS_MJIT
+  global_State *g = J2G(J);
+  TValue *frame = J->L->base - 1;
+  GCproto *pt = J->pt;
+  const BCIns *retpc;
+  BCIns callins;
+  BCOp op;
+  BCReg cbase;
+  int nwant;
+  uint32_t i, nargs = J->maxslot;
+
+  if (!g->sj_mjit_enabled || !pt || !isluafunc(J->fn)) return 0;
+  if ((g->hookmask & (LUA_MASKCALL|LUA_MASKRET|LUA_MASKLINE|LUA_MASKCOUNT))) return 0;
+  if ((pt->flags & PROTO_VARARG) ||
+      (pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED | SJ_MJIT_F_FAILED)))
+    return 0;
+  if (J->framedepth <= 0 || !frame_islua(frame)) return 0;
+  if (nargs > SJ_CCALL_MAXARGS) return 0;
+  retpc = frame_pc(frame);
+  callins = retpc[-1];
+  op = bc_op(callins);
+  if (op != BC_CALL && op != BC_CALLM) return 0;
+  cbase = bc_a(callins);
+  if (J->baseslot <= cbase + 1 + LJ_FR2) return 0;
+  if (bc_b(callins) == 0) {
+    nwant = -1;
+  } else {
+    nwant = (int)bc_b(callins) - 1;
+    if (nwant > SJ_CCALL_MAXRES) return 0;
+  }
+
+  /* Ensure callee is compiled in Tier-1 (takes ~3 us on first bridge). */
+  if (!pt->sj_mjit_entry) {
+    if (!lj_mjit_compile(J->L, pt))
+      return 0;
+  }
+
+  J->sj_direct_match = NULL;
+
+  /* Take pre-call snapshot at BC_FUNCF/BC_IFUNCF (re-executes cleanly if stack tight/yield). */
+  J->mergesnap = 0;
+  lj_snap_add(J);
+
+  /* Save call metadata and pause recording until callee returns to retpc. */
+  J->sj_ccall_fn = J->fn;
+  J->sj_ccall_caller_pt = funcproto(frame_func(frame - (cbase + 1 + LJ_FR2)));
+  J->sj_ccall_retpc = retpc;
+  J->sj_ccall_caller_lbase = frame_prevl(frame) + 1;
+  J->sj_mjit_caller_ofs = (char *)(frame_prevl(frame) + 1) - (char *)tvref(J->L->stack);
+  J->sj_mjit_bridge_steps = 0;
+  J->sj_ccall_nargs = (uint8_t)nargs;
+  J->sj_ccall_nwant = (int8_t)nwant;
+  J->sj_ccall_cbase = (uint8_t)cbase;
+  for (i = 0; i < nargs; i++)
+    J->sj_ccall_args[i] = J->base[i];
+
+  g->sj_active_ccall_fn = J->fn;
+  g->sj_ccall_reentered = 0;
+  g->sj_recording_ccall = 1;
+  J->postproc = LJ_POST_MJITCALL;
+  return 1;
+#else
+  UNUSED(J);
+  return 0;
+#endif
 }
 
 void lj_ffrecord_post_ccall(jit_State *J)

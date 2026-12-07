@@ -35,6 +35,9 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include "lj_mjit.h"
+#endif
 
 /* Some local macros to save typing. Undef'd at the end. */
 #define IR(ref)			(&J->cur.ir[(ref)])
@@ -1110,6 +1113,12 @@ static void rec_guard_no_openuv(jit_State *J, BCReg ra, int allow_close)
       }
     }
     if (!allow_close || J->framedepth != 0 || J->pt == NULL) {
+      if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+          !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+        J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        J->pt->sj_mjit_t2_cnt = 0;
+        J->pt->sj_mjit_t2_tries = 0;
+      }
       setintV(&J->errinfo, (int32_t)BC_UCLO);
       lj_trace_err_info(J, LJ_TRERR_NYIBC);
     }
@@ -1220,6 +1229,12 @@ static TRef rec_fnew(jit_State *J, BCReg ra, BCReg rd)
   J->needsnap = 1;
   return fn;
 nyi:
+  if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+      !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+    J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+    J->pt->sj_mjit_t2_cnt = 0;
+    J->pt->sj_mjit_t2_tries = 0;
+  }
   setintV(&J->errinfo, (int32_t)BC_FNEW);
   lj_trace_err_info(J, LJ_TRERR_NYIBC);
   return 0;
@@ -2693,6 +2708,14 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
 	/* Set a small, pseudo-random hotcount for a quick retry of JFUNC*. */
 	hotcount_set(J2GG(J), J->pc+1, lj_prng_u64(&J2G(J)->prng) & 15u);
       }
+#ifdef STARVEJIT
+      if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+          !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+        J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        J->pt->sj_mjit_t2_cnt = 0;
+        J->pt->sj_mjit_t2_tries = 0;
+      }
+#endif
       lj_trace_err(J, LJ_TRERR_CUNROLL);
     }
   }
@@ -3131,6 +3154,23 @@ void lj_record_ins(jit_State *J)
       J->postproc = LJ_POST_NONE;
       lj_ffrecord_post_ccall(J);
       break;
+    case LJ_POST_MJITCALL: {
+      ptrdiff_t cur_ofs = (char *)J->L->base - (char *)tvref(J->L->stack);
+      if (cur_ofs == J->sj_mjit_caller_ofs &&
+          J->pc == J->sj_ccall_retpc &&
+          J->pt == J->sj_ccall_caller_pt) {
+        J->postproc = LJ_POST_NONE;
+        lj_ffrecord_post_ccall(J);
+        break;
+      }
+      if (cur_ofs < J->sj_mjit_caller_ofs || ++J->sj_mjit_bridge_steps > 4096u) {
+        J2G(J)->sj_recording_ccall = 0;
+        J->postproc = LJ_POST_NONE;
+        sj_ccall_blacklist(J->L, J->sj_ccall_fn);
+        lj_trace_err(J, LJ_TRERR_CJITOFF);
+      }
+      return;  /* Still inside bridged Lua callee: skip recording its bytecodes. */
+    }
 #endif
     default: lj_assertJ(0, "bad post-processing mode"); break;
     }
@@ -3687,6 +3727,12 @@ void lj_record_ins(jit_State *J)
 #endif
   case BC_ILOOP:
   case BC_IFUNCF:
+#ifdef STARVEJIT
+    if (lj_ffrecord_mjitcall(J))
+      return;
+#endif
+    lj_trace_err(J, LJ_TRERR_BLACKL);
+    break;
   case BC_IFUNCV:
     lj_trace_err(J, LJ_TRERR_BLACKL);
     break;
@@ -3703,6 +3749,12 @@ void lj_record_ins(jit_State *J)
   /* -- Function headers -------------------------------------------------- */
 
   case BC_FUNCF:
+#ifdef STARVEJIT
+    if (J->pt &&
+        ((J->pt->flags & PROTO_NOJIT) || (J->pt->sj_mjit_flags & SJ_MJIT_F_BRIDGE_ME)) &&
+        lj_ffrecord_mjitcall(J))
+      return;
+#endif
     rec_func_lua(J);
     break;
   case BC_JFUNCF:

@@ -2612,7 +2612,7 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
   if (J->state == LJ_TRACE_IDLE &&
       !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
 #ifdef STARVEJIT
-    if (LJ_UNLIKELY(sj_jit_frame_budget_exceeded(J))) {
+    if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || sj_jit_frame_budget_exceeded(J))) {
       ERRNO_RESTORE
       return;
     }

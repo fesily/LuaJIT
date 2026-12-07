@@ -53,6 +53,7 @@ LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t t
 LJ_FUNC void sj_ccall_blacklist(lua_State *L, GCfunc *fn);
 LJ_FUNC void sj_ccall_abort_cleanup(global_State *g);
 LJ_FUNC void lj_ffrecord_post_ccall(jit_State *J);
+LJ_FUNC int lj_ffrecord_mjitcall(jit_State *J);
 #endif
 #endif
 
