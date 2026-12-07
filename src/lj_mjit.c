@@ -825,7 +825,7 @@ static int mjit_h_equal(lua_State *L, TValue *base, uint32_t ra,
   if ((uintptr_t)mm_base <= 1u)
     return (int)(uintptr_t)mm_base;
   {
-    int want_false = (frame_contf(mm_base) == lj_cont_condf);
+    int want_false = (frame_contf(mm_base - 1) == lj_cont_condf);
     int take = 0;
     const BCIns *osr = mjit_run_mm(L, mm_base, 2, 2, -1, &take, want_false, pc_next);
     if (osr == pc_next - 1) return 2;
@@ -843,7 +843,7 @@ static int mjit_h_comp(lua_State *L, TValue *base, uint32_t ra,
   if ((uintptr_t)mm_base <= 1u)
     return (int)(uintptr_t)mm_base;
   {
-    int want_false = (frame_contf(mm_base) == lj_cont_condf);
+    int want_false = (frame_contf(mm_base - 1) == lj_cont_condf);
     int take = 0;
     const BCIns *osr = mjit_run_mm(L, mm_base, 2, 2, -1, &take, want_false, pc_next);
     if (osr == pc_next - 1) return 2;
@@ -1471,6 +1471,7 @@ static int mjit_try_ff_fast(lua_State *L, TValue *base, GCfunc *fn, TValue *args
         sj_tab_mark_ever_mt(g, nmt);
         setgcref(t->metatable, obj2gco(nmt));
         sj_tab_clear_nometa_index(t);
+        sj_tab_mark_oop_inst(g, t, nmt);
         lj_gc_objbarriert(L, t, nmt);
       } else {
         setgcrefnull(t->metatable);
@@ -2484,6 +2485,19 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     e_patch_here(c, j_no_emt);
   }
   e_patch_here(c, j_nomt);
+  {
+    uint32_t j_no_meta, j_no_oop;
+    e_mov_rm(c, X_R11, tab_reg, OFS_TAB_MT);
+    e_test_rr(c, X_R11, X_R11);
+    j_no_meta = e_jcc_rel32(c, CC_E);
+    e_movzx8_rm(c, X_R11, X_R11, OFS_TAB_SJFLAGS);
+    e_and32_ri(c, X_R11, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT));
+    e_cmp32_ri(c, X_R11, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT));
+    j_no_oop = e_jcc_rel32(c, CC_NE);
+    e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_OOP_INST);
+    e_patch_here(c, j_no_meta);
+    e_patch_here(c, j_no_oop);
+  }
   e_cmp_rm(c, tab_reg, R_DISP, OFS_DISP_PROP_ENV);
   j_notenv = e_jcc_rel32(c, CC_NE);
   e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_PROP_SRG);
@@ -4438,6 +4452,8 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     j_slow[nslow++] = e_check_tp_clear(c, X_RDX, X_R11, LJ_TTAB);
     e_test8_mi(c, X_RDX, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_EVER_MT);
     j_slow[nslow++] = e_jcc_rel32(c, CC_E);
+    e_cmp32_mi(c, X_RCX, OFS_TAB_BLOOM, 0);
+    j_slow[nslow++] = e_jcc_rel32(c, CC_NE);		/* non-empty table -> slow (mark OOP inst keys) */
     /* If isblack(t) && iswhite(nmt), defer to C barrier before writing! */
     e_test8_mi(c, X_RCX, OFS_TAB_MARKED, (uint8_t)LJ_GC_BLACK);
     {

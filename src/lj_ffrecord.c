@@ -841,7 +841,8 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
     if (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE)
       continue;
     if (lidx >= nargs) {
-      if (kind == SJ_DARG_OPT_STR_PTR || kind == SJ_DARG_BOOL)
+      if (kind == SJ_DARG_OPT_STR_PTR || kind == SJ_DARG_OPT_UDATA_THIS ||
+          kind == SJ_DARG_BOOL)
         continue;
       return 0;
     }
@@ -850,9 +851,12 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
     if (!arg)
       return 0;
     switch (kind) {
-    case SJ_DARG_SELF_THIS: {
+    case SJ_DARG_SELF_THIS:
+    case SJ_DARG_OPT_UDATA_THIS: {
       GCudata *ud;
       const char *pay;
+      if (kind == SJ_DARG_OPT_UDATA_THIS && tref_isnil(arg) && tvisnil(av))
+        break;
       if (!tref_isudata(arg) || !tvisudata(av))
         return 0;
       ud = udataV(av);
@@ -1017,9 +1021,14 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
                 : (lidx < J->sj_ccall_nargs ? J->sj_ccall_args[lidx] : TREF_NIL);
 
     switch (kind) {
-    case SJ_DARG_SELF_THIS: {
-      TRef mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), tr, IRFL_UDATA_META);
-      TRef this_addr, this_tr;
+    case SJ_DARG_SELF_THIS:
+    case SJ_DARG_OPT_UDATA_THIS: {
+      TRef mt_tr, this_addr, this_tr;
+      if (kind == SJ_DARG_OPT_UDATA_THIS && tref_isnil(tr)) {
+        nargs_tr[i] = lj_ir_knull(J, IRT_PTR);
+        break;
+      }
+      mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), tr, IRFL_UDATA_META);
       emitir(IRTG(IR_EQ, IRT_TAB), mt_tr,
              lj_ir_kgc(J, obj2gco(exp_mt), IRT_TAB));
       if (de->min_ud_len > 0) {
@@ -1616,12 +1625,17 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
   if (tref_istab(tr) && (tref_istab(mt) || (mt && tref_isnil(mt)))) {
     TRef fref, mtref;
     RecordIndex ix;
+#if defined(STARVEJIT) && LJ_GC64
+    int sj_need_mark_oop = 0;
+#endif
     ix.tab = tr;
     copyTV(J->L, &ix.tabv, &rd->argv[0]);
     lj_record_mm_lookup(J, &ix, MM_metatable); /* Guard for no __metatable. */
 #if defined(STARVEJIT) && LJ_GC64
     if (tref_istab(mt)) {
+      GCtab *tab = tabV(&rd->argv[0]);
       GCtab *mtab = tabV(&rd->argv[1]);
+      int fresh_empty = 0;
       if (!(mtab->sj_fb_voted & SJ_TAB_EVER_MT))
         sj_tab_mark_ever_mt(J2G(J), mtab);
       if (!tref_isk(mt) && (mtab->sj_fb_voted & SJ_TAB_EVER_MT)) {
@@ -1629,11 +1643,35 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
         TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
         emitir(IRTGI(IR_NE), mbit, lj_ir_kint(J, 0));
       }
+      if (!tref_isk(tr)) {
+        IRRef tref = tref_ref(tr);
+        IRIns *tir = IR(tref);
+        if ((tir->o == IR_TNEW ||
+             (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit)) &&
+            J->chain[IR_HSTORE] <= tref && J->chain[IR_ASTORE] <= tref &&
+            J->chain[IR_NEWREF] <= tref && J->chain[IR_CALLS] <= tref &&
+            J->chain[IR_CALLXS] <= tref) {
+          fresh_empty = 1;  /* Fresh TNEW / skeleton table has 0 non-nil keys. */
+        }
+      }
+      if (!fresh_empty) {
+        if (tab->sj_str_bloom == 0) {
+          TRef bl = emitir(IRTI(IR_FLOAD), tr, IRFL_TAB_BLOOM);
+          emitir(IRTGI(IR_EQ), bl, lj_ir_kint(J, 0));
+        } else {
+          sj_tab_mark_oop_inst(J2G(J), tab, mtab);
+          sj_need_mark_oop = 1;
+        }
+      }
     }
 #endif
     fref = emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_META);
     mtref = tref_isnil(mt) ? lj_ir_knull(J, IRT_TAB) : mt;
     emitir(IRT(IR_FSTORE, IRT_TAB), fref, mtref);
+#if defined(STARVEJIT) && LJ_GC64
+    if (sj_need_mark_oop)
+      lj_ir_call(J, IRCALL_sj_tab_mark_oop_inst_jit, tr);
+#endif
 #if defined(STARVEJIT) && LJ_GC64
     {
       IRIns *tir = IR(tref_ref(tr));

@@ -156,6 +156,16 @@ LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
 /* StarveJIT host-registered direct-to-native C++ JIT intrinsic bridge. */
 #define STARVEJIT_HAS_DIRECT_CFUNC 1
 #define STARVEJIT_HAS_DIRECT_CFUNC_R12 1
+#define STARVEJIT_HAS_R28_BRIDGE_HELPERS 1
+
+LUA_API int starvejit_tab_can_setstr_norehash(void *tab_ptr, void *str_ptr);
+LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
+                                                void *str_ptr, void *ud_ptr);
+LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
+                                            void *ud_ptr);
+LUA_API int starvejit_tab_can_setint_norehash(void *tab_ptr, int32_t k);
+LUA_API int starvejit_tab_setint_tab_norehash(lua_State *L, void *tab_ptr,
+                                              int32_t k, void *val_tab_ptr);
 
 typedef enum SJDirectArgKind {
   SJ_DARG_NONE = 0,
@@ -171,7 +181,8 @@ typedef enum SJDirectArgKind {
   SJ_DARG_OUT3_PTR,       /* Implicit double * scratch buffer (no Lua arg). */
   SJ_DARG_LUA_STATE,      /* Implicit lua_State * (from g->cur_L, no Lua arg). */
   SJ_DARG_OPT_STR_PTR,    /* Optional Lua string -> const char *, or nil/absent -> NULL. */
-  SJ_DARG_TAB_PTR         /* Lua table -> GCtab * (passed as void *). */
+  SJ_DARG_TAB_PTR,        /* Lua table -> GCtab * (passed as void *). */
+  SJ_DARG_OPT_UDATA_THIS  /* Optional Lua ud matching MT/len/tag -> C++ this, or nil/absent -> NULL. */
 } SJDirectArgKind;
 
 typedef enum SJDirectRetKind {

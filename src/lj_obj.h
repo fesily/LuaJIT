@@ -306,10 +306,13 @@ typedef uint32_t StrID;		/* String ID. */
 typedef struct GCstr {
   GCHeader;
   uint8_t reserved;	/* Used by lexer for fast lookup of reserved words. */
-  uint8_t hashalg;	/* Hash algorithm (bit 0) + SJ_STR_IN_MT (bit 7). */
+  uint8_t hashalg;	/* Hash algorithm (bit 0) + SJ_STR_IN_OOP_INST (bit 6) + SJ_STR_IN_MT (bit 7). */
 #ifdef STARVEJIT
 /* Bit 7 of GCstr.hashalg marks strings ever present in any SJ_TAB_EVER_MT table
-** (metatable or __index target). Bit 0 remains the string hash algorithm selector. */
+** (metatable or __index target). Bit 6 marks strings ever present as own-keys on
+** any table whose metatable has SJ_TAB_EVER_MT | SJ_TAB_OOP_MT.
+** Bit 0 remains the string hash algorithm selector. */
+#define SJ_STR_IN_OOP_INST	0x40u
 #define SJ_STR_IN_MT		0x80u
 #endif
   StrID sid;		/* Interned string ID. */
@@ -582,6 +585,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 **   bit 3 (0x08): SJ_TAB_IS_MT2       — t is cached as an mt2; any write sets
 **                                       g->sj_mt2_index_epoch = 1.
 */
+#define SJ_TAB_OOP_MT		0x01u	/* Valid ONLY when SJ_TAB_EVER_MT is set (mt has SELFIDX/PROP_PROXY). */
 #define SJ_TAB_IS_MT2		0x08u
 #define SJ_TAB_EVER_MT		0x40u
 #define SJ_TAB_NOMETA_INDEX	0x80u
@@ -803,6 +807,7 @@ typedef struct SJProtoTpl {
   uint8_t  nchains;      /* Non-NULL collision chain count (0..32) */
   uint8_t  nomm_safe;    /* 1 if zero fast-metamethod keys -> cloned t->nomm = 0xff */
   uint8_t  fb_gen;       /* SJTNewFB generation tag (for post-template growth voting). */
+  uint8_t  retired;      /* 1 if invalidated by subsequent hbits/asize growth upgrade. */
   uint16_t fb_slot;      /* SJTNewFB slot + 1 (0 = untracked, for hbits < MAX growth). */
   uint8_t  chain_src[SJ_PROTO_TPL_MAX_CHAINS];
   uint8_t  chain_dst[SJ_PROTO_TPL_MAX_CHAINS];
@@ -937,6 +942,7 @@ typedef struct global_State {
   uint8_t sj_rec_prop_bypass;     /* Lockstep counter: Tier-2 bypassed prop-proxy metamethod. */
   uint8_t sj_prop_builtins_ok;    /* 1 iff sj_prop_env has unmodified rawget/rawset/getmetatable. */
   uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
+  uint8_t sj_oop_inst_disabled;   /* 1 if a tombstone-bearing table entered an OOP class MT. */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
   /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */

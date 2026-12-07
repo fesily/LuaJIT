@@ -1302,8 +1302,12 @@ static int api_setmetatable(lua_State *L, int idx)
   if (tvistab(o)) {
     setgcref(tabV(o)->metatable, obj2gco(mt));
     sj_tab_clear_nometa_index(tabV(o));
-    if (mt)
+    if (mt) {
+#ifdef STARVEJIT
+      sj_tab_mark_oop_inst(g, tabV(o), mt);
+#endif
       lj_gc_objbarriert(L, tabV(o), mt);
+    }
   } else if (tvisudata(o)) {
     setgcref(udataV(o)->metatable, obj2gco(mt));
     if (mt)
@@ -1364,6 +1368,7 @@ LUALIB_API void luaL_setmetatable(lua_State *L, const char *tname)
 	} else {
 	  setgcref(tabV(o)->metatable, obj2gco(mt));
 	  sj_tab_clear_nometa_index(tabV(o));
+	  sj_tab_mark_oop_inst(g, tabV(o), mt);
 	  lj_gc_objbarriert(L, tabV(o), mt);
 	}
 	return;
@@ -2717,7 +2722,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     uint8_t kind = desc->arg_kinds[i];
     uint8_t pos = desc->arg_lua_pos[i];
     uint8_t lidx;
-    if (kind == SJ_DARG_NONE || kind > SJ_DARG_TAB_PTR)
+    if (kind == SJ_DARG_NONE || kind > SJ_DARG_OPT_UDATA_THIS)
       return -1;
     entry.arg_kinds[i] = kind;
     if (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE) {
@@ -2741,7 +2746,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     entry.arg_lua_idx[i] = lidx;
     last_str_lua = (kind == SJ_DARG_STR_PTR) ? lidx : 0xff;
 
-    if (kind == SJ_DARG_SELF_THIS) {
+    if (kind == SJ_DARG_SELF_THIS || kind == SJ_DARG_OPT_UDATA_THIS) {
       has_self = 1;
     } else if (kind == SJ_DARG_STR_HASH || kind == SJ_DARG_NUM_OR_STRHASH) {
       if (!desc->str_hash_fn)

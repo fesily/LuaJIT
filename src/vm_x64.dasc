@@ -1346,6 +1346,8 @@ static void build_subroutines(BuildCtx *ctx)
 #if defined(STARVEJIT) && LJ_GC64
   |  test byte TAB:RA->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz ->fff_fallback
+  |  cmp dword TAB:RB->sj_str_bloom, 0
+  |  jne ->fff_fallback
 #endif
   |  mov TAB:RB->metatable, TAB:RA
   |  mov PC, [BASE-8]
@@ -3920,6 +3922,15 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
   |6:
+  |  mov r8, TAB:rcx->metatable
+  |  test r8, r8
+  |  jz >3
+  |  movzx r8d, byte TAB:r8->sj_fb_voted
+  |  and r8d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
+  |  cmp r8d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
+  |  jne >3
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |3:
   |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r8
   |  mov NODE:rax->key, rdx
@@ -3961,6 +3972,15 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >7
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
   |7:
+  |  mov r9, TAB:rcx->metatable
+  |  test r9, r9
+  |  jz >4
+  |  movzx r9d, byte TAB:r9->sj_fb_voted
+  |  and r9d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
+  |  cmp r9d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
+  |  jne >4
+  |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |4:
   |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r9
   |  mov NODE:r8->key, rdx
@@ -4170,6 +4190,36 @@ static void build_subroutines(BuildCtx *ctx)
   |  endbr
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
   |  je ->vm_tnew_empty_fast
+  |  // R28A-P6A: L1-resident per-closure tpl_id bypass (zero imuls, zero 192KB L2 table miss!).
+  |  movzx eax, word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)]
+  |  test eax, eax
+  |  jz >1
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_tpl_disabled)], 0
+  |  jne >1
+  |  push r8
+  |  push r9
+  |  mov r8, rdx
+  |  sub r8, [rcx+(int)offsetof(GCfuncL, pc)]
+  |  shr r8, 2
+  |  movzx r9d, word [rcx+(int)offsetof(GCfuncL, sj_tnew_pcoffs)]
+  |  cmp r8, r9
+  |  jne >2
+  |  sub eax, 1
+  |  imul rax, rax, (int)sizeof(SJProtoTpl)
+  |  add rax, [DISPATCH+DISPATCH_GL(sj_tpl_pool)]
+  |  cmp byte [rax+(int)offsetof(SJProtoTpl, retired)], 0
+  |  je >3
+  |  mov word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)], 0
+  |  jmp >2
+  |3:
+  |  push r10
+  |  add dword [DISPATCH+DISPATCH_GL(sj_tpl_clock)], 1
+  |  mov rcx, rax
+  |  jmp ->vm_tdup_skel_fast_in
+  |2:
+  |  pop r9
+  |  pop r8
+  |1:
   |  mov rax, [DISPATCH+DISPATCH_GL(sj_tnew_fb)]
   |  test rax, rax
   |  jz >9
@@ -4687,6 +4737,30 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |->vm_next_fast:
   |  endbr
+  |  // R28A-P4A: Zero-push hash-only fast path (ZERO side-exit guards in trace!).
+  |  cmp dword TAB:rcx->asize, 0
+  |  jne >8
+  |  mov eax, TAB:rcx->hmask
+  |  cmp edx, eax;  ja >4
+  |  mov rcx, TAB:rcx->node
+  |  mov edx, edx
+  |  lea rcx, [rcx+rdx*8]
+  |  lea rcx, [rcx+rdx*8]
+  |  lea rcx, [rcx+rdx*8]
+  |3:
+  |  cmp qword NODE:rcx->val, LJ_TNIL;  je >7
+  |  mov rax, rcx
+  |  add edx, 1
+  |  ret
+  |7:
+  |  add NODE:rcx, #NODE
+  |  add edx, 1
+  |  cmp edx, eax;  jbe <3
+  |4:
+  |  lea rax, NEXT_RES_PTR
+  |  mov qword [rax+qword*1], LJ_TNIL
+  |  ret
+  |8:
   |  push r8
   |  push r9
   |  mov r8d, TAB:rcx->asize

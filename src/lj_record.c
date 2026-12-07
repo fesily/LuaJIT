@@ -1389,6 +1389,19 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
         (J->parent != 0 &&
          J->cur.nins >= REF_FIRST + (J->retdepth > 0 ? 700 : 1500))) {
       sj_stop_ret = 1;
+    } else if (J->parent != 0 && J->retdepth == 0) {
+      /* R28A: A side trace of a stitched function-entry root (BC_FUNCF/BC_FUNCV
+      ** with linktype == LJ_TRLINK_STITCH) returning to a different caller proto
+      ** stops cleanly at LJ_TRLINK_RETURN instead of cloning 150+ caller paths. */
+      GCtrace *R = traceref(J, J->cur.root);
+      if (R && R->linktype == LJ_TRLINK_STITCH) {
+        BCOp rop = bc_op(R->startins);
+        if (rop == BC_FUNCF || rop == BC_FUNCV) {
+          GCfunc *cfn = frame_func(frame_prevl(frame));
+          if (!isluafunc(cfn) || funcproto(cfn) != &gcref(R->startpt)->pt)
+            sj_stop_ret = 1;
+        }
+      }
     }
 #else
     if (!frame_islua(frame) ||
@@ -2475,6 +2488,41 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 
 #if defined(STARVEJIT) && LJ_GC64
 retry_table_idx:
+  /* R28A-P2A: OOP instance own-table bypass (SJ_STR_IN_OOP_INST in GCstr.hashalg bit 6):
+  ** On hop 0 (idxchain == LJ_MAX_IDXCHAIN), if t has a metatable with EVER_MT|OOP_MT
+  ** (self-indexing or prop-proxy class), !sj_oop_inst_disabled, and
+  ** (ks->hashalg & SJ_STR_IN_OOP_INST) == 0, then ks has NEVER been inserted as an
+  ** own-key on ANY OOP instance table! Skip own-table HREF(t, ks)+HLOAD completely! */
+  if (ix->val == 0 && ix->idxchain == LJ_MAX_IDXCHAIN &&
+      tref_istab(ix->tab) && tref_isstr(ix->key) &&
+      !J2G(J)->sj_oop_inst_disabled) {
+    GCtab *t = tabV(&ix->tabv);
+    GCtab *mt = tabref(t->metatable);
+    GCstr *ks = strV(&ix->keyv);
+    if (mt && (mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
+              (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT) &&
+        (ks->hashalg & SJ_STR_IN_OOP_INST) == 0) {
+      TRef dis = emitir(IRT(IR_XLOAD, IRT_U8),
+                        lj_ir_kptr(J, &J2G(J)->sj_oop_inst_disabled), 0);
+      TRef mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), ix->tab, IRFL_TAB_META);
+      TRef mfl, mbit, ha, hbit;
+      lj_assertJ(lj_tab_getstr(t, ks) == NULL || tvisnil(lj_tab_getstr(t, ks)),
+                 "SJ_STR_IN_OOP_INST false negative on key %s", strdata(ks));
+      emitir(IRTGI(IR_EQ), dis, lj_ir_kint(J, 0));
+      emitir(IRTG(IR_NE, IRT_TAB), mt_tr, lj_ir_knull(J, IRT_TAB));
+      mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt_tr, IRFL_TAB_SJFLAGS);
+      mbit = emitir(IRTI(IR_BAND), mfl,
+                    lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
+      emitir(IRTGI(IR_EQ), mbit,
+             lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
+      ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
+      hbit = emitir(IRTI(IR_BAND), ha, lj_ir_kint(J, (int32_t)SJ_STR_IN_OOP_INST));
+      emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
+      if (lj_record_mm_lookup(J, ix, MM_index))
+        goto handlemm;
+      return TREF_NIL;
+    }
+  }
   /* P2: Global metatable-key bit (SJ_STR_IN_MT in GCstr.hashalg bit 7):
   ** On any metatable / __index lookup hop (idxchain < LJ_MAX_IDXCHAIN), if the
   ** string key has NEVER been inserted into ANY SJ_TAB_EVER_MT table anywhere

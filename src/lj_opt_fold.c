@@ -948,11 +948,14 @@ LJFOLDF(kfold_strto)
 
 /* -- Constant folding of equality checks --------------------------------- */
 
-/* Don't constant-fold away FLOAD/XLOAD checks against KNULL. */
+/* Don't constant-fold away FLOAD/XLOAD/CALLXS checks against KNULL.
+   CALLXS (SJ_DRET_UDATA Direct-Bridge leaves) returns NULL to deopt cleanly! */
 LJFOLD(EQ FLOAD KNULL)
 LJFOLD(NE FLOAD KNULL)
 LJFOLD(EQ XLOAD KNULL)
 LJFOLD(NE XLOAD KNULL)
+LJFOLD(EQ CALLXS KNULL)
+LJFOLD(NE CALLXS KNULL)
 LJFOLDX(lj_opt_cse)
 
 /* But fold all other KNULL compares, since only KNULL is equal to KNULL. */
@@ -2309,6 +2312,16 @@ LJFOLDF(fload_tab_tdup_node)
       ir_ktab(IR(fleft->op1))->hmask == 0 &&
       lj_opt_fwd_tptr(J, fins->op1))
     return lj_ir_kkptr(J, &J2G(J)->nilnode);
+  return NEXTFOLD;
+}
+
+LJFOLD(FLOAD TNEW IRFL_TAB_BLOOM)
+LJFOLDF(fload_tab_tnew_bloom)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
+      J->chain[IR_CALLXS] <= fins->op1 &&
+      lj_opt_fwd_tptr(J, fins->op1))
+    return INTFOLD(0);
   return NEXTFOLD;
 }
 

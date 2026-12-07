@@ -78,9 +78,12 @@ LJ_FUNCA TValue * LJ_FASTCALL lj_tab_newkey_gc_slow(lua_State *L, GCtab *t, GCob
 #endif
 #endif
 LJ_FUNC void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t);
+LJ_FUNC void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt);
+LJ_FUNC void LJ_FASTCALL sj_tab_mark_oop_inst_jit(lua_State *L, GCtab *t);
 #else
 LJ_FUNC GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc);
 #define sj_tab_mark_ever_mt(g, t)	((void)0)
+#define sj_tab_mark_oop_inst(g, t, mt)	((void)0)
 #endif
 #endif
 LJ_FUNC GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h);

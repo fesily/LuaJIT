@@ -1280,6 +1280,43 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   IRIns *irkey = IR(ir->op2);
   int isk = irref_isk(ir->op2);
   IRType1 kt = irkey->t;
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
+  /* R28A-P4B: pairs()-to-HREF Node* forwarding!
+  ** When key is IR_VLOAD(trvk, 1) from lj_vm_next/lj_vm_next_hash_fast on the
+  ** same table and is non-numeric (guaranteed hash Node*), and no rehash/call
+  ** intervened since trvk, forward trvk directly as the Node* without hashing! */
+  if (merge == IR_NOP && !isk && irkey->o == IR_VLOAD && irkey->op2 == 1 &&
+      !irt_isnum(kt)) {
+    IRRef vkref = irkey->op1;
+    IRRef cur_ref = (IRRef)(ir - as->ir);
+    if (vkref > REF_BASE && vkref < cur_ref) {
+      IRIns *irvk = IR(vkref);
+      int same_tab = 0;
+      if (irvk->o == IR_CALLL && irvk->op2 == IRCALL_lj_vm_next) {
+        IRRef carg = irvk->op1;
+        if (IR(carg)->o == IR_CARG && IR(carg)->op1 == ir->op1)
+          same_tab = 1;
+      }
+      if (same_tab) {
+        int safe = 1;
+        IRRef r;
+        for (r = vkref + 1; r < cur_ref; r++) {
+          IROp op = IR(r)->o;
+          if (op == IR_NEWREF || op == IR_CALLS || op == IR_CALLXS ||
+              op == IR_LOOP || op == IR_PHI) {
+            safe = 0;
+            break;
+          }
+        }
+        if (safe) {
+          if (destused)
+            ra_left(as, dest, vkref);
+          return;
+        }
+      }
+    }
+  }
+#endif
 #ifdef STARVEJIT
   int sj_numhash = irt_isnum(kt) && (!isk || ir_knum(irkey)->n != 0.0);
   if (sj_numhash) {

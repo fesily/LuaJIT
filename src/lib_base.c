@@ -139,6 +139,7 @@ LJLIB_ASM(setmetatable)		LJLIB_REC(.)
   if (mt) {
 #ifdef STARVEJIT
     sj_tab_mark_ever_mt(G(L), mt);
+    sj_tab_mark_oop_inst(G(L), t, mt);
 #endif
     lj_gc_objbarriert(L, t, mt);
   }
