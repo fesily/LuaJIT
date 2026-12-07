@@ -2320,6 +2320,7 @@ static int trace_abort(jit_State *J)
 #ifdef STARVEJIT
   J2G(J)->sj_recording_ccall = 0;
   J2G(J)->sj_ccall_reentered = 0;
+  J2G(J)->sj_rec_prop_bypass = 0;
 #endif
   lj_mcode_abort(J);
   if (J->curfinal) {
@@ -2633,6 +2634,8 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
 {
   GCtrace *P = traceref(J, J->parent);
   SnapShot *snap = &P->snap[J->exitno];
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
+    return;
   if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
       isluafunc(curr_func(J->L)) &&
       snap->count != SNAPCOUNT_DONE &&
@@ -2910,7 +2913,7 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     G(L)->sj_ccall_poly_nwant = 0;
     G(L)->sj_ccall_poly_multres = 0;
     G(L)->sj_ccall_grow_need = 0;
-    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush)) {
+    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush && G(L)->sj_ccall_depth == 0)) {
       G(L)->sj_ccall_need_flush = 0;
       if (LJ_UNLIKELY(sj_prof_vm_flag))
         sj_prof_set_flush_reason_default(J, SJ_PROF_FLUSH_CCALL_DEFER);
@@ -2977,7 +2980,7 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
       if (is_m)
         L->top = L->base + cb + nw;
     }
-    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush)) {
+    if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush && G(L)->sj_ccall_depth == 0)) {
       G(L)->sj_ccall_need_flush = 0;
       sj_was_poly = 1;
       if (LJ_UNLIKELY(sj_prof_vm_flag))

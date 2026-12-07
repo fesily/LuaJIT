@@ -777,6 +777,12 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
   }
   asize = sj_tnew_asizes[fb->asize_idx];
   hbits = fb->hbits;
+  if (fn != NULL && pcoffs > 0u && pcoffs <= 0xffffu && fn->l.sj_tnew_slot == 0 &&
+      fb->alloc_cnt >= 4u && (hbits > 0u || fb->asize_idx > 0u) &&
+      (fb->tpl_state == 4u || g->sj_tnew_tpl_disabled)) {
+    fn->l.sj_tnew_slot = (uint16_t)(slot + 1u);
+    fn->l.sj_tnew_pcoffs = (uint16_t)pcoffs;
+  }
   t = lj_tab_new(L, asize, hbits);
   if (hbits < SJ_TNEW_FB_MAX_HBITS || fb->asize_idx < SJ_TNEW_FB_MAX_AIDX) {
     t->sj_fb_slot = (uint16_t)(slot + 1u);
@@ -1210,6 +1216,13 @@ static LJ_AINLINE void sj_check_invalidate_udmt(global_State *g, const GCtab *t)
   if (LJ_UNLIKELY(tvistab(&g->registrytv) && t == tabV(&g->registrytv)))
     memset(g->sj_udmt_cache, 0, sizeof(g->sj_udmt_cache));
 #endif
+}
+
+static LJ_AINLINE void sj_check_invalidate_prop_env(global_State *g, const GCtab *t, const GCstr *s)
+{
+  if (LJ_UNLIKELY(t == g->sj_prop_env &&
+                  (s == g->sj_prop_s_rg || s == g->sj_prop_s_rs || s == g->sj_prop_s_gm)))
+    g->sj_prop_builtins_ok = 0;
 }
 
 /* Direct rehash insertion for guaranteed-unique string keys into a fresh hash part. */
@@ -1651,6 +1664,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   if (LJ_LIKELY(tvisstr(key))) {
     GCstr *s = strV(key);
     uint32_t hmask = t->hmask;
+    sj_check_invalidate_prop_env(G(L), t, s);
     if (LJ_LIKELY(hmask != 0)) {
       Node *nodebase = noderef(t->node);
       n = &nodebase[s->sid & hmask];
@@ -1974,6 +1988,7 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
   TValue k;
 #ifdef STARVEJIT
   t->nomm = 0;  /* Invalidate negative metamethod & self-index cache. */
+  sj_check_invalidate_prop_env(G(L), t, key);
 #if LJ_GC64
   if ((t->sj_str_bloom & (1u << (key->sid & 31u))))
 #endif
@@ -2101,6 +2116,8 @@ int32_t LJ_FASTCALL lj_tab_isempty(GCtab *t)
   uint32_t i, asize = t->asize;
   if (asize > 0) {
     cTValue *array = tvref(t->array);
+    if (asize > 1u && !tvisnil(&array[1])) return 0;
+    if (!tvisnil(&array[asize - 1u])) return 0;
     for (i = 0; i < asize; i++)
       if (!tvisnil(&array[i]))
         return 0;
@@ -2108,7 +2125,26 @@ int32_t LJ_FASTCALL lj_tab_isempty(GCtab *t)
   if (t->hmask > 0) {
     uint32_t hmask = t->hmask;
     Node *node = noderef(t->node);
-    for (i = 0; i <= hmask; i++)
+    /* O(1) strided quick-probes eliminate O(N^2) front-tombstone scanning
+    ** when draining large hash tables (e.g., RemoveListener)! */
+    if (!tvisnil(&node[hmask].val)) return 0;
+    if (!tvisnil(&node[hmask >> 1].val)) return 0;
+    if (hmask >= 7u) {
+      uint32_t q = (hmask + 1u) >> 2;
+      if (!tvisnil(&node[q].val) || !tvisnil(&node[q * 3u].val)) return 0;
+      if (hmask >= 31u) {
+        uint32_t e = q >> 1;
+        if (!tvisnil(&node[e].val) || !tvisnil(&node[e * 3u].val) ||
+            !tvisnil(&node[e * 5u].val) || !tvisnil(&node[e * 7u].val))
+          return 0;
+      }
+    }
+    for (i = 0; i + 3u <= hmask; i += 4u) {
+      if ((!tvisnil(&node[i].val)) | (!tvisnil(&node[i + 1u].val)) |
+          (!tvisnil(&node[i + 2u].val)) | (!tvisnil(&node[i + 3u].val)))
+        return 0;
+    }
+    for (; i <= hmask; i++)
       if (!tvisnil(&node[i].val))
         return 0;
   }

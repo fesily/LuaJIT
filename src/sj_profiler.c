@@ -2596,6 +2596,8 @@ void sj_prof_trace_exit(jit_State *J, TraceNo traceno, ExitNo exitno,
         }
         nextframe = frame;
         if (frame_islua(frame)) {
+          uintptr_t pcv = (uintptr_t)frame_pc(frame);
+          if ((pcv >> 48) != 0 || pcv < 0x10000u) break;
           frame = frame_prevl(frame);
         } else {
           frame = frame_prevd(frame);
@@ -2764,8 +2766,11 @@ static uint32_t sj_format_alloc_frame(lua_State *L, SJProfThread *th,
     cTValue *cf_chk = frame;
     if (frame_isvarg(cf_chk)) cf_chk = frame_prevd(cf_chk);
     if (cf_chk > tvref(L->stack) + LJ_FR2) {
-      cTValue *pf = frame_islua(cf_chk) ? frame_prevl(cf_chk) : frame_prevd(cf_chk);
-      if (pf > tvref(L->stack) + LJ_FR2 &&
+      uintptr_t pcv = frame_islua(cf_chk) ? (uintptr_t)frame_pc(cf_chk) : 0x10000u;
+      cTValue *pf = ((pcv >> 48) == 0 && pcv >= 0x10000u)
+                      ? (frame_islua(cf_chk) ? frame_prevl(cf_chk) : frame_prevd(cf_chk))
+                      : NULL;
+      if (pf && pf > tvref(L->stack) + LJ_FR2 &&
           sj_frame_is_func(L, pf) &&
           isluafunc(frame_func(pf)) &&
           (frame_islua(cf_chk) || frame_iscont(cf_chk))) {
@@ -2888,6 +2893,8 @@ void sj_prof_alloc_sample_slow(lua_State *L, size_t bytes, uint8_t obj_type)
           nextframe = frame;
           cTValue *prev;
           if (frame_islua(frame)) {
+            uintptr_t pcv = (uintptr_t)frame_pc(frame);
+            if ((pcv >> 48) != 0 || pcv < 0x10000u) break;
             prev = frame_prevl(frame);
           } else {
             if (frame_isvarg(frame))
@@ -3129,6 +3136,8 @@ static void sj_prof_sample_cb(void *data, lua_State *L, int samples, int vmstate
     }
     nextframe = frame;
     if (frame_islua(frame)) {
+      uintptr_t pcv = (uintptr_t)frame_pc(frame);
+      if ((pcv >> 48) != 0 || pcv < 0x10000u) break;
       frame = frame_prevl(frame);
     } else {
       if (frame_isvarg(frame))

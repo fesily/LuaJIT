@@ -434,6 +434,19 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 
 void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s)
 {
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(g->sj_prop_pkey == s)) {
+    g->sj_prop_pkey = NULL;
+    g->sj_prop_env = NULL;
+    g->sj_prop_builtins_ok = 0;
+  }
+  if (LJ_UNLIKELY(g->sj_prop_s_rg == s || g->sj_prop_s_rs == s || g->sj_prop_s_gm == s)) {
+    g->sj_prop_builtins_ok = 0;
+    if (g->sj_prop_s_rg == s) g->sj_prop_s_rg = NULL;
+    if (g->sj_prop_s_rs == s) g->sj_prop_s_rs = NULL;
+    if (g->sj_prop_s_gm == s) g->sj_prop_s_gm = NULL;
+  }
+#endif
   g->str.num--;
   lj_mem_free(g, s, lj_str_size(s->len));
 }

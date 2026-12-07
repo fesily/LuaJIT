@@ -36,10 +36,31 @@ typedef struct SJMjitIC {
   uint32_t mt_node_ofs;	/* Cached byte offset into mt->node. */
 } SJMjitIC;
 
-/* Direct-Bridge / C-call inline cache entry (16 bytes). */
+/* Monomorphic BC_GGET Inline Cache entry (24 bytes, 100% UAF-proof without GC epoch!). */
+typedef struct SJMjitGGetIC {
+  GCtab   *env;		/* Expected live fn->l.env (compared, NEVER dereferenced!). */
+  Node    *node_base;	/* Expected live env->node (compared against live env->node!). */
+  uint32_t hmask;	/* Expected live env->hmask. */
+  uint32_t node_ofs;	/* Byte offset into live env->node. */
+} SJMjitGGetIC;
+
+/* Direct-Bridge per-site BC_CALL inline cache entry (UAF-proof via GC epoch + direct_count). */
 typedef struct SJMjitCallIC {
-  const void *direct;	/* Cached const SJDirectEntry * (or NULL). */
-  lua_CFunction cfunc;	/* Cached fn->c.f that matched direct. */
+  lua_CFunction cfunc;		/* Expected fn->c.f (static text ptr, GC-safe). */
+  const void *native_fn;	/* Cached de->native_fn. */
+  uint32_t (*str_hash_fn)(const char *s, size_t len); /* Cached de->str_hash_fn. */
+  GCtab *exp_mt;		/* Expected self->metatable (valid iff epoch == sj_mjit_gc_epoch). */
+  void *expected_tag;		/* Cached de->expected_tag (or NULL). */
+  uint64_t expected_uv0_tv;	/* Expected fn->c.upvalue[0].u64 if match_uv0_lud, else 0. */
+  uint64_t epoch;		/* Cached g->sj_mjit_gc_epoch. */
+  uint32_t direct_count;	/* Cached g->sj_direct_count. */
+  uint32_t min_ud_len;		/* Cached de->min_ud_len. */
+  uint16_t tag_ofs;		/* Cached de->tag_ofs. */
+  uint16_t this_ofs;		/* Cached de->this_ofs. */
+  uint8_t arg_sig;		/* 0=uninit/unsupported, 1..10=pure-x64 arg marshalling sig. */
+  uint8_t ret_kind;		/* Cached de->ret_kind (SJ_DRET_*). */
+  uint8_t min_lua_args;		/* Effective min args required for arg_sig. */
+  uint8_t max_lua_args;		/* Cached de->nlua_args. */
 } SJMjitCallIC;
 
 /* Statistics exposed for diagnostics / benchmarks. */

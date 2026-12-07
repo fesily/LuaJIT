@@ -25,6 +25,14 @@ LJ_FUNC int lj_meta_tailcall(lua_State *L, cTValue *tv);
 LJ_FUNCA cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k);
 LJ_FUNCA TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k);
 LJ_FUNCA TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v);
+#if defined(STARVEJIT) && LJ_FR2
+LJ_FUNC int sj_meta_is_prop_proto(GCproto *pt, int is_newindex,
+				  GCstr **pkey_out, GCstr **g1_out, GCstr **g2_out);
+LJ_FUNC int sj_meta_verify_prop_builtins(lua_State *L, GCtab *env,
+					 GCstr *s_rg, GCstr *s_rs, GCstr *s_gm);
+LJ_FUNC TValue *sj_meta_tsetv_prop(lua_State *L, cTValue *o, cTValue *k,
+				   cTValue *v, int *setter_prepared);
+#endif
 LJ_FUNCA TValue *lj_meta_arith(lua_State *L, TValue *ra, cTValue *rb,
 			       cTValue *rc, BCReg op);
 LJ_FUNCA void lj_meta_bitop(lua_State *L, TValue *ra, cTValue *rb,

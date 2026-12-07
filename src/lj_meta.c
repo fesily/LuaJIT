@@ -223,10 +223,91 @@ static LJ_NOINLINE void sj_meta_classify_prop_proto(GCproto *pt)
   }
 }
 
-static LJ_AINLINE int sj_env_is_ff(GCtab *env, const GCstr *name, uint8_t ffid)
+int sj_meta_is_prop_proto(GCproto *pt, int is_newindex,
+			  GCstr **pkey_out, GCstr **g1_out, GCstr **g2_out)
+{
+  const BCIns *bc;
+  uint16_t want = is_newindex ? (uint16_t)SJ_MJIT_F_PROP_NEWINDEX
+			      : (uint16_t)SJ_MJIT_F_PROP_INDEX;
+  if (LJ_UNLIKELY(!(pt->sj_mjit_flags & SJ_MJIT_F_PROP_CHECKED)))
+    sj_meta_classify_prop_proto(pt);
+  if (!(pt->sj_mjit_flags & want)) return 0;
+  bc = proto_bc(pt);
+  if (pkey_out) *pkey_out = gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[3])));
+  if (g1_out)   *g1_out   = gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[1])));
+  if (g2_out)   *g2_out   = gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[is_newindex ? 8 : 10])));
+  return 1;
+}
+
+static LJ_AINLINE cTValue *sj_env_get_ff(GCtab *env, const GCstr *name, uint8_t ffid)
 {
   cTValue *tv = lj_tab_getstr(env, name);
-  return tv && tvisfunc(tv) && funcV(tv)->c.ffid == ffid;
+  return (tv && tvisfunc(tv) && funcV(tv)->c.ffid == ffid) ? tv : NULL;
+}
+
+/* Verify that mainthread _G has unmodified rawget/rawset/getmetatable and set
+** g->sj_prop_builtins_ok = 1 (invalidated on any write to those 3 keys on _G). */
+int sj_meta_verify_prop_builtins(lua_State *L, GCtab *env,
+				 GCstr *s_rg, GCstr *s_rs, GCstr *s_gm)
+{
+  global_State *g = G(L);
+  cTValue *tv_rg, *tv_rs, *tv_gm;
+  if (env != tabref(mainthread(g)->env) || env->hmask == 0) return 0;
+  if (LJ_LIKELY(g->sj_prop_builtins_ok && g->sj_prop_env == env))
+    return 1;
+  if (!s_rg) s_rg = g->sj_prop_s_rg ? g->sj_prop_s_rg : lj_str_newlit(L, "rawget");
+  if (!s_rs) s_rs = g->sj_prop_s_rs ? g->sj_prop_s_rs : lj_str_newlit(L, "rawset");
+  if (!s_gm) s_gm = g->sj_prop_s_gm ? g->sj_prop_s_gm : lj_str_newlit(L, "getmetatable");
+  tv_rg = sj_env_get_ff(env, s_rg, FF_rawget);
+  tv_rs = sj_env_get_ff(env, s_rs, FF_rawset);
+  tv_gm = sj_env_get_ff(env, s_gm, FF_getmetatable);
+  if (!tv_rg || !tv_rs || !tv_gm) {
+    g->sj_prop_builtins_ok = 0;
+    return 0;
+  }
+  g->sj_prop_env = env;
+  g->sj_prop_s_rg = s_rg;
+  g->sj_prop_s_rs = s_rs;
+  g->sj_prop_s_gm = s_gm;
+  g->sj_prop_env_node = noderef(env->node);
+  g->sj_prop_env_hmask = env->hmask;
+  g->sj_prop_rawget_ofs = (uint32_t)((const char *)tv_rg - (const char *)g->sj_prop_env_node);
+  g->sj_prop_rawget_tv = tv_rg->u64;
+  g->sj_prop_rawset_ofs = (uint32_t)((const char *)tv_rs - (const char *)g->sj_prop_env_node);
+  g->sj_prop_rawset_tv = tv_rs->u64;
+  g->sj_prop_getmt_ofs = (uint32_t)((const char *)tv_gm - (const char *)g->sj_prop_env_node);
+  g->sj_prop_getmt_tv = tv_gm->u64;
+  g->sj_prop_builtins_ok = 1;
+  return 1;
+}
+
+/* Populate verified _G builtin flag and mark mt with SJ_TAB_PROP_PROXY_BIT
+** ONLY when BOTH mt.__index and mt.__newindex match the same env & pkey! */
+static void sj_meta_maybe_mark_prop_mt(lua_State *L, GCtab *mt, GCtab *env,
+				       GCstr *pkey, GCstr *s_rg,
+				       GCstr *s_rs, GCstr *s_gm)
+{
+  global_State *g = G(L);
+  cTValue *mo_idx, *mo_nidx;
+  GCstr *pk1 = NULL, *pk2 = NULL;
+  if (!sj_meta_verify_prop_builtins(L, env, s_rg, s_rs, s_gm)) return;
+  if ((mt->nomm & SJ_TAB_PROP_PROXY_BIT)) return;
+  if (g->sj_prop_pkey == NULL) g->sj_prop_pkey = pkey;
+  if (g->sj_prop_pkey != pkey) return;
+  /* Require BOTH __index AND __newindex on mt to match the same prop-proxy pkey & env! */
+  mo_idx = lj_tab_getstr(mt, mmname_str(g, MM_index));
+  mo_nidx = lj_tab_getstr(mt, mmname_str(g, MM_newindex));
+  if (!mo_idx || !tvisfunc(mo_idx) || !isluafunc(funcV(mo_idx)) ||
+      tabref(funcV(mo_idx)->l.env) != env ||
+      !sj_meta_is_prop_proto(funcproto(funcV(mo_idx)), 0, &pk1, NULL, NULL) ||
+      pk1 != pkey)
+    return;
+  if (!mo_nidx || !tvisfunc(mo_nidx) || !isluafunc(funcV(mo_nidx)) ||
+      tabref(funcV(mo_nidx)->l.env) != env ||
+      !sj_meta_is_prop_proto(funcproto(funcV(mo_nidx)), 1, &pk2, NULL, NULL) ||
+      pk2 != pkey)
+    return;
+  mt->nomm |= (uint8_t)SJ_TAB_PROP_PROXY_BIT;
 }
 
 /* Returns:
@@ -239,30 +320,27 @@ static int sj_meta_try_prop_index(lua_State *L, GCtab *t, GCtab *mt,
 {
   global_State *g = G(L);
   GCproto *pt;
-  const BCIns *bc;
   GCtab *env, *ptab;
-  GCstr *pkey;
-  cTValue *ptv, *pv, *pmt, *mtv;
+  GCstr *pkey = NULL, *s_rg = NULL, *s_gm = NULL;
+  cTValue *tv_rg, *tv_gm, *ptv, *pv, *pmt, *mtv;
 
   if (!isluafunc(fn)) return 0;
   if (LJ_UNLIKELY(g->hookmask & (LUA_MASKCALL|LUA_MASKRET|LUA_MASKLINE|LUA_MASKCOUNT)))
     return 0;
 #if LJ_HASJIT
-  if (LJ_UNLIKELY(G2J(g)->state != LJ_TRACE_IDLE))
-    return 0;
+  if (LJ_UNLIKELY(G2J(g)->state != LJ_TRACE_IDLE)) {
+    if (!g->sj_rec_prop_bypass) return 0;
+    g->sj_rec_prop_bypass--;
+  }
 #endif
   pt = funcproto(fn);
-  if (LJ_UNLIKELY(!(pt->sj_mjit_flags & SJ_MJIT_F_PROP_CHECKED)))
-    sj_meta_classify_prop_proto(pt);
-  if (!(pt->sj_mjit_flags & SJ_MJIT_F_PROP_INDEX)) return 0;
+  if (!sj_meta_is_prop_proto(pt, 0, &pkey, &s_rg, &s_gm)) return 0;
 
-  bc = proto_bc(pt);
   env = tabref(fn->l.env);
-  if (LJ_UNLIKELY(!sj_env_is_ff(env, gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[1]))), FF_rawget) ||
-		  !sj_env_is_ff(env, gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[10]))), FF_getmetatable)))
-    return 0;
+  tv_rg = sj_env_get_ff(env, s_rg, FF_rawget);
+  tv_gm = sj_env_get_ff(env, s_gm, FF_getmetatable);
+  if (LJ_UNLIKELY(!tv_rg || !tv_gm)) return 0;
 
-  pkey = gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[3])));
   ptv = lj_tab_getstr(t, pkey);
   if (LJ_UNLIKELY(!ptv || !tvistab(ptv))) return 0;
   ptab = tabV(ptv);
@@ -296,7 +374,7 @@ static int sj_meta_try_prop_index(lua_State *L, GCtab *t, GCtab *mt,
   pmt = lj_tab_getstr(mt, mmname_str(g, MM_metatable));
   if (LJ_UNLIKELY(pmt && !tvisnil(pmt))) return 0;
 
-  mt->nomm |= (uint8_t)SJ_TAB_PROP_PROXY_BIT;
+  sj_meta_maybe_mark_prop_mt(L, mt, env, pkey, s_rg, NULL, s_gm);
   mtv = tvisstr(k) ? lj_tab_getstr(mt, strV(k)) : lj_tab_get(L, mt, k);
   if (mtv && !tvisnil(mtv)) {
     *res_out = mtv;
@@ -309,38 +387,40 @@ static int sj_meta_try_prop_index(lua_State *L, GCtab *t, GCtab *mt,
   return 2;  /* Chain lookup into mt's metatable. */
 }
 
-/* Returns 1 if prop_tab[k] is provably nil (caller should rawset(t, k, v)),
-** or 0 to invoke the exact Lua __newindex function (for real setters / errors). */
+/* Returns:
+**   1: prop_tab[k] is provably nil (caller should rawset(t, k, v)).
+**   2: prop_tab[k] is a real plain property table AND v != NULL AND setter_out != NULL:
+**      p[1] was updated to *v, *old_out = old p[1], *setter_out = p[2] (direct tail-call!).
+**   0: invoke exact Lua __newindex function.
+*/
 static int sj_meta_try_prop_newindex(lua_State *L, GCtab *t, GCtab *mt,
-				     GCfunc *fn, cTValue *k)
+				     GCfunc *fn, cTValue *k, cTValue *v,
+				     cTValue **setter_out, TValue *old_out)
 {
   global_State *g = G(L);
   GCproto *pt;
-  const BCIns *bc;
   GCtab *env, *ptab;
-  GCstr *pkey;
-  cTValue *ptv, *pv;
+  GCstr *pkey = NULL, *s_rg = NULL, *s_rs = NULL;
+  cTValue *tv_rg, *tv_rs, *ptv, *pv;
 
   if (!isluafunc(fn)) return 0;
   if (LJ_UNLIKELY(g->hookmask & (LUA_MASKCALL|LUA_MASKRET|LUA_MASKLINE|LUA_MASKCOUNT)))
     return 0;
 #if LJ_HASJIT
-  if (LJ_UNLIKELY(G2J(g)->state != LJ_TRACE_IDLE))
-    return 0;
+  if (LJ_UNLIKELY(G2J(g)->state != LJ_TRACE_IDLE)) {
+    if (!g->sj_rec_prop_bypass) return 0;
+    g->sj_rec_prop_bypass--;
+  }
 #endif
   if (LJ_UNLIKELY(tvisnil(k) || (tvisnum(k) && tvisnan(k)))) return 0;
   pt = funcproto(fn);
-  if (LJ_UNLIKELY(!(pt->sj_mjit_flags & SJ_MJIT_F_PROP_CHECKED)))
-    sj_meta_classify_prop_proto(pt);
-  if (!(pt->sj_mjit_flags & SJ_MJIT_F_PROP_NEWINDEX)) return 0;
+  if (!sj_meta_is_prop_proto(pt, 1, &pkey, &s_rg, &s_rs)) return 0;
 
-  bc = proto_bc(pt);
   env = tabref(fn->l.env);
-  if (LJ_UNLIKELY(!sj_env_is_ff(env, gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[1]))), FF_rawget) ||
-		  !sj_env_is_ff(env, gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[8]))), FF_rawset)))
-    return 0;
+  tv_rg = sj_env_get_ff(env, s_rg, FF_rawget);
+  tv_rs = sj_env_get_ff(env, s_rs, FF_rawset);
+  if (LJ_UNLIKELY(!tv_rg || !tv_rs)) return 0;
 
-  pkey = gco2str(proto_kgc(pt, ~(ptrdiff_t)bc_d(bc[3])));
   ptv = lj_tab_getstr(t, pkey);
   if (LJ_UNLIKELY(!ptv || !tvistab(ptv))) return 0;
   ptab = tabV(ptv);
@@ -359,9 +439,26 @@ static int sj_meta_try_prop_newindex(lua_State *L, GCtab *t, GCtab *mt,
   } else {
     pv = lj_tab_get(L, ptab, k);
   }
-  if (pv && !tvisnil(pv)) return 0;  /* Real property setter -> run exact Lua __newindex! */
+  if (pv && !tvisnil(pv)) {
+    /* Direct setter tail-call when caller supplied v and p is a plain {old, fn} table! */
+    if (v != NULL && setter_out != NULL && tvistab(pv)) {
+      GCtab *p = tabV(pv);
+      if (LJ_LIKELY(tabref(p->metatable) == NULL && inarray(p, 1))) {
+	cTValue *p2 = lj_tab_getint(p, 2);
+	if (LJ_LIKELY(p2 != NULL && tvisfunc(p2))) {
+	  TValue *p1 = arrayslot(p, 1);
+	  copyTV(L, old_out, p1);
+	  copyTV(L, p1, v);
+	  if (!tvisnil(v)) lj_gc_barriert(L, p, v);
+	  *setter_out = p2;
+	  return 2;
+	}
+      }
+    }
+    return 0;  /* Fallback to exact Lua __newindex! */
+  }
 
-  mt->nomm |= (uint8_t)SJ_TAB_PROP_PROXY_BIT;
+  sj_meta_maybe_mark_prop_mt(L, mt, env, pkey, s_rg, s_rs, NULL);
   return 1;
 }
 #endif
@@ -409,10 +506,12 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
 }
 
 /* Helper for TSET*. __newindex chain and metamethod (with checked barrier). */
-TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
+static TValue *sj_meta_tsetv_core(lua_State *L, cTValue *o, cTValue *k,
+				  cTValue *v, int *setter_prepared)
 {
   TValue tmp;
   int loop;
+  if (setter_prepared) *setter_prepared = 0;
   for (loop = 0; loop < LJ_MAX_IDXCHAIN; loop++) {
     cTValue *mo;
     if (LJ_LIKELY(tvistab(o))) {
@@ -420,36 +519,58 @@ TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
       cTValue *tv = lj_tab_get(L, t, k);
       if (LJ_LIKELY(!tvisnil(tv))) {
 	t->nomm = 0;  /* Invalidate negative metamethod cache. */
+#ifdef STARVEJIT
+	if (LJ_UNLIKELY(t == G(L)->sj_prop_env && tvisstr(k))) {
+	  GCstr *ks = strV(k);
+	  if (ks == G(L)->sj_prop_s_rg || ks == G(L)->sj_prop_s_rs || ks == G(L)->sj_prop_s_gm)
+	    G(L)->sj_prop_builtins_ok = 0;
+	}
+#endif
 	if (v) { lj_gc_barriert(L, t, v); }
 	else { lj_gc_anybarriert(L, t); }
 	return (TValue *)tv;
-      } else if (!(mo = lj_meta_fast(L, tabref(t->metatable), MM_newindex))
+      } else {
+	mo = lj_meta_fast(L, tabref(t->metatable), MM_newindex);
 #if defined(STARVEJIT) && LJ_FR2
-		 || (tvisfunc(mo) &&
-		     sj_meta_try_prop_newindex(L, t, tabref(t->metatable), funcV(mo), k))
-#endif
-		 ) {
-	t->nomm = 0;  /* Invalidate negative metamethod cache. */
-	if (tv != niltv(L)) {
-	  /* Recycled nil slot (may be hash tombstone with GC key). */
-	  if (v) {
-	    if (!tvisnil(v)) {
-	      lj_gc_barriert(L, t, k);
-	      lj_gc_barriert(L, t, v);
-	    }
-	  } else {
-	    lj_gc_anybarriert(L, t);
+	if (mo && tvisfunc(mo)) {
+	  cTValue *sfn = NULL;
+	  TValue oldv;
+	  int pr = sj_meta_try_prop_newindex(L, t, tabref(t->metatable),
+					     funcV(mo), k, v,
+					     setter_prepared ? &sfn : NULL, &oldv);
+	  if (pr == 1) {
+	    mo = NULL;  /* Direct rawset(t, k, v)! */
+	  } else if (pr == 2) {
+	    L->top = mmcall(L, lj_cont_nop, sfn, o, v);
+	    copyTV(L, L->top + 2, &oldv);
+	    *setter_prepared = 1;
+	    return NULL;
 	  }
-	  return (TValue *)tv;
 	}
-	if (tvisnil(k)) lj_err_msg(L, LJ_ERR_NILIDX);
-	else if (tvisint(k)) { setnumV(&tmp, (lua_Number)intV(k)); k = &tmp; }
-	else if (tvisnum(k) && tvisnan(k)) lj_err_msg(L, LJ_ERR_NANIDX);
-	{
-	  TValue *res = lj_tab_newkey(L, t, k);
-	  if (v) { lj_gc_barriert(L, t, v); }
-	  else { lj_gc_anybarriert(L, t); }
-	  return res;
+#endif
+	if (!mo) {
+	  t->nomm = 0;  /* Invalidate negative metamethod cache. */
+	  if (tv != niltv(L)) {
+	    /* Recycled nil slot (may be hash tombstone with GC key). */
+	    if (v) {
+	      if (!tvisnil(v)) {
+		lj_gc_barriert(L, t, k);
+		lj_gc_barriert(L, t, v);
+	      }
+	    } else {
+	      lj_gc_anybarriert(L, t);
+	    }
+	    return (TValue *)tv;
+	  }
+	  if (tvisnil(k)) lj_err_msg(L, LJ_ERR_NILIDX);
+	  else if (tvisint(k)) { setnumV(&tmp, (lua_Number)intV(k)); k = &tmp; }
+	  else if (tvisnum(k) && tvisnan(k)) lj_err_msg(L, LJ_ERR_NANIDX);
+	  {
+	    TValue *res = lj_tab_newkey(L, t, k);
+	    if (v) { lj_gc_barriert(L, t, v); }
+	    else { lj_gc_anybarriert(L, t); }
+	    return res;
+	  }
 	}
       }
     } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_newindex))) {
@@ -467,6 +588,19 @@ TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
   lj_err_msg(L, LJ_ERR_SETLOOP);
   return NULL;  /* unreachable */
 }
+
+TValue *lj_meta_tsetv(lua_State *L, cTValue *o, cTValue *k, cTValue *v)
+{
+  return sj_meta_tsetv_core(L, o, k, v, NULL);
+}
+
+#if defined(STARVEJIT) && LJ_FR2
+TValue *sj_meta_tsetv_prop(lua_State *L, cTValue *o, cTValue *k,
+			   cTValue *v, int *setter_prepared)
+{
+  return sj_meta_tsetv_core(L, o, k, v, setter_prepared);
+}
+#endif
 
 TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
 {

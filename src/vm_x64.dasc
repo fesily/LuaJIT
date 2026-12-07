@@ -2636,16 +2636,25 @@ static void build_subroutines(BuildCtx *ctx)
   |  // Tier-1 ABI: r14=DISPATCH, r15=L, rbx=BASE, rbp=KBASE (callee-saved via push/pop rbp).
   |  mov rbx, BASE
   |  mov r15, SAVE_L
+  |  mov L:r15->base, rbx
   |  mov edx, 256			// Missing params already padded by IFUNCF/IFUNCV.
   |  call RC
   |  // Return from Tier-1: rbx=callee BASE, rcx=resultofs (>=0), eax=nres+1 (MULTRES).
   |  mov BASE, rbx
-  |  mov L:r15->base, BASE
   |  mov PC, [BASE-8]			// Caller PC / frame marker (untouched).
   |  mov MULTRES, RDd
   |  test PCd, FRAME_TYPE
-  |  jnz ->vm_return
+  |  jnz >1
+  |  // Restore L->base to caller_base BEFORE BC_RET_Z overwrites [BASE-8]!
+  |  movzx RBd, byte [PC-3]
+  |  lea RB, [RB*8+16]
+  |  neg RB
+  |  add RB, BASE
+  |  mov L:r15->base, RB
   |  jmp ->BC_RET_Z
+  |1:
+  |  mov L:r15->base, BASE
+  |  jmp ->vm_return
   |
   |->vm_mjit_osr_exit:
   |  // Entry from Tier-1: r14=DISPATCH, r15=L, rbx=BASE, rax=target BCIns* pc.
@@ -2663,6 +2672,44 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  set_vmstate INTERP
   |  ins_next
+  |
+  |->vm_mjit_direct_call:
+  |  // Direct native Tier-2 -> Tier-1 bridge trampoline (bypasses vm_pcall + BC_JFUNCF!).
+  |  // (lua_State *L, TValue *base, int nres1, void *entry)
+  |  // POSIX x64: CARG1=rdi (L), CARG2=rsi (c_base), CARG3=edx (nres1), CARG4=rcx (entry)
+  |  endbr
+  |  saveregs
+  |  mov SAVE_ERRF, 0
+  |  mov SAVE_NRES, CARG3d
+  |  mov SAVE_L, CARG1
+  |  mov r15, CARG1			// r15 = L (Tier-1 ABI)
+  |  mov rbx, CARG2			// rbx = c_base (Tier-1 BASE)
+  |  mov r14, L:r15->glref		// r14 = DISPATCH
+  |  mov rax, L:r15->cframe		// rax = previous cframe
+  |  mov SAVE_CFRAME, rax
+  |  mov SAVE_PC, r15			// Any value outside of bytecode is ok.
+  |  add r14, GG_G2DISP
+  |  mov L:r15->cframe, rsp
+  |  mov [r14+DISPATCH_GL(cur_L)], r15
+  |  set_vmstate INTERP
+  |  // Frame marker: [c_base - 8] = (c_base - L->base) + FRAME_CP
+  |  mov rax, rbx
+  |  sub rax, L:r15->base
+  |  add rax, FRAME_CP
+  |  mov [rbx-8], rax
+  |  // edx = nargs + 1 = ((L->top - c_base) >> 3) + 1
+  |  mov rdx, L:r15->top
+  |  sub rdx, rbx
+  |  shr edx, 3
+  |  add edx, 1
+  |  mov L:r15->base, rbx
+  |  call CARG4				// Direct native call to pt->sj_mjit_entry!
+  |  // Return from Tier-1: rbx=callee BASE, rcx(RA)=resultofs (>=0), eax(RDd)=nres+1.
+  |  mov BASE, rbx
+  |  mov L:r15->base, BASE
+  |  mov PC, [BASE-8]			// Fetch FRAME_CP + delta!
+  |  mov MULTRES, RDd
+  |  jmp ->vm_return
   |.endif
 #endif
   |
@@ -5164,6 +5211,19 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov STR:RC, [KBASE+RC*8]
     |  checktab TAB:RB, ->vmeta_tsets
     |->BC_TSETS_Z:	// RB = GCtab *, RC = GCstr *
+#ifdef STARVEJIT
+    |  cmp TAB:RB, [DISPATCH+DISPATCH_GL(sj_prop_env)]
+    |  jne >9
+    |  cmp STR:RC, [DISPATCH+DISPATCH_GL(sj_prop_s_rg)]
+    |  je >1
+    |  cmp STR:RC, [DISPATCH+DISPATCH_GL(sj_prop_s_rs)]
+    |  je >1
+    |  cmp STR:RC, [DISPATCH+DISPATCH_GL(sj_prop_s_gm)]
+    |  jne >9
+    |1:
+    |  mov byte [DISPATCH+DISPATCH_GL(sj_prop_builtins_ok)], 0
+    |9:
+#endif
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE

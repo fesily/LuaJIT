@@ -869,15 +869,16 @@ typedef struct global_State {
 #ifdef STARVEJIT
   uint8_t sj_recording_ccall;     /* Currently recording C call via LJ_POST_CCALL. */
   uint8_t sj_ccall_reentered;     /* C call re-entered Lua/GC/hook during recording. */
-  uint8_t sj_in_jit_ccall;        /* Currently inside sj_jit_ccall() at runtime. */
-  uint8_t sj_ccall_depth;         /* Active sj_jit_ccall frames on C stack (blocks re-entry). */
-  uint8_t sj_ccall_force_exit;    /* Runtime C call re-entered/grew stack; force exit. */
+  uint8_t sj_in_jit_ccall;        /* Currently inside C fn->c.f(L) in sj_jit_ccall(). */
+  uint8_t sj_ccall_depth;         /* Active re-entrant sj_jit_ccall frames (0..SJ_CCALL_MAX_DEPTH). */
+  uint8_t sj_ccall_force_exit;    /* Runtime C/bridge call re-entered/grew stack; force exit. */
   uint8_t sj_ccall_need_flush;    /* Deferred lj_trace_flushall requested during sj_jit_ccall. */
   uint8_t sj_ccall_poly_flag;     /* Pending post-call result copy in lj_trace_exit. */
   uint8_t sj_ccall_poly_cbase;    /* Destination caller slot for poly exit copy. */
   uint8_t sj_ccall_poly_multres;  /* Whether to set L->top = L->base + cbase + nwant. */
   uint32_t sj_ccall_poly_nwant;   /* Number of results to copy in lj_trace_exit. */
   uint32_t sj_ccall_grow_need;    /* Stack headroom needed after -1 exit in lj_trace_exit. */
+  struct SJCCallFrame *sj_ccall_prev; /* C-stack saved outer sj_jit_ccall frame (depth >= 2). */
   GCfunc *sj_active_ccall_fn;     /* Active C function being recorded or executed. */
   GCRef sj_active_ccall_L;        /* Active lua_State executing sj_jit_ccall. */
   GCSize sj_saved_gc_threshold;   /* Saved g->gc.threshold during sj_jit_ccall. */
@@ -913,9 +914,24 @@ typedef struct global_State {
   uint8_t sj_mjit_active;         /* 1 iff enabled && JIT_F_ON && no hooks/rec/prof. */
   uint16_t sj_mjit_hotfunc;       /* Call count threshold for Tier-1 compilation. */
   uint16_t sj_mjit_t2_hotfunc;    /* Tier-1 calls before Tier-2 func promotion (0=off). */
-  uint16_t sj_mjit_pad;
+  uint8_t sj_rec_prop_bypass;     /* Lockstep counter: Tier-2 bypassed prop-proxy metamethod. */
+  uint8_t sj_prop_builtins_ok;    /* 1 iff sj_prop_env has unmodified rawget/rawset/getmetatable. */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
+  /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */
+  GCstr *sj_prop_pkey;            /* Backing key string (e.g. "_"), cleared in lj_str_free. */
+  GCstr *sj_prop_s_rg;            /* Cached "rawget" GCstr*, cleared in lj_str_free. */
+  GCstr *sj_prop_s_rs;            /* Cached "rawset" GCstr*, cleared in lj_str_free. */
+  GCstr *sj_prop_s_gm;            /* Cached "getmetatable" GCstr*, cleared in lj_str_free. */
+  GCtab *sj_prop_env;             /* Verified mainthread env table (_G). */
+  Node *sj_prop_env_node;         /* Verified env->node pointer (catches rehash). */
+  uint32_t sj_prop_env_hmask;     /* Verified env->hmask. */
+  uint32_t sj_prop_rawget_ofs;    /* Byte offset into env->node for "rawget". */
+  uint32_t sj_prop_rawset_ofs;    /* Byte offset into env->node for "rawset". */
+  uint32_t sj_prop_getmt_ofs;     /* Byte offset into env->node for "getmetatable". */
+  uint64_t sj_prop_rawget_tv;     /* Expected tagged TValue for rawget (FF_rawget). */
+  uint64_t sj_prop_rawset_tv;     /* Expected tagged TValue for rawset (FF_rawset). */
+  uint64_t sj_prop_getmt_tv;      /* Expected tagged TValue for getmetatable. */
 #ifdef SJ_USE_SLAB
   SJSlabState sj_slab;            /* 22-class segregated slab allocator (MUST be last). */
 #endif
