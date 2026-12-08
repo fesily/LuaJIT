@@ -4793,8 +4793,8 @@ void lj_record_setup(jit_State *J)
         lj_trace_err(J, LJ_TRERR_BLACKL);
       }
     }
-    if (T->snap[J->exitno].count >=
-        sj_eff_hotexit(J, T, J->exitno) + J->param[JIT_P_tryside]) {
+    if (T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +
+				    J->param[JIT_P_tryside]) {
 #else
     if ((traceref(J, J->cur.root)->nchild >= J->param[JIT_P_maxside] ||
 	 T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +
