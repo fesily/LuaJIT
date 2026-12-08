@@ -311,7 +311,9 @@ typedef struct GCstr {
 /* Bit 7 of GCstr.hashalg marks strings ever present in any SJ_TAB_EVER_MT table
 ** (metatable or __index target). Bit 6 marks strings ever present as own-keys on
 ** any table whose metatable has SJ_TAB_EVER_MT | SJ_TAB_OOP_MT.
+** Bit 5 marks the 18 core Lua stdlib keys watched by g->sj_g_std_epoch (R31A-P5b).
 ** Bit 0 remains the string hash algorithm selector. */
+#define SJ_STR_STD_GKEY		0x20u
 #define SJ_STR_IN_OOP_INST	0x40u
 #define SJ_STR_IN_MT		0x80u
 #endif
@@ -816,6 +818,9 @@ typedef struct SJProtoTpl {
   uint8_t  fb_gen;       /* SJTNewFB generation tag (for post-template growth voting). */
   uint8_t  retired;      /* 1 if invalidated by subsequent hbits/asize growth upgrade. */
   uint16_t fb_slot;      /* SJTNewFB slot + 1 (0 = untracked, for hbits < MAX growth). */
+  uint16_t upgrade_id;   /* R31A-P2: 1-based upgraded SJProtoTpl index (0 = none). */
+  uint8_t  upgrade_hbits;/* R31A-P2: Upgraded hbits when retired (0 = none). */
+  uint8_t  pad_;         /* Alignment padding. */
   uint8_t  chain_src[SJ_PROTO_TPL_MAX_CHAINS];
   uint8_t  chain_dst[SJ_PROTO_TPL_MAX_CHAINS];
 } SJProtoTpl;
@@ -950,6 +955,8 @@ typedef struct global_State {
   uint8_t sj_prop_builtins_ok;    /* 1 iff sj_prop_env has unmodified rawget/rawset/getmetatable. */
   uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
   uint8_t sj_oop_inst_disabled;   /* 1 if a tombstone-bearing table entered an OOP class MT. */
+  uint8_t sj_g_std_epoch;         /* R31A-P5b: 0 while core stdlib keys in sj_g_std_env unmodified. */
+  GCtab *sj_g_std_env;            /* R31A-P5b: mainthread(g)->env once armed (NULL until armed). */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
   /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */
@@ -1456,6 +1463,34 @@ static LJ_AINLINE void sj_tab_on_str_insert(GCtab *t, GCstr *s)
 #else
 #define lj_ptr_sign(ptr, ctx) (ptr)
 #define lj_ptr_strip(ptr) (ptr)
+/* R31A-P5b: Pure-generic matcher for the 18 core Lua 5.1 stdlib global keys. */
+static LJ_AINLINE int sj_is_std_gkey_str(const GCstr *s)
+{
+  MSize len = s->len;
+  const char *p;
+  if (len < 4u || len > 12u) return 0;
+  p = strdata(s);
+  switch (len) {
+  case 4u:
+    return (memcmp(p, "next", 4) == 0 || memcmp(p, "type", 4) == 0 ||
+            memcmp(p, "math", 4) == 0);
+  case 5u:
+    return (memcmp(p, "pairs", 5) == 0 || memcmp(p, "pcall", 5) == 0 ||
+            memcmp(p, "table", 5) == 0);
+  case 6u:
+    return (memcmp(p, "ipairs", 6) == 0 || memcmp(p, "assert", 6) == 0 ||
+            memcmp(p, "select", 6) == 0 || memcmp(p, "rawget", 6) == 0 ||
+            memcmp(p, "rawset", 6) == 0 || memcmp(p, "unpack", 6) == 0 ||
+            memcmp(p, "xpcall", 6) == 0 || memcmp(p, "string", 6) == 0);
+  case 8u:
+    return (memcmp(p, "tostring", 8) == 0 || memcmp(p, "tonumber", 8) == 0);
+  case 12u:
+    return (memcmp(p, "setmetatable", 12) == 0 || memcmp(p, "getmetatable", 12) == 0);
+  default:
+    return 0;
+  }
+}
+
 #endif
 
 #endif

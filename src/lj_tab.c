@@ -306,8 +306,26 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
   GCtab *t;
   Node *node;
   uint32_t i, nchains;
-  size_t node_sz = (size_t)ptpl->hsize * sizeof(Node);
-  int colo_hash = (ptpl->hbits >= 1u && ptpl->hbits <= SJ_TAB_COLO_HASH_MAX);
+  size_t node_sz;
+  int colo_hash;
+  if (LJ_UNLIKELY(ptpl->retired)) {
+    while (ptpl->retired && ptpl->upgrade_id >= 1u &&
+           ptpl->upgrade_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
+      ptpl = &g->sj_tpl_pool[ptpl->upgrade_id - 1u];
+    }
+    if (ptpl->retired && ptpl->upgrade_hbits >= 1u &&
+        ptpl->upgrade_hbits <= SJ_SLAB_MAX_HBITS) {
+      t = lj_tab_new(L, 0, ptpl->upgrade_hbits);
+      if (ptpl->upgrade_hbits < SJ_TNEW_FB_MAX_HBITS) {
+        t->sj_fb_slot = (uint16_t)(ptpl->fb_slot & SJ_TAB_FB_SLOT_MASK);
+        t->sj_fb_gen = ptpl->fb_gen;
+        t->sj_fb_voted = 0;
+      }
+      return t;
+    }
+  }
+  node_sz = (size_t)ptpl->hsize * sizeof(Node);
+  colo_hash = (ptpl->hbits >= 1u && ptpl->hbits <= SJ_TAB_COLO_HASH_MAX);
 #ifdef SJ_USE_SLAB
   if (LJ_LIKELY(!g->sj_prof_alloc_on)) {
     if (colo_hash) {
@@ -541,6 +559,9 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   ptpl->nomm_safe = nomm_safe;
   ptpl->fb_gen = fb->gen;
   ptpl->retired = 0;
+  ptpl->upgrade_id = 0;
+  ptpl->upgrade_hbits = 0;
+  ptpl->pad_ = 0;
   {
     uint16_t fbs = (uint16_t)(fb_slot_idx + 1u);
     for (i = 0; i < hsize; i++) {
@@ -558,6 +579,12 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   }
   gc_tpl->sj_fb_slot = (uint16_t)(0x8000u | tpl_idx);
   g->sj_tpl_count = (uint16_t)(idx + 1u);
+  /* R31A-P2: Link retired predecessor skeleton to this upgraded replacement. */
+  if (fb->tpl_id >= 1u && fb->tpl_id <= idx && g->sj_tpl_pool != NULL) {
+    SJProtoTpl *old_tpl = &g->sj_tpl_pool[fb->tpl_id - 1u];
+    old_tpl->upgrade_id = tpl_idx;
+    old_tpl->upgrade_hbits = (uint8_t)hbits;
+  }
   fb->tpl_id = tpl_idx;
   fb->tpl_state = 3;
 }
@@ -1224,6 +1251,8 @@ static LJ_AINLINE void sj_check_invalidate_prop_env(global_State *g, const GCtab
   if (LJ_UNLIKELY(t == g->sj_prop_env &&
                   (s == g->sj_prop_s_rg || s == g->sj_prop_s_rs || s == g->sj_prop_s_gm)))
     g->sj_prop_builtins_ok = 0;
+  if (LJ_UNLIKELY(t == g->sj_g_std_env && (s->hashalg & SJ_STR_STD_GKEY)))
+    g->sj_g_std_epoch = 1;
 }
 
 /* Direct rehash insertion for guaranteed-unique string keys into a fresh hash part. */
@@ -1525,12 +1554,20 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	      fb->h_lvl_votes[lvl - 1u] = 0;
 	      if (fb->tpl_state == 3u) {
 	        /* Upgrade proto-template to larger hbits: re-probe once at new size
-	        ** (or disable template if hbits > SJ_SLAB_MAX_HBITS). */
-	        if (fb->tpl_id >= 1u && fb->tpl_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL)
-	          g->sj_tpl_pool[fb->tpl_id - 1u].retired = 1;
+	        ** (or disable template if hbits > SJ_SLAB_MAX_HBITS). Keep fb->tpl_id
+	        ** pointing at the retired skeleton so sj_tpl_build links upgrade_id! */
+	        if (fb->tpl_id >= 1u && fb->tpl_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
+	          SJProtoTpl *old_tpl = &g->sj_tpl_pool[fb->tpl_id - 1u];
+	          old_tpl->retired = 1;
+	          old_tpl->upgrade_hbits = fb->hbits;
+	        }
 	        fb->tpl_state = (fb->hbits <= SJ_SLAB_MAX_HBITS) ? 0u : 4u;
-	        fb->tpl_id = (fb->hbits <= SJ_SLAB_MAX_HBITS) ? 0u : 0xffffu;
+	        if (fb->hbits > SJ_SLAB_MAX_HBITS)
+	          fb->tpl_id = 0xffffu;
 	        fb->probe_idx = 0;
+	      } else if (fb->tpl_state < 3u && fb->tpl_id >= 1u &&
+	                 fb->tpl_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
+	        g->sj_tpl_pool[fb->tpl_id - 1u].upgrade_hbits = fb->hbits;
 	      }
 	    }
 	  }
@@ -1545,8 +1582,10 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	    fb->asize_idx++;
 	    fb->a_votes = 0;
 	    if (fb->tpl_state == 3u) {
-	      if (fb->tpl_id >= 1u && fb->tpl_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL)
+	      if (fb->tpl_id >= 1u && fb->tpl_id <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
 	        g->sj_tpl_pool[fb->tpl_id - 1u].retired = 1;
+	        g->sj_tpl_pool[fb->tpl_id - 1u].upgrade_hbits = 0;
+	      }
 	      fb->tpl_state = 4;
 	      fb->tpl_id = 0xffffu;
 	      fb->probe_idx = 0;

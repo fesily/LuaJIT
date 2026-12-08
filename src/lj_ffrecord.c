@@ -2168,6 +2168,60 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
             int32_t empty = lj_tab_isempty(t);
             if (!empty && sj_tab_proven_nonempty(J, tref_ref(tab))) {
               J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
+            } else if (t->hmask == 0 && t->asize <= 2u) {
+              /* R31A-P4a: Inline tiny array-only emptiness check (enables S2L
+              ** forwarding from table.remove, zero stub call!). */
+              TRef tr_asize = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_ASIZE);
+              TRef tr_hmask = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_HMASK);
+              emitir(IRTGI(IR_EQ), tr_asize, lj_ir_kint(J, (int32_t)t->asize));
+              emitir(IRTGI(IR_EQ), tr_hmask, lj_ir_kint(J, 0));
+              if (t->asize > 0) {
+                TRef array = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
+                if (empty) {
+                  uint32_t ai;
+                  for (ai = 0; ai < t->asize; ai++) {
+                    TRef aref = emitir(IRT(IR_AREF, IRT_PGC), array,
+                                       lj_ir_kint(J, (int32_t)ai));
+                    emitir(IRTG(IR_ALOAD, IRT_NIL), aref, 0);
+                  }
+                } else {
+                  uint32_t ai = (t->asize > 1u && !tvisnil(&tvref(t->array)[1]))
+                                ? 1u : 0u;
+                  TRef aref = emitir(IRT(IR_AREF, IRT_PGC), array,
+                                     lj_ir_kint(J, (int32_t)ai));
+                  IRType vt = itype2irt(&tvref(t->array)[ai]);
+                  (void)emitir(IRTG(IR_ALOAD, vt), aref, 0);
+                }
+              }
+              J->base[0] = empty ? TREF_NIL : (TREF_TRUE | TREF_NONNIL_TMP);
+#if LJ_GC64 && LJ_LE
+            } else if (t->asize == 0 && t->hmask == 1u) {
+              /* R31A-P4a: Inline 2-node hash-only emptiness check (2 x64 cmps,
+              ** zero stub call; uses IRXLOAD_VOLATILE so HSTORE cannot reorder). */
+              TRef tr_asize = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_ASIZE);
+              TRef tr_hmask = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_HMASK);
+              TRef tr_node;
+              emitir(IRTGI(IR_EQ), tr_asize, lj_ir_kint(J, 0));
+              emitir(IRTGI(IR_EQ), tr_hmask, lj_ir_kint(J, 1));
+              tr_node = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_NODE);
+              if (empty) {
+                TRef p0 = emitir(IRT(IR_ADD, IRT_PGC), tr_node, lj_ir_kintpgc(J, 4));
+                TRef v0 = emitir(IRT(IR_XLOAD, IRT_INT), p0, IRXLOAD_VOLATILE);
+                TRef p1 = emitir(IRT(IR_ADD, IRT_PGC), tr_node,
+                                 lj_ir_kintpgc(J, (int32_t)sizeof(Node) + 4));
+                TRef v1 = emitir(IRT(IR_XLOAD, IRT_INT), p1, IRXLOAD_VOLATILE);
+                emitir(IRTGI(IR_EQ), v0, lj_ir_kint(J, -1));
+                emitir(IRTGI(IR_EQ), v1, lj_ir_kint(J, -1));
+                J->base[0] = TREF_NIL;
+              } else {
+                Node *n = noderef(t->node);
+                int32_t ofs = !tvisnil(&n[0].val) ? 4 : ((int32_t)sizeof(Node) + 4);
+                TRef p = emitir(IRT(IR_ADD, IRT_PGC), tr_node, lj_ir_kintpgc(J, ofs));
+                TRef v = emitir(IRT(IR_XLOAD, IRT_INT), p, IRXLOAD_VOLATILE);
+                emitir(IRTGI(IR_NE), v, lj_ir_kint(J, -1));
+                J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
+              }
+#endif
             } else {
               TRef tr = lj_ir_call(J, IRCALL_lj_tab_isempty, tab);
               if (empty) {
@@ -3252,6 +3306,8 @@ static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
       emitir(IRTGI(IR_GE), trpos, lj_ir_kint(J, 1));
       if (pos == len)
         emitir(IRTGI(IR_EQ), trpos, trlen);
+      else if (pos + 1 == len)
+        emitir(IRTGI(IR_EQ), emitir(IRTI(IR_ADD), trpos, lj_ir_kint(J, 1)), trlen);
       else
         emitir(IRTGI(IR_LT), trpos, trlen);
     }
@@ -3271,6 +3327,28 @@ static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
         rd->nres = 0;
       }
       emitir(IRT(IR_ASTORE, IRT_NIL), aref, TREF_NIL);
+      J->needsnap = 1;
+    } else if (pos + 1 == len) {
+      /* R31A-P4c: Inline 1-element shift (pos + 1 == len): 3 pure IR ops,
+      ** zero IRCALL_lj_tab_remove_shift, zero IR_CALLS alias barrier! */
+      TRef aref_pos, aref_len, v_end;
+      IRType vt_end;
+      array = emitir(IRT(IR_FLOAD, IRT_PGC), trtab, IRFL_TAB_ARRAY);
+      aref_pos = emitir(IRT(IR_AREF, IRT_PGC), array, trpos);
+      aref_len = emitir(IRT(IR_AREF, IRT_PGC), array, trlen);
+      if (need_res) {
+        IRType vt = itype2irt(arrayslot(t, pos));
+        TRef val = emitir(IRTG(IR_ALOAD, vt), aref_pos, 0);
+        J->base[0] = irtype_ispri(vt) ? TREF_PRI(vt) : val;
+        rd->nres = 1;
+      } else {
+        rd->nres = 0;
+      }
+      vt_end = itype2irt(arrayslot(t, len));
+      v_end = emitir(IRTG(IR_ALOAD, vt_end), aref_len, 0);
+      if (irtype_ispri(vt_end)) v_end = TREF_PRI(vt_end);
+      emitir(IRT(IR_ASTORE, vt_end), aref_pos, v_end);
+      emitir(IRT(IR_ASTORE, IRT_NIL), aref_len, TREF_NIL);
       J->needsnap = 1;
     } else {
       /* Middle array removal: optional ALOAD before shift, then memmove C helper. */
@@ -3342,6 +3420,13 @@ static void LJ_FASTCALL recff_table_clear(jit_State *J, RecordFFData *rd)
                lj_ir_kptr(J, &J2G(J)->sj_prop_builtins_ok), lj_ir_kint(J, 0));
       else
         emitir(IRTG(IR_NE, IRT_TAB), tr, lj_ir_ktab(J, J2G(J)->sj_prop_env));
+    }
+    if (J2G(J)->sj_g_std_env != NULL && J2G(J)->sj_g_std_epoch == 0) {
+      if (tabV(&rd->argv[0]) == J2G(J)->sj_g_std_env)
+        emitir(IRT(IR_XSTORE, IRT_U8),
+               lj_ir_kptr(J, &J2G(J)->sj_g_std_epoch), lj_ir_kint(J, 1));
+      else
+        emitir(IRTG(IR_NE, IRT_TAB), tr, lj_ir_ktab(J, J2G(J)->sj_g_std_env));
     }
 #endif
     lj_ir_call(J, IRCALL_lj_tab_clear, tr);

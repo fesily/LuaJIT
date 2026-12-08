@@ -670,7 +670,8 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
 	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0) {
 #ifdef STARVEJIT
 	if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
-	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)) &&
+	    (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
 	  J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
 	  J->pt->sj_mjit_t2_cnt = 0;
 	  J->pt->sj_mjit_t2_tries = 0;
@@ -685,7 +686,8 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
     if (--J->loopunroll < 0) {
 #ifdef STARVEJIT
       if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
-	  !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
+	  !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)) &&
+	  (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
 	J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
 	J->pt->sj_mjit_t2_cnt = 0;
 	J->pt->sj_mjit_t2_tries = 0;
@@ -2314,23 +2316,59 @@ static void rec_check_mt2_write(jit_State *J, const RecordIndex *ix)
 static void rec_invalidate_prop_env(jit_State *J, const RecordIndex *ix)
 {
   global_State *g = J2G(J);
-  if (g->sj_prop_env == NULL || !tref_isstr(ix->key)) return;
-  if (tref_isk(ix->key)) {
-    GCstr *ks = strV(&ix->keyv);
-    if (ks == g->sj_prop_s_rg || ks == g->sj_prop_s_rs || ks == g->sj_prop_s_gm) {
+  if (!tref_isstr(ix->key)) return;
+  if (g->sj_prop_env != NULL) {
+    if (tref_isk(ix->key)) {
+      GCstr *ks = strV(&ix->keyv);
+      if (ks == g->sj_prop_s_rg || ks == g->sj_prop_s_rs || ks == g->sj_prop_s_gm) {
+        if (tabV(&ix->tabv) == g->sj_prop_env)
+          emitir(IRT(IR_XSTORE, IRT_U8),
+                 lj_ir_kptr(J, &g->sj_prop_builtins_ok), lj_ir_kint(J, 0));
+        else
+          emitir(IRTG(IR_NE, IRT_TAB), ix->tab, lj_ir_ktab(J, g->sj_prop_env));
+      }
+    } else {
       if (tabV(&ix->tabv) == g->sj_prop_env)
-	emitir(IRT(IR_XSTORE, IRT_U8),
-	       lj_ir_kptr(J, &g->sj_prop_builtins_ok), lj_ir_kint(J, 0));
+        emitir(IRT(IR_XSTORE, IRT_U8),
+               lj_ir_kptr(J, &g->sj_prop_builtins_ok), lj_ir_kint(J, 0));
       else
-	emitir(IRTG(IR_NE, IRT_TAB), ix->tab, lj_ir_ktab(J, g->sj_prop_env));
+        emitir(IRTG(IR_NE, IRT_TAB), ix->tab, lj_ir_ktab(J, g->sj_prop_env));
     }
-  } else {
-    if (tabV(&ix->tabv) == g->sj_prop_env)
-      emitir(IRT(IR_XSTORE, IRT_U8),
-	     lj_ir_kptr(J, &g->sj_prop_builtins_ok), lj_ir_kint(J, 0));
-    else
-      emitir(IRTG(IR_NE, IRT_TAB), ix->tab, lj_ir_ktab(J, g->sj_prop_env));
   }
+  /* R31A-P5b: Maintain 100% soundness of g->sj_g_std_epoch with ZERO IR on
+  ** non-stdlib constant keys and ZERO IR on fresh TNEW/TDUP allocations! */
+  if (g->sj_g_std_env != NULL && g->sj_g_std_epoch == 0) {
+    int need = !tref_isk(ix->key) || (strV(&ix->keyv)->hashalg & SJ_STR_STD_GKEY);
+    if (need) {
+      if (tabV(&ix->tabv) == g->sj_g_std_env) {
+        emitir(IRT(IR_XSTORE, IRT_U8),
+               lj_ir_kptr(J, &g->sj_g_std_epoch), lj_ir_kint(J, 1));
+      } else {
+        IRIns *tir = IR(tref_ref(ix->tab));
+        if (tir->o != IR_TNEW && tir->o != IR_TDUP &&
+            !(tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit)) {
+          emitir(IRTG(IR_NE, IRT_TAB), ix->tab, lj_ir_ktab(J, g->sj_g_std_env));
+        }
+      }
+    }
+  }
+}
+
+/* R31A-P5b: Lazily arm g->sj_g_std_env by tagging existing core stdlib keys in _G. */
+static void sj_arm_g_std(global_State *g, GCtab *g_env)
+{
+  uint32_t i, hmask = g_env->hmask;
+  Node *node = noderef(g_env->node);
+  if (hmask > 0) {
+    for (i = 0; i <= hmask; i++) {
+      if (tvisstr(&node[i].key) && !tvisnil(&node[i].val)) {
+        GCstr *s = strV(&node[i].key);
+        if (sj_is_std_gkey_str(s))
+          s->hashalg |= (uint8_t)SJ_STR_STD_GKEY;
+      }
+    }
+  }
+  g->sj_g_std_env = g_env;
 }
 #endif
 
@@ -2625,6 +2663,39 @@ retry_table_idx:
       lj_ir_rollback(J, rbref);  /* Rollback to eliminate hmask guard. */
       J->guardemit = rbguard;
     }
+#ifdef STARVEJIT
+    /* R31A-P5a: On a loop dynamic-key store to a table tb loaded from ta[kstr]
+    ** (e.g. obj._[k] = {nil, v} in T#8), emit one hoistable IR_NE(ta, tb) guard
+    ** (only when mathematically proven ta != tb at record time!) so aa_table
+    ** returns ALIAS_NO and LICM hoists HREF(obj,"_")+HLOAD+guards out of loop! */
+    if (J->framedepth == 0 && loadop == IR_HLOAD &&
+        !tref_isk(ix->key) && !tref_isk(ix->tab)) {
+      IRRef tb = tref_ref(ix->tab);
+      IRIns *tbir = IR(tb);
+      if (tbir->o == IR_HLOAD && !irref_isk(tbir->op1)) {
+        IRIns *hxr = IR(tbir->op1);
+        IRRef ta = 0, kref = 0;
+        if (hxr->o == IR_HREF) {
+          ta = hxr->op1;
+          kref = hxr->op2;
+        } else if (hxr->o == IR_HREFK && !irref_isk(hxr->op1) &&
+                   IR(hxr->op1)->o == IR_FLOAD &&
+                   IR(hxr->op1)->op2 == IRFL_TAB_NODE) {
+          ta = IR(hxr->op1)->op1;
+          kref = IR(hxr->op2)->op1;
+        }
+        if (ta && ta != tb && !irref_isk(ta) && irt_istab(IR(ta)->t) &&
+            kref && irref_isk(kref) && irt_isstr(IR(kref)->t)) {
+          GCstr *kstr = ir_kstr(IR(kref));
+          GCtab *tb_ptr = tabV(&ix->tabv);
+          cTValue *self_tv = lj_tab_getstr(tb_ptr, kstr);
+          if (self_tv == NULL || !tvistab(self_tv) || tabV(self_tv) != tb_ptr) {
+            emitir(IRTG(IR_NE, IRT_TAB), TREF(ta, IRT_TAB), ix->tab);
+          }
+        }
+      }
+    }
+#endif
 #if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
     if (tref_isnil(ix->val) && xrefop == IR_HREF) {
       int hasmm = 0;
@@ -3108,7 +3179,29 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
 #ifdef STARVEJIT
       if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
           !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED))) {
-        J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        /* R31A-P1a: On loop-bearing protos, wait until the inner loop has at
+        ** least attempted root compilation before marking SJ_MJIT_F_BRIDGE_ME. */
+        int pt_has_loop = (J->pt->sj_mjit_flags & SJ_MJIT_F_HAS_LOOP) != 0;
+        if (!pt_has_loop && !(J->pt->sj_mjit_flags & SJ_MJIT_F_COMPILED)) {
+          const BCIns *pbc = proto_bc(J->pt);
+          MSize bi;
+          for (bi = 1; bi < J->pt->sizebc; bi++) {
+            BCOp bop = bc_op(pbc[bi]);
+            if (bop == BC_FORL || bop == BC_IFORL || bop == BC_JFORL ||
+                bop == BC_ITERL || bop == BC_IITERL || bop == BC_JITERL ||
+                bop == BC_ITERN || bop == BC_LOOP || bop == BC_ILOOP ||
+                bop == BC_JLOOP) {
+              pt_has_loop = 1;
+              J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_HAS_LOOP;
+              break;
+            }
+          }
+        }
+        if (!pt_has_loop || (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
+          J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        }
+        /* Always disarm BC_FUNCF re-promotion on call-unroll so STUB_LOOP_T2
+        ** can compile the inner loop of recursive protos without BC_FUNCF stealing it. */
         J->pt->sj_mjit_t2_cnt = 0;
         J->pt->sj_mjit_t2_tries = 0;
       }
@@ -3931,6 +4024,33 @@ void lj_record_ins(jit_State *J)
   case BC_GGET: case BC_GSET:
     settabV(J->L, &ix.tabv, tabref(J->fn->l.env));
     ix.tab = emitir(IRT(IR_FLOAD, IRT_TAB), getcurrf(J), IRFL_FUNC_ENV);
+#ifdef STARVEJIT
+    /* R31A-P5b: Fold BC_GGET on _G for the 18 core Lua stdlib keys behind ONE
+    ** LICM-hoisted 1-byte XLOAD(&g->sj_g_std_epoch) == 0 guard! */
+    if (op == BC_GGET && tref_isstr(ix.key) && tref_isk(ix.key)) {
+      global_State *g = J2G(J);
+      GCtab *g_env = tabref(mainthread(g)->env);
+      GCstr *ks = strV(&ix.keyv);
+      if (tabV(&ix.tabv) == g_env && g->sj_g_std_epoch == 0 &&
+          sj_is_std_gkey_str(ks)) {
+        cTValue *gtv;
+        if (LJ_UNLIKELY(g->sj_g_std_env == NULL))
+          sj_arm_g_std(g, g_env);
+        gtv = lj_tab_getstr(g_env, ks);
+        if (gtv != NULL && (tvisfunc(gtv) || tvistab(gtv))) {
+          TRef ep;
+          ks->hashalg |= (uint8_t)SJ_STR_STD_GKEY;
+          emitir(IRTG(IR_EQ, IRT_TAB), ix.tab, lj_ir_ktab(J, g_env));
+          ep = emitir(IRT(IR_XLOAD, IRT_U8),
+                      lj_ir_kptr(J, &g->sj_g_std_epoch), 0);
+          emitir(IRTGI(IR_EQ), ep, lj_ir_kint(J, 0));
+          rc = tvisfunc(gtv) ? lj_ir_kfunc(J, funcV(gtv))
+                             : lj_ir_ktab(J, tabV(gtv));
+          break;
+        }
+      }
+    }
+#endif
     ix.idxchain = LJ_MAX_IDXCHAIN;
     rc = lj_record_idx(J, &ix);
     break;

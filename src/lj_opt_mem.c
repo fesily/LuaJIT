@@ -122,6 +122,20 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
     { IRRef tref = ta; ta = tb; tb = tref; }
 #endif
   } else if (!newa) {
+#ifdef STARVEJIT
+    /* R31A-P5a: Check dominating IR_NE(ta, tb) / IR_NE(tb, ta) guard in
+    ** J->chain[IR_NE] (enables LICM hoisting of obj._[k] in T#8!). */
+    IRRef nref = J->chain[IR_NE];
+    IRRef lim = (ta > tb) ? ta : tb;
+    int steps = 0;
+    while (nref > lim && ++steps <= 16) {
+      IRIns *nir = IR(nref);
+      if ((nir->op1 == ta && nir->op2 == tb) ||
+          (nir->op1 == tb && nir->op2 == ta))
+        return ALIAS_NO;
+      nref = nir->prev;
+    }
+#endif
     return ALIAS_MAY;  /* Anything else: we just don't know. */
   }
 #ifdef STARVEJIT
@@ -550,8 +564,14 @@ TRef LJ_FASTCALL lj_opt_fwd_hrefk(jit_State *J)
     ref = newref->prev;
   }
   /* No conflicting NEWREF: key location unchanged for HREFK of TDUP. */
-  if (IR(tab)->o == IR_TDUP && fwd_aa_tab_clear(J, tab, tab))
-    fins->t.irt &= ~IRT_GUARD;  /* Drop HREFK guard. */
+  if (IR(tab)->o == IR_TDUP && fwd_aa_tab_clear(J, tab, tab)) {
+#if defined(STARVEJIT) && LJ_GC64
+    const GCtab *kt = ir_ktab(IR(IR(tab)->op1));
+    if (!((kt->sj_fb_slot & 0x8000u) &&
+          kt->hmask < ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u)))
+#endif
+      fins->t.irt &= ~IRT_GUARD;  /* Drop HREFK guard. */
+  }
 docse:
   return CSEFOLD;
 }

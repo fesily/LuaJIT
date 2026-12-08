@@ -25,6 +25,8 @@
 #define SJ_MJIT_F_PROP_NEWINDEX	0x0040u	/* Generic property-proxy __newindex(t, k, v). */
 #define SJ_MJIT_F_BRIDGE_ME	0x0080u	/* Callee hit Tier-2 NYI -> bridge via Tier-1. */
 #define SJ_MJIT_F_NO_BRIDGE	0x0100u	/* Blacklisted from Tier-2 -> Tier-1 bridge. */
+#define SJ_MJIT_F_LOOP_TRIED	0x0200u	/* Loop root trace attempted on this proto. */
+#define SJ_MJIT_F_HAS_LOOP	0x0400u	/* Proto contains a loop bytecode. */
 
 /* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes).
 ** Note on mt safety: mt is ONLY compared for pointer identity against the live

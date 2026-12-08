@@ -32,6 +32,7 @@
 #include "lj_target.h"
 #include "lj_prng.h"
 #ifdef STARVEJIT
+#include "lj_mjit.h"
 #include "sj_profiler.h"
 #endif
 #include <stdlib.h>
@@ -1759,6 +1760,14 @@ static void trace_start(jit_State *J)
     return;
   }
 
+#ifdef STARVEJIT
+  if (J->parent == 0 && start_pt != NULL) {
+    BCOp sop = bc_op(*J->pc);
+    if (sop == BC_FORL || sop == BC_ITERL || sop == BC_ITERN || sop == BC_LOOP)
+      start_pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_LOOP_TRIED;
+  }
+#endif
+
   /* Get a new trace number. */
   J->sj_evict_retry = 0;
 #ifdef STARVEJIT
@@ -2376,7 +2385,9 @@ static int trace_abort(jit_State *J)
         /* Even the 0-instruction LJ_TRLINK_INTERP fallback aborted (e.g. NYICOAL
         ** on parent snapshot registers): blacklist exit to stop 60-225x retries! */
         P->snap[J->exitno].count = SNAPCOUNT_DONE;
-      } else if (e == LJ_TRERR_TRACEOV) {
+      } else if (e == LJ_TRERR_TRACEOV ||
+                 (e == LJ_TRERR_LUNROLL &&
+                  P->snap[J->exitno].count >= (uint32_t)J->param[JIT_P_hotexit] + 1u)) {
 #if LJ_TARGET_X64 && LJ_GC64
         SJPIC *pic = sj_pic_find(P, J->exitno);
         if (pic && pic->stub != NULL) {
@@ -2387,7 +2398,7 @@ static int trace_abort(jit_State *J)
         } else
 #endif
         {
-          /* Deterministic overflow on a side exit: zero retries. */
+          /* Deterministic overflow or repeat LUNROLL on a side exit: stop retrying. */
           P->snap[J->exitno].count = SNAPCOUNT_DONE;
         }
       }

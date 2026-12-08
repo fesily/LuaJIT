@@ -324,6 +324,7 @@ LJLIB_NOREG LJLIB_CF(table_clear)	LJLIB_REC(.)
   GCtab *t = lj_lib_checktab(L, 1);
 #ifdef STARVEJIT
   if (LJ_UNLIKELY(t == G(L)->sj_prop_env)) G(L)->sj_prop_builtins_ok = 0;
+  if (LJ_UNLIKELY(t == G(L)->sj_g_std_env)) G(L)->sj_g_std_epoch = 1;
 #endif
   lj_tab_clear(t);
   return 0;

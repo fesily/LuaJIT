@@ -4476,6 +4476,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  add rcx, [DISPATCH+DISPATCH_GL(sj_tpl_pool)]
   |->vm_tdup_skel_fast:
   |  endbr
+  |  cmp byte [rcx+(int)offsetof(SJProtoTpl, retired)], 0
+  |  jne ->vm_tdup_skel_retired
+  |->vm_tdup_skel_fast_go:
   |  push r8
   |  push r9
   |  push r10
@@ -4651,6 +4654,71 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop r11; pop r10; pop r9; pop r8
   |  jmp ->vm_tdup_slow
   |
+  |->vm_tdup_skel_retired:
+  |  // R31A-P2: Follow retired skeleton upgrade chain without trace recompile!
+  |1:
+  |  movzx eax, word [rcx+(int)offsetof(SJProtoTpl, upgrade_id)]
+  |  test eax, eax
+  |  jz >2
+  |  sub eax, 1
+  |  imul rax, rax, (int)sizeof(SJProtoTpl)
+  |  add rax, [DISPATCH+DISPATCH_GL(sj_tpl_pool)]
+  |  mov rcx, rax
+  |  cmp byte [rcx+(int)offsetof(SJProtoTpl, retired)], 0
+  |  jne <1
+  |  jmp ->vm_tdup_skel_fast_go
+  |2:
+  |  // Retired without replacement skeleton yet: allocate presized at upgrade_hbits!
+  |  movzx eax, byte [rcx+(int)offsetof(SJProtoTpl, upgrade_hbits)]
+  |  test eax, eax
+  |  jz ->vm_tdup_skel_fast_go
+  |  cmp eax, SJ_SLAB_MAX_HBITS
+  |  ja ->vm_tdup_skel_fast_go
+  |  push r8
+  |  push r9
+  |  sub rsp, 8				// Maintain 16B ABI alignment before call!
+  |  mov r9, rcx			// save ptpl for fb_slot/fb_gen
+  |  mov ecx, eax			// ecx = upgrade_hbits (1..6)
+  |  mov edx, 24
+  |  shl edx, cl
+  |  shl edx, 16			// edx = nsz << 16
+  |  mov r8d, ecx			// r8d = hbits
+  |  mov64 rax, 0x001815120f0d0b00ULL
+  |  shl ecx, 3
+  |  shr rax, cl
+  |  movzx eax, al
+  |  shl eax, 8
+  |  or edx, eax
+  |  or edx, r8d
+  |  mov ecx, edx			// ecx = hbits | (cls << 8) | (nsz << 16)
+  |  cmp r8d, SJ_TAB_COLO_HASH_MAX
+  |  ja >3
+  |  call ->vm_tnew_hcolo_fast
+  |  jmp >4
+  |3:
+  |  call ->vm_tnew_hash_fast
+  |4:
+  |  test rax, rax
+  |  jnz >5
+  |  mov rcx, [r9+(int)offsetof(SJProtoTpl, gc_tpl)]
+  |  add rsp, 8
+  |  pop r9
+  |  pop r8
+  |  jmp ->vm_tdup_slow
+  |5:
+  |  cmp r8d, SJ_TNEW_FB_MAX_HBITS
+  |  jae >6
+  |  movzx edx, word [r9+(int)offsetof(SJProtoTpl, fb_slot)]
+  |  and edx, SJ_TAB_FB_SLOT_MASK
+  |  mov word TAB:rax->sj_fb_slot, dx
+  |  movzx edx, byte [r9+(int)offsetof(SJProtoTpl, fb_gen)]
+  |  mov byte TAB:rax->sj_fb_gen, dl
+  |6:
+  |  add rsp, 8
+  |  pop r9
+  |  pop r8
+  |  ret
+  |
   |// Shared register-preserving fast stubs for IR_ALEN (lj_tab_len / lj_tab_len_hint).
   |// vm_tab_len_hint_fast: rcx = GCtab *t, edx = hint (uint32).
   |// vm_tab_len_fast:      rcx = GCtab *t.
@@ -4808,6 +4876,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  test eax, eax
   |  jz >8
   |  mov rdx, TAB:rcx->node
+  |  // R31A-P4b: Fix hmask==1 duplicate scan + 4/8-point strided quick-probes + 4-wide unroll!
   |  lea rcx, [rax+rax*2]
   |  shl rcx, 3
   |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
@@ -4818,15 +4887,62 @@ static void build_subroutines(BuildCtx *ctx)
   |  shl rcx, 3
   |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
   |  jne >9
-  |  lea rcx, [rax+rax*2]
+  |  cmp eax, 1
+  |  je >8				// hmask==1: checked node[1] & node[0], done!
+  |  cmp eax, 3
+  |  ja >4
+  |  // hmask==3: already checked node[3] & node[1]; only node[0] & node[2] remain!
+  |  cmp qword [rdx+0*#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  cmp qword [rdx+2*#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  jmp >8
+  |4:
+  |  // hmask >= 7: 4-point strided quick-probes (q = (hmask+1)/4 -> q*24 = (hmask+1)*6)
+  |  lea rcx, [rax+1]
+  |  lea rcx, [rcx+rcx*2]
+  |  add rcx, rcx			// rcx = q * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  lea rcx, [rcx+rcx*2]		// rcx = 3q * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  cmp eax, 31
+  |  jb >5
+  |  // hmask >= 31: 8-point strided quick-probes (e = (hmask+1)/8 -> e*24 = (hmask+1)*3)
+  |  lea rcx, [rax+1]
+  |  lea rcx, [rcx+rcx*2]		// rcx = 1e * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  lea rcx, [rcx+rcx*2]		// rcx = 3e * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  lea rcx, [rax+1]
+  |  imul rcx, rcx, 15			// rcx = 5e * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  lea rcx, [rax+1]
+  |  imul rcx, rcx, 21			// rcx = 7e * 24
+  |  cmp qword [rdx+rcx+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |5:
+  |  // 4-wide unrolled backwards scan (hsize = hmask + 1 >= 8, multiple of 4)
+  |  lea rcx, [rax+1]
+  |  lea rcx, [rcx+rcx*2]
   |  shl rcx, 3
   |  add rcx, rdx
   |3:
-  |  cmp qword NODE:rcx->val, LJ_TNIL
+  |  sub rcx, 4*#NODE
+  |  cmp qword [rcx+0*#NODE+(int)offsetof(Node, val)], LJ_TNIL
   |  jne >9
-  |  sub rcx, #NODE
+  |  cmp qword [rcx+1*#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  cmp qword [rcx+2*#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
+  |  cmp qword [rcx+3*#NODE+(int)offsetof(Node, val)], LJ_TNIL
+  |  jne >9
   |  cmp rcx, rdx
-  |  jae <3
+  |  ja <3
   |8:
   |  mov eax, 1
   |  ret
@@ -6784,6 +6900,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jne >9
     |1:
     |  mov byte [DISPATCH+DISPATCH_GL(sj_prop_builtins_ok)], 0
+    |9:
+    |  cmp TAB:RB, [DISPATCH+DISPATCH_GL(sj_g_std_env)]
+    |  jne >9
+    |  test byte STR:RC->hashalg, SJ_STR_STD_GKEY
+    |  jz >9
+    |  mov byte [DISPATCH+DISPATCH_GL(sj_g_std_epoch)], 1
     |9:
 #if LJ_GC64
     |  test byte TAB:RB->sj_fb_voted, SJ_TAB_IS_MT2

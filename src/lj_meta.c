@@ -535,6 +535,9 @@ static TValue *sj_meta_tsetv_core(lua_State *L, cTValue *o, cTValue *k,
 	  if (ks == G(L)->sj_prop_s_rg || ks == G(L)->sj_prop_s_rs || ks == G(L)->sj_prop_s_gm)
 	    G(L)->sj_prop_builtins_ok = 0;
 	}
+	if (LJ_UNLIKELY(t == G(L)->sj_g_std_env && tvisstr(k) &&
+	                (strV(k)->hashalg & SJ_STR_STD_GKEY)))
+	  G(L)->sj_g_std_epoch = 1;
 #endif
 	if (v) { lj_gc_barriert(L, t, v); }
 	else { lj_gc_anybarriert(L, t); }

@@ -2344,8 +2344,17 @@ LJFOLDF(fload_tab_tdup_asize)
 LJFOLD(FLOAD TDUP IRFL_TAB_HMASK)
 LJFOLDF(fload_tab_tdup_hmask)
 {
-  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && lj_opt_fwd_tptr(J, fins->op1))
-    return INTFOLD((int32_t)ir_ktab(IR(fleft->op1))->hmask);
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && lj_opt_fwd_tptr(J, fins->op1)) {
+    const GCtab *kt = ir_ktab(IR(fleft->op1));
+#if defined(STARVEJIT) && LJ_GC64
+    /* R31A-P2: Proto-templates with hbits < MAX may upgrade dynamically via
+    ** vm_tdup_skel_retired; only const-fold hmask when immutable! */
+    if ((kt->sj_fb_slot & 0x8000u) &&
+        kt->hmask < ((1u << SJ_TNEW_FB_MAX_HBITS) - 1u))
+      return NEXTFOLD;
+#endif
+    return INTFOLD((int32_t)kt->hmask);
+  }
   return NEXTFOLD;
 }
 
