@@ -2621,7 +2621,8 @@ retry_table_idx:
        (IR(tref_ref(ix->tab))->o == IR_FLOAD &&
         IR(tref_ref(ix->tab))->op2 == IRFL_FUNC_ENV))) {
     GCtab *ct = tabV(&ix->tabv);
-    if (!(ct->sj_fb_slot & SJ_TAB_NO_CONST) && !(ct->marked & LJ_GC_WEAK)) {
+    if (ct != tabref(mainthread(J2G(J))->env) &&
+        !(ct->sj_fb_slot & SJ_TAB_NO_CONST) && !(ct->marked & LJ_GC_WEAK)) {
       cTValue *cv = lj_tab_get(J->L, ct, &ix->keyv);
       if (!tvisnil(cv)) {
         TRef kres = 0;
