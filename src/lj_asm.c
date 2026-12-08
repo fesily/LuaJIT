@@ -1991,6 +1991,10 @@ static void asm_ir(ASMState *as, IRIns *ir)
 
   /* Calls. */
   case IR_CALLA:
+#if defined(STARVEJIT) && LJ_GC64
+    if (ir->r == RID_SINK)
+      break;
+#endif
     as->gcsteps++;
     /* fallthrough */
   case IR_CALLN: case IR_CALLL: case IR_CALLS:
