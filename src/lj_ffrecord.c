@@ -998,6 +998,16 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
         return 0;
     }
     break;
+  case SJ_DRET_NUM2:
+    for (i = 0; i < nwant; i++) {
+      if (i < 2) {
+        if (!tvisnumber(&J->L->base[cbase + i]))
+          return 0;
+      } else if (!tvisnil(&J->L->base[cbase + i])) {
+        return 0;
+      }
+    }
+    break;
   case SJ_DRET_UDATA:
     if (nwant >= 1) {
       if (!tvisudata(&J->L->base[cbase]))
@@ -1252,6 +1262,16 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     for (i = 0; i < nwant; i++) {
       TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
       J->base[cbase + i] = emitir(IRT(IR_XLOAD, IRT_NUM), ptr, 0);
+    }
+    break;
+  case SJ_DRET_NUM2:
+    for (i = 0; i < nwant; i++) {
+      if (i < 2) {
+        TRef ptr = lj_ir_kptr(J, &g->sj_ccall_raw[i]);
+        J->base[cbase + i] = emitir(IRT(IR_XLOAD, IRT_NUM), ptr, 0);
+      } else {
+        J->base[cbase + i] = TREF_NIL;
+      }
     }
     break;
   case SJ_DRET_UDATA:

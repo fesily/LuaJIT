@@ -2735,6 +2735,101 @@ LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
   return 1;
 }
 
+LUA_API int starvejit_tab_setstr_udata_nothrow(lua_State *L, void *tab_ptr,
+                                               void *str_ptr, void *ud_ptr)
+{
+  GCtab *t = (GCtab *)tab_ptr;
+  GCstr *s = (GCstr *)str_ptr;
+  GCudata *ud = (GCudata *)ud_ptr;
+  global_State *g;
+  Node *oldnode, *newnode;
+  uint32_t oldhmask, live = 1u, hbits = 1u, hsize, i;
+  GCSize nodesz;
+#if LJ_GC64
+  int old_colo_hash;
+#endif
+  if (LJ_UNLIKELY(!L || !t || !s || !ud))
+    return 0;
+  if (LJ_LIKELY(starvejit_tab_setstr_udata_norehash(L, tab_ptr, str_ptr, ud_ptr)))
+    return 1;
+  g = G(L);
+  oldnode = noderef(t->node);
+  oldhmask = t->hmask;
+#if LJ_GC64
+  old_colo_hash = (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH));
+#endif
+  if (oldhmask > 0) {
+    for (i = 0; i <= oldhmask; i++) {
+      if (!tvisnil(&oldnode[i].val))
+        live++;
+    }
+  }
+  while ((1u << hbits) < live) {
+    hbits++;
+    if (LJ_UNLIKELY(hbits > LJ_MAX_HBITS))
+      return 0;
+  }
+  hsize = 1u << hbits;
+  nodesz = (GCSize)hsize * (GCSize)sizeof(Node);
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+  if (nodesz <= (GCSize)SJ_SLAB_MAX_SIZE)
+    newnode = (Node *)sj_slab_alloc_nothrow(g, nodesz);
+  else
+#endif
+    newnode = (Node *)g->allocf(g->allocd, NULL, 0, nodesz);
+  if (LJ_UNLIKELY(!newnode))
+    return 0;
+  if (LJ_UNLIKELY(!checkptrGC(newnode) ||
+                  !checkptrGC((char *)newnode + nodesz - 1u))) {
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+    if (nodesz <= (GCSize)SJ_SLAB_MAX_SIZE)
+      sj_slab_free_raw(g, newnode, nodesz);
+    else
+#endif
+      g->allocf(g->allocd, newnode, nodesz, 0);
+    return 0;
+  }
+  g->gc.total += nodesz;
+  sj_prof_on_alloc(L, (size_t)nodesz, SJ_PROF_ALLOC_TAB_DATA);
+  setmref(t->node, newnode);
+  t->hmask = hsize - 1u;
+  setfreetop(t, newnode, &newnode[hsize]);
+#if LJ_GC64
+  t->sj_str_bloom = 0;
+#endif
+  clearhpart(t);
+#if LJ_GC64
+  if (old_colo_hash)
+    t->colo = (int8_t)(t->colo | (int8_t)0x80);
+#endif
+  if (oldhmask > 0) {
+    /* Reinsert surviving entries in PUC-Rio Lua 5.1 reverse order. */
+    for (i = oldhmask + 1u; i-- > 0; ) {
+      Node *on = &oldnode[i];
+      if (!tvisnil(&on->val)) {
+        Node *dn = hashkey(t, &on->key);
+        if (!tvisnil(&dn->val)) {
+          dn = sj_tab_brent_alloc_norehash(t, dn);
+          lj_assertG(dn != NULL, "nothrow rehash overflow");
+        }
+        dn->key = on->key;
+        dn->val = on->val;
+#if LJ_GC64
+        if (tvisstr(&on->key))
+          sj_tab_bloom_add(t, strV(&on->key));
+#endif
+      }
+    }
+#if LJ_GC64
+    if (!old_colo_hash)
+#endif
+      lj_mem_freevec(g, oldnode, oldhmask + 1u, Node);
+  }
+  sj_check_invalidate_udmt(g, t);
+  sj_tab_check_mt2_write(g, t);
+  return starvejit_tab_setstr_udata_norehash(L, tab_ptr, str_ptr, ud_ptr);
+}
+
 LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
                                             void *ud_ptr)
 {

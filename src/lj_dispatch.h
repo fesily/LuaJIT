@@ -87,6 +87,16 @@ typedef uint16_t HotCount;
 #define GG_LEN_SDISP	BC_FUNCF
 #define GG_LEN_DISP	(GG_LEN_DDISP + GG_LEN_SDISP)
 
+#ifdef SJ_USE_SLAB
+#if LJ_TARGET_LINUX
+typedef struct SJSlabSuper {
+  struct SJSlabSuper *next;
+  void *base;
+  size_t size;
+} SJSlabSuper;
+#endif
+#endif
+
 /* Global state, main thread and extra fields are allocated together. */
 typedef struct GG_State {
   lua_State L;				/* Main thread. */
@@ -112,6 +122,16 @@ typedef struct GG_State {
   /* Cold chunk lists live after bcff to keep GG_State.J well within the
   ** 10-bit lj_ir_ggfload FOLD key limit (4092B). */
   SJSlabChunk *sj_slab_chunks[SJ_SLAB_NCLASSES];
+#if LJ_TARGET_LINUX
+  void *sj_slab_res_free;          /* Pre-faulted 64 KB block freelist. */
+  uint32_t sj_slab_res_avail;      /* Free 64 KB blocks currently in reserve. */
+  uint32_t sj_slab_res_total;      /* Total 64 KB blocks across superblocks. */
+  uint32_t sj_slab_res_enabled;    /* 1 for default luaL_newstate / explicit reserve. */
+  SJSlabSuper *sj_slab_res_supers; /* mmap superblocks to munmap on lua_close. */
+#endif
+#endif
+#if defined(STARVEJIT) && LJ_TARGET_LINUX
+  struct MCHugeSuper *sj_mchuge;   /* 2 MB huge-page Tier-2 MCode superblocks. */
 #endif
 } GG_State;
 

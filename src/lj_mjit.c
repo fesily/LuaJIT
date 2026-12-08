@@ -203,6 +203,43 @@ static uint64_t mjit_now_ns(void)
 /* Forward declaration for per-arena shared stub emitter. */
 static int mjit_emit_arena_stubs(SJMjitArena *a);
 
+#if LJ_TARGET_LINUX
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+#define SJ_MJIT_HUGE_ALIGN (2u * 1024u * 1024u)
+
+static uint8_t *mjit_mmap_arena(size_t sz)
+{
+  if (sz >= SJ_MJIT_HUGE_ALIGN && (sz & (SJ_MJIT_HUGE_ALIGN - 1u)) == 0) {
+    size_t extra = sz + SJ_MJIT_HUGE_ALIGN;
+    uint8_t *raw = (uint8_t *)mmap(NULL, extra, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw != MAP_FAILED) {
+      uintptr_t raddr = (uintptr_t)raw;
+      uintptr_t aaddr = (raddr + (SJ_MJIT_HUGE_ALIGN - 1u)) &
+                        ~(uintptr_t)(SJ_MJIT_HUGE_ALIGN - 1u);
+      size_t head = (size_t)(aaddr - raddr);
+      size_t tail = extra - head - sz;
+      uint8_t *aligned = (uint8_t *)aaddr;
+      if (head) munmap(raw, head);
+      if (tail) munmap(aligned + sz, tail);
+      (void)madvise(aligned, sz, MADV_HUGEPAGE);
+      (void)madvise(aligned, sz, MADV_POPULATE_WRITE);
+      return aligned;
+    }
+  }
+  {
+    uint8_t *p = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+  }
+}
+#endif
+
 static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
 {
   size_t sz = MJIT_ARENA_SIZE;
@@ -211,9 +248,14 @@ static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
   if (min_code_sz + MJIT_EH_HEADER_SIZE + 32768u > sz) {
     sz = (min_code_sz + MJIT_EH_HEADER_SIZE + 32768u + 4095u) & ~(size_t)4095u;
   }
+#if LJ_TARGET_LINUX
+  mem = mjit_mmap_arena(sz);
+  if (!mem) return NULL;
+#else
   mem = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) return NULL;
+#endif
   a = (SJMjitArena *)calloc(1, sizeof(SJMjitArena));
   if (!a) {
     munmap(mem, sz);
@@ -954,6 +996,7 @@ static uint8_t mjit_classify_direct_ic(const SJDirectEntry *de, uint8_t *out_min
   case SJ_DRET_OPT_BOOL:
   case SJ_DRET_OPT_NUM:
   case SJ_DRET_NUM3:
+  case SJ_DRET_NUM2:
     break;
   default:
     return 0;
@@ -993,8 +1036,8 @@ static uint8_t mjit_classify_direct_ic(const SJDirectEntry *de, uint8_t *out_min
     }
   }
   if (!sig) return 0;
-  if ((de->ret_kind == SJ_DRET_NUM3 || de->ret_kind == SJ_DRET_OPT_NUM) &&
-      sig != CIC_ARG_OUT3)
+  if ((de->ret_kind == SJ_DRET_NUM3 || de->ret_kind == SJ_DRET_NUM2 ||
+       de->ret_kind == SJ_DRET_OPT_NUM) && sig != CIC_ARG_OUT3)
     return 0;
   *out_min_args = (de->min_lua_args > req) ? de->min_lua_args : req;
   return sig;
@@ -1246,6 +1289,12 @@ static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *
       case SJ_DRET_NUM3:
         for (i = 0; i < nwant; i++) {
           if (i < 3u) setnumV(&dst[i], out3[i]);
+          else setnilV(&dst[i]);
+        }
+        return 1;
+      case SJ_DRET_NUM2:
+        for (i = 0; i < nwant; i++) {
+          if (i < 2u) setnumV(&dst[i], out3[i]);
           else setnilV(&dst[i]);
         }
         return 1;
@@ -2131,6 +2180,14 @@ static void e_movzx8_rm(MjitCtx *c, int dst, int base, int32_t disp)
 static void e_movzx16_rm(MjitCtx *c, int dst, int base, int32_t disp)
 {
   m_rex(c, 0, dst, 0, base); m_u8(c, 0x0f); m_u8(c, 0xb7); m_modrm_disp(c, dst, base, disp);
+}
+
+static void e_prefetch_t0(MjitCtx *c, int base)
+{
+  /* prefetcht0 [base] (0F 18 /1); never faults on NULL. */
+  m_rex(c, 0, 0, 0, base);
+  m_u8(c, 0x0f); m_u8(c, 0x18);
+  m_modrm_disp(c, 1, base, 0);
 }
 
 static void e_mov_mr(MjitCtx *c, int base, int32_t disp, int src)
@@ -5451,7 +5508,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       e_pop(c, R_KBASE);
       e_ret(c);
 
-      /* SJ_DRET_NUM3: copy min(nwant, 3) doubles from [rsp+0..16] to BASE[ra..]. */
+      /* SJ_DRET_NUM3 / SJ_DRET_NUM2: copy out[0..1] (and out[2] or nil if NUM2). */
       e_patch_here(c, j_ret_num3);
       e_cmp32_ri(c, X_R9, 1);
       {
@@ -5466,6 +5523,13 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
           e_cmp32_ri(c, X_R9, 3);
           {
             uint32_t j_2 = e_jcc_rel32(c, CC_B);
+            e_cmp32_ri(c, X_RDX, (int32_t)SJ_DRET_NUM2);
+            {
+              uint32_t j_is_n3 = e_jcc_rel32(c, CC_NE);
+              e_mov64_mi32(c, X_R10, 16, -1);
+              j_dc_done[ndone++] = e_jmp_rel32(c);
+              e_patch_here(c, j_is_n3);
+            }
             e_mov_rm(c, X_R11, X_RSP, 16);
             e_mov_mr(c, X_R10, 16, X_R11);
             e_patch_here(c, j_2);
@@ -5476,7 +5540,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       }
       {
         int di;
-        lj_assertX(ndone <= 6, "STUB_CALL_IC ndone overflow");
+        lj_assertX(ndone <= 8, "STUB_CALL_IC ndone overflow");
         for (di = 0; di < ndone; di++)
           e_patch_here(c, j_dc_done[di]);
       }
@@ -6539,6 +6603,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
             j_uv_bump = e_jcc_rel32(c, CC_E);
             e_mov_rm(c, X_RAX, dst_reg, 0);
             e_mov_mr(c, R_DISP, bin4_ofs, X_RAX);
+            e_prefetch_t0(c, X_RAX);
             e_mov32_rm(c, X_RAX, R_DISP, bin4_ofs + OFS_SBIN_FREECNT);
             e_sub32_ri(c, X_RAX, 1);
             e_mov32_mr(c, R_DISP, bin4_ofs + OFS_SBIN_FREECNT, X_RAX);
@@ -6609,6 +6674,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     j_slab_bump = e_jcc_rel32(c, CC_E);
     e_mov_rm(c, X_RDX, X_RAX, 0);
     e_mov_mr(c, X_R10, 0, X_RDX);
+    e_prefetch_t0(c, X_RDX);
     e_mov32_rm(c, X_RDX, X_R10, OFS_SBIN_FREECNT);
     e_sub32_ri(c, X_RDX, 1);
     e_mov32_mr(c, X_R10, OFS_SBIN_FREECNT, X_RDX);

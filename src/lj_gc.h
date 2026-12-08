@@ -189,8 +189,10 @@ static LJ_AINLINE void *sj_slab_alloc_fast(global_State *g, GCSize sz)
   lj_assertG(sz > 0 && sz <= SJ_SLAB_MAX_SIZE && sj_slab_cls2sz[cls] >= sz,
              "bad slab size class");
   if (LJ_LIKELY(p != NULL)) {
-    bin->freelist = *(void **)p;
+    void *nx = *(void **)p;
+    bin->freelist = nx;
     bin->free_cnt--;
+    __builtin_prefetch(nx, 0, 3);
     return p;
   }
   if (LJ_LIKELY(bin->bump < bin->bump_end)) {
@@ -214,6 +216,9 @@ LJ_FUNC void *sj_slab_alloc_nothrow(global_State *g, GCSize sz);
 #endif
 LJ_FUNC void sj_slab_trim(global_State *g);
 LJ_FUNC void sj_slab_destroy(global_State *g);
+#if LJ_TARGET_LINUX
+LJ_FUNC void sj_slab_enable_reserve(global_State *g);
+#endif
 #endif
 
 #define lj_mem_new(L, s)	lj_mem_realloc(L, NULL, 0, (s))

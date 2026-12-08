@@ -3150,6 +3150,9 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |// P6: Ultra-compact zero-push slab allocator for IR_TNEW(0, 0) (64B bin 6).
   |// Input: DISPATCH. Output: rax = GCtab * (or NULL on OOM). Clobbers: rax, rcx, flags.
+  |.macro slab_pf, reg
+  |  prefetcht0 byte [reg]
+  |.endmacro
   |->vm_tnew_empty_fast:
   |  endbr
   |  lea rcx, [DISPATCH+6*(int)sizeof(SJSlabBin)+DISPATCH_GL(sj_slab.bins)]
@@ -3158,6 +3161,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov rcx, [rax]
   |  mov [DISPATCH+6*(int)sizeof(SJSlabBin)+DISPATCH_GL(sj_slab.bins)], rcx
+  |  slab_pf rcx
   |  sub dword [DISPATCH+6*(int)sizeof(SJSlabBin)+(int)offsetof(SJSlabBin, free_cnt)+DISPATCH_GL(sj_slab.bins)], 1
   |  jmp >2
   |1:
@@ -3212,6 +3216,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r8, [rax]
   |  mov [rdx], r8
+  |  slab_pf r8
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -3300,6 +3305,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r8, [rax]
   |  mov [rdx], r8
+  |  slab_pf r8
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  mov r8d, ecx
   |  shr r8d, 16			// r8 = nsz
@@ -3414,6 +3420,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r8, [rax]
   |  mov [rdx], r8
+  |  slab_pf r8
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -3432,6 +3439,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >3
   |  mov r9, [r8]
   |  mov [rdx], r9
+  |  slab_pf r9
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  mov r9d, ecx
   |  shr r9d, 16			// r9 = nsz
@@ -3524,6 +3532,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r8, [rax]
   |  mov [rdx], r8
+  |  slab_pf r8
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -3551,6 +3560,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >3
   |  mov rcx, [r8]
   |  mov [rdx], rcx
+  |  slab_pf rcx
   |  sub dword [rdx+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >4
   |3:
@@ -3703,6 +3713,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r9, [rax]
   |  mov [r8], r9
+  |  slab_pf r9
   |  sub dword [r8+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -3784,6 +3795,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r9, [rax]
   |  mov [r10], r9
+  |  slab_pf r9
   |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  mov r9d, edx
   |  shr r9d, 16			// r9 = nsz (48, 96, 192)
@@ -3885,6 +3897,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r9, [rax]
   |  mov [r8], r9
+  |  slab_pf r9
   |  sub dword [r8+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -3905,6 +3918,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >3
   |  mov r9, [r8]
   |  mov [r10], r9
+  |  slab_pf r9
   |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  mov r9d, edx
   |  shr r9d, 16			// r9 = nsz
@@ -4499,6 +4513,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >1
   |  mov r8, [rax]
   |  mov [r10], r8
+  |  slab_pf r8
   |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >2
   |1:
@@ -4519,6 +4534,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >4
   |  mov r8, [rax]
   |  mov [r10], r8
+  |  slab_pf r8
   |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  jmp >5
   |4:
@@ -4536,6 +4552,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >7
   |  mov rdx, [r8]
   |  mov [r10], rdx
+  |  slab_pf rdx
   |  sub dword [r10+(int)offsetof(SJSlabBin, free_cnt)], 1
   |  xor r11d, r11d			// colo = 0
   |  jmp >6

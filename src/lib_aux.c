@@ -17,6 +17,7 @@
 #include "lauxlib.h"
 
 #include "lj_obj.h"
+#include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_state.h"
 #include "lj_trace.h"
@@ -353,6 +354,9 @@ LUALIB_API lua_State *luaL_newstate(void)
 {
   lua_State *L = lua_newstate(mem_alloc, NULL);
   if (L) {
+#if defined(SJ_USE_SLAB) && LJ_TARGET_LINUX
+    sj_slab_enable_reserve(G(L));
+#endif
     G(L)->panic = panic;
 #ifndef LUAJIT_DISABLE_VMEVENT
     luaL_findtable(L, LUA_REGISTRYINDEX, LJ_VMEVENTS_REGKEY, LJ_VMEVENTS_HSIZE);
@@ -376,6 +380,9 @@ LUALIB_API lua_State *luaL_newstate(void)
   L = lua_newstate(LJ_ALLOCF_INTERNAL, NULL);
 #endif
   if (L) {
+#if defined(SJ_USE_SLAB) && LJ_TARGET_LINUX
+    sj_slab_enable_reserve(G(L));
+#endif
     G(L)->panic = panic;
 #ifndef LUAJIT_DISABLE_VMEVENT
     luaL_findtable(L, LUA_REGISTRYINDEX, LJ_VMEVENTS_REGKEY, LJ_VMEVENTS_HSIZE);

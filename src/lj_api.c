@@ -2703,7 +2703,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     return -1;
   if (desc->min_lua_args > desc->nlua_args)
     return -1;
-  if (desc->ret_kind > SJ_DRET_UDATA)
+  if (desc->ret_kind > SJ_DRET_NUM2)
     return -1;
 
   memset(&entry, 0, sizeof(entry));
@@ -2754,8 +2754,8 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     }
   }
 
-  if ((desc->ret_kind == SJ_DRET_OPT_NUM || desc->ret_kind == SJ_DRET_NUM3) &&
-      !has_out3)
+  if ((desc->ret_kind == SJ_DRET_OPT_NUM || desc->ret_kind == SJ_DRET_NUM3 ||
+       desc->ret_kind == SJ_DRET_NUM2) && !has_out3)
     return -1;
 
   if (has_self) {

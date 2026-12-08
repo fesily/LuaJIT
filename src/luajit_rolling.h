@@ -157,15 +157,19 @@ LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
 #define STARVEJIT_HAS_DIRECT_CFUNC 1
 #define STARVEJIT_HAS_DIRECT_CFUNC_R12 1
 #define STARVEJIT_HAS_R28_BRIDGE_HELPERS 1
+#define STARVEJIT_HAS_R32_BRIDGE_HELPERS 1
 
 LUA_API int starvejit_tab_can_setstr_norehash(void *tab_ptr, void *str_ptr);
 LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
                                                 void *str_ptr, void *ud_ptr);
+LUA_API int starvejit_tab_setstr_udata_nothrow(lua_State *L, void *tab_ptr,
+                                               void *str_ptr, void *ud_ptr);
 LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
                                             void *ud_ptr);
 LUA_API int starvejit_tab_can_setint_norehash(void *tab_ptr, int32_t k);
 LUA_API int starvejit_tab_setint_tab_norehash(lua_State *L, void *tab_ptr,
                                               int32_t k, void *val_tab_ptr);
+LUA_API size_t starvejit_prefault_reserve(lua_State *L, size_t target_bytes);
 
 typedef enum SJDirectArgKind {
   SJ_DARG_NONE = 0,
@@ -192,7 +196,8 @@ typedef enum SJDirectRetKind {
   SJ_DRET_BOOL,           /* Native int32_t: 1=true, 0=false, <0=deopt. */
   SJ_DRET_OPT_BOOL,       /* Native int32_t: 1=true, 0=false, 2=nil, <0=deopt. */
   SJ_DRET_NUM3,           /* Native int32_t: 0=ok (out[0..2]), <0=deopt. */
-  SJ_DRET_UDATA           /* Native void * (GCudata *): non-NULL=udata res, NULL=deopt. */
+  SJ_DRET_UDATA,          /* Native void * (GCudata *): non-NULL=udata res, NULL=deopt. */
+  SJ_DRET_NUM2            /* Native int32_t: 0=ok (out[0..1]), <0=deopt. */
 } SJDirectRetKind;
 
 #define SJ_DCALL_NOFPRCLOBBER 0x01u  /* Leaf uses GPRs only (zero XMM clobber). */

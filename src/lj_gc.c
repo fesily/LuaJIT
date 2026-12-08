@@ -31,6 +31,19 @@
 #ifdef STARVEJIT
 #include "sj_profiler.h"
 #endif
+#if defined(SJ_USE_SLAB) && LJ_TARGET_LINUX
+#include <sys/mman.h>
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+#define SJ_SLAB_RESERVE_BLK    65536u
+#define SJ_SLAB_RESERVE_SUPER  (4u * 1024u * 1024u)
+#define SJ_SLAB_RESERVE_REFILL (2u * 1024u * 1024u)
+#define SJ_SLAB_RESERVE_MAXREQ (64u * 1024u * 1024u)
+#define SJ_SLAB_CHUNK_RESERVE  0x80000000u
+#else
+#define SJ_SLAB_CHUNK_RESERVE  0u
+#endif
 
 #define GCSTEPSIZE	1024u
 #define GCSWEEPMAX	40
@@ -2185,12 +2198,65 @@ LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
   24, 24, 24, 24, 24, 24, 24, 24
 };
 
+#if LJ_TARGET_LINUX
+void sj_slab_enable_reserve(global_State *g)
+{
+  G2GG(g)->sj_slab_res_enabled = 1u;
+}
+
+static uint32_t sj_slab_reserve_grow(global_State *g, size_t nbytes)
+{
+  GG_State *GG = G2GG(g);
+  size_t sz;
+  uint32_t nblks, i;
+  void *p;
+  SJSlabSuper *sb;
+  if (nbytes < SJ_SLAB_RESERVE_REFILL)
+    nbytes = SJ_SLAB_RESERVE_REFILL;
+  if (nbytes > SJ_SLAB_RESERVE_MAXREQ)
+    nbytes = SJ_SLAB_RESERVE_MAXREQ;
+  sz = (nbytes + (SJ_SLAB_RESERVE_BLK - 1u)) & ~(size_t)(SJ_SLAB_RESERVE_BLK - 1u);
+  p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (LJ_UNLIKELY(p == MAP_FAILED))
+    return 0;
+  if (LJ_UNLIKELY(!checkptrGC(p) || !checkptrGC((char *)p + sz - 1u))) {
+    munmap(p, sz);
+    return 0;
+  }
+  if (madvise(p, sz, MADV_POPULATE_WRITE) != 0) {
+    volatile char *vp = (volatile char *)p;
+    size_t o;
+    for (o = 0; o < sz; o += 4096u)
+      vp[o] = 0;
+  }
+  sb = (SJSlabSuper *)g->allocf(g->allocd, NULL, 0, sizeof(SJSlabSuper));
+  if (LJ_UNLIKELY(sb == NULL)) {
+    munmap(p, sz);
+    return 0;
+  }
+  sb->base = p;
+  sb->size = sz;
+  sb->next = GG->sj_slab_res_supers;
+  GG->sj_slab_res_supers = sb;
+  nblks = (uint32_t)(sz / SJ_SLAB_RESERVE_BLK);
+  for (i = nblks; i > 0; i--) {
+    void *blk = (char *)p + (size_t)(i - 1u) * SJ_SLAB_RESERVE_BLK;
+    *(void **)blk = GG->sj_slab_res_free;
+    GG->sj_slab_res_free = blk;
+  }
+  GG->sj_slab_res_avail += nblks;
+  GG->sj_slab_res_total += nblks;
+  return nblks;
+}
+#endif
+
 LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
 {
   SJSlabBin *bin = &g->sj_slab.bins[cls];
   uint32_t slot_sz = sj_slab_cls2sz[cls];
   uint32_t csz, min_csz, nslots;
-  SJSlabChunk *chunk;
+  uint32_t chunk_flags = 0;
+  SJSlabChunk *chunk = NULL;
   char *slots;
   lj_assertG(bin->freelist == NULL && bin->bump == bin->bump_end,
              "slab refill on non-empty bin");
@@ -2204,21 +2270,37 @@ LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
   if (csz < min_csz) csz = min_csz;
   nslots = (csz - (uint32_t)sizeof(SJSlabChunk)) / slot_sz;
   csz = (uint32_t)sizeof(SJSlabChunk) + nslots * slot_sz;
-  chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
-  if (LJ_UNLIKELY(chunk == NULL)) {
-    /* OOM fallback: try minimal 1-slot chunk. */
-    nslots = 1u;
-    csz = (uint32_t)sizeof(SJSlabChunk) + slot_sz;
-    chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
-    if (chunk == NULL)
-      return NULL;
+#if LJ_TARGET_LINUX
+  if (bin->nchunks >= 2u && csz <= SJ_SLAB_RESERVE_BLK &&
+      G2GG(g)->sj_slab_res_enabled) {
+    GG_State *GG = G2GG(g);
+    if (LJ_UNLIKELY(GG->sj_slab_res_free == NULL))
+      sj_slab_reserve_grow(g, SJ_SLAB_RESERVE_REFILL);
+    if (LJ_LIKELY(GG->sj_slab_res_free != NULL)) {
+      chunk = (SJSlabChunk *)GG->sj_slab_res_free;
+      GG->sj_slab_res_free = *(void **)chunk;
+      GG->sj_slab_res_avail--;
+      chunk_flags = SJ_SLAB_CHUNK_RESERVE;
+    }
   }
-  if (LJ_UNLIKELY(!checkptrGC(chunk) || !checkptrGC((char *)chunk + csz - 1))) {
-    g->allocf(g->allocd, chunk, csz, 0);
-    return NULL;
+#endif
+  if (chunk == NULL) {
+    chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
+    if (LJ_UNLIKELY(chunk == NULL)) {
+      /* OOM fallback: try minimal 1-slot chunk. */
+      nslots = 1u;
+      csz = (uint32_t)sizeof(SJSlabChunk) + slot_sz;
+      chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
+      if (chunk == NULL)
+        return NULL;
+    }
+    if (LJ_UNLIKELY(!checkptrGC(chunk) || !checkptrGC((char *)chunk + csz - 1))) {
+      g->allocf(g->allocd, chunk, csz, 0);
+      return NULL;
+    }
   }
   chunk->next = G2GG(g)->sj_slab_chunks[cls];
-  chunk->chunk_size = csz;
+  chunk->chunk_size = csz | chunk_flags;
   chunk->total_slots = nslots;
   G2GG(g)->sj_slab_chunks[cls] = chunk;
   bin->nchunks++;
@@ -2265,7 +2347,74 @@ static int32_t sj_slab_trim_find(const SJSlabTrimEnt *ents, uint32_t n,
   return -1;
 }
 
-/* Cold slab trim: return 100%-empty chunks back to g->allocf, keeping >= 1 warm chunk. */
+/* In-place bottom-up merge sort of a singly-linked freelist by ascending address.
+** O(N log N) worst-case, zero heap allocation; keeps consecutive slab allocations
+** streaming linearly forward for hardware prefetchers and dTLB locality. */
+static void *sj_slab_sort_list(void *head)
+{
+  void *bins[32];
+  uint32_t maxb = 0, i;
+  void *p = head;
+  if (!head || !*(void **)head)
+    return head;
+  while (p != NULL) {
+    void *next = *(void **)p;
+    void *cur = p;
+    *(void **)cur = NULL;
+    for (i = 0; i < maxb && bins[i] != NULL; i++) {
+      void *a = bins[i], *b = cur;
+      void *mhead = NULL, **tail = &mhead;
+      bins[i] = NULL;
+      while (a && b) {
+        if ((uintptr_t)a < (uintptr_t)b) {
+          *tail = a; tail = (void **)a; a = *(void **)a;
+        } else {
+          *tail = b; tail = (void **)b; b = *(void **)b;
+        }
+      }
+      *tail = a ? a : b;
+      cur = mhead;
+    }
+    if (i < 32u) {
+      bins[i] = cur;
+      if (i == maxb) maxb++;
+    } else {
+      void *a = bins[31], *b = cur;
+      void *mhead = NULL, **tail = &mhead;
+      while (a && b) {
+        if ((uintptr_t)a < (uintptr_t)b) {
+          *tail = a; tail = (void **)a; a = *(void **)a;
+        } else {
+          *tail = b; tail = (void **)b; b = *(void **)b;
+        }
+      }
+      *tail = a ? a : b;
+      bins[31] = mhead;
+    }
+    p = next;
+  }
+  {
+    void *res = NULL;
+    for (i = 0; i < maxb; i++) {
+      void *a = bins[i], *b = res;
+      void *mhead = NULL, **tail = &mhead;
+      if (!a) continue;
+      while (a && b) {
+        if ((uintptr_t)a < (uintptr_t)b) {
+          *tail = a; tail = (void **)a; a = *(void **)a;
+        } else {
+          *tail = b; tail = (void **)b; b = *(void **)b;
+        }
+      }
+      *tail = a ? a : b;
+      res = mhead;
+    }
+    return res;
+  }
+}
+
+/* Cold slab trim: return 100%-empty chunks back to g->allocf, keeping >= 1 warm chunk,
+** and sort surviving freelists in ascending address order. */
 void sj_slab_trim(global_State *g)
 {
   SJSlabTrimEnt stack_ents[SJ_SLAB_TRIM_STACK];
@@ -2288,8 +2437,11 @@ void sj_slab_trim(global_State *g)
     uint32_t expected_dropped = 0;
     uint32_t old_free_cnt = bin->free_cnt;
 #endif
-    if (bin->nchunks <= 1u || bin->free_cnt < trig)
+    if (bin->nchunks <= 1u || bin->free_cnt < trig) {
+      if (bin->free_cnt >= 32u)
+        bin->freelist = sj_slab_sort_list(bin->freelist);
       continue;
+    }
     if (bin->nchunks <= SJ_SLAB_TRIM_STACK) {
       ents = stack_ents;
       cap = SJ_SLAB_TRIM_STACK;
@@ -2349,22 +2501,29 @@ void sj_slab_trim(global_State *g)
         n_empty++;
       }
     }
-    if (n_empty == 0)
+    if (n_empty == 0) {
+      if (bin->free_cnt >= 32u)
+        bin->freelist = sj_slab_sort_list(bin->freelist);
       continue;
+    }
     /* Always keep at least 1 warm chunk in this size class. */
     if (n_empty >= bin->nchunks) {
       uint32_t keep = 0;
       uint32_t best_sz = 0;
       for (i = 0; i < n; i++) {
-        if (ents[i].empty && ents[i].chunk->chunk_size >= best_sz) {
-          best_sz = ents[i].chunk->chunk_size;
+        uint32_t rsz = ents[i].chunk->chunk_size & ~SJ_SLAB_CHUNK_RESERVE;
+        if (ents[i].empty && rsz >= best_sz) {
+          best_sz = rsz;
           keep = i;
         }
       }
       ents[keep].empty = 0;
       n_empty--;
-      if (n_empty == 0)
+      if (n_empty == 0) {
+        if (bin->free_cnt >= 32u)
+          bin->freelist = sj_slab_sort_list(bin->freelist);
         continue;
+      }
     }
 #ifdef LUA_USE_ASSERT
     for (i = 0; i < n; i++) {
@@ -2390,7 +2549,7 @@ void sj_slab_trim(global_State *g)
     }
     lj_assertG(old_free_cnt - new_free == expected_dropped,
                "slab trim slot count mismatch");
-    bin->freelist = new_head;
+    bin->freelist = (new_free >= 32u) ? sj_slab_sort_list(new_head) : new_head;
     bin->free_cnt = new_free;
     /* Mark empty chunks with total_slots = 0 for O(N) unlink & free. */
     for (i = 0; i < n; i++) {
@@ -2402,12 +2561,31 @@ void sj_slab_trim(global_State *g)
       if (ch->total_slots == 0) {
         *pp = ch->next;
         bin->nchunks--;
-        g->allocf(g->allocd, ch, ch->chunk_size, 0);
+#if LJ_TARGET_LINUX
+        if (ch->chunk_size & SJ_SLAB_CHUNK_RESERVE) {
+          GG_State *GG = G2GG(g);
+          *(void **)ch = GG->sj_slab_res_free;
+          GG->sj_slab_res_free = (void *)ch;
+          GG->sj_slab_res_avail++;
+        } else
+#endif
+        {
+          g->allocf(g->allocd, ch, ch->chunk_size, 0);
+        }
       } else {
         pp = &ch->next;
       }
     }
   }
+#if LJ_TARGET_LINUX
+  {
+    GG_State *GG = G2GG(g);
+    if (GG->sj_slab_res_total > 0 && GG->sj_slab_res_avail < 64u)
+      sj_slab_reserve_grow(g, (size_t)(64u - GG->sj_slab_res_avail) * SJ_SLAB_RESERVE_BLK);
+    if (GG->sj_slab_res_avail >= 4u)
+      GG->sj_slab_res_free = sj_slab_sort_list(GG->sj_slab_res_free);
+  }
+#endif
   if (heap_ents)
     g->allocf(g->allocd, heap_ents, (size_t)heap_cap * sizeof(SJSlabTrimEnt), 0);
 }
@@ -2443,7 +2621,8 @@ void sj_slab_destroy(global_State *g)
 #endif
     while (ch != NULL) {
       SJSlabChunk *next = ch->next;
-      g->allocf(g->allocd, ch, ch->chunk_size, 0);
+      if (!(ch->chunk_size & SJ_SLAB_CHUNK_RESERVE))
+        g->allocf(g->allocd, ch, ch->chunk_size, 0);
       ch = next;
     }
     G2GG(g)->sj_slab_chunks[cls] = NULL;
@@ -2453,6 +2632,57 @@ void sj_slab_destroy(global_State *g)
     bin->free_cnt = 0;
     bin->nchunks = 0;
   }
+#if LJ_TARGET_LINUX
+  {
+    GG_State *GG = G2GG(g);
+    SJSlabSuper *sb = GG->sj_slab_res_supers;
+    GG->sj_slab_res_supers = NULL;
+    GG->sj_slab_res_free = NULL;
+    GG->sj_slab_res_avail = 0;
+    GG->sj_slab_res_total = 0;
+    GG->sj_slab_res_enabled = 0;
+    while (sb != NULL) {
+      SJSlabSuper *next = sb->next;
+      munmap(sb->base, sb->size);
+      g->allocf(g->allocd, sb, sizeof(SJSlabSuper), 0);
+      sb = next;
+    }
+  }
+#endif
+}
+#endif
+
+#ifdef STARVEJIT
+LUA_API size_t starvejit_prefault_reserve(lua_State *L, size_t target_bytes)
+{
+#if defined(SJ_USE_SLAB) && LJ_TARGET_LINUX
+  global_State *g;
+  GG_State *GG;
+  size_t avail_bytes;
+  if (LJ_UNLIKELY(!L))
+    return 0;
+  g = G(L);
+  GG = G2GG(g);
+  GG->sj_slab_res_enabled = 1u;
+  avail_bytes = (size_t)GG->sj_slab_res_avail * SJ_SLAB_RESERVE_BLK;
+  if (target_bytes > avail_bytes) {
+    size_t need = target_bytes - avail_bytes;
+    while (need > 0) {
+      size_t step = (need > SJ_SLAB_RESERVE_MAXREQ) ? SJ_SLAB_RESERVE_MAXREQ : need;
+      uint32_t added = sj_slab_reserve_grow(g, step);
+      if (added == 0)
+        break;
+      {
+        size_t got = (size_t)added * SJ_SLAB_RESERVE_BLK;
+        need = (got >= need) ? 0 : (need - got);
+      }
+    }
+  }
+  return (size_t)GG->sj_slab_res_avail * SJ_SLAB_RESERVE_BLK;
+#else
+  UNUSED(L); UNUSED(target_bytes);
+  return 0;
+#endif
 }
 #endif
 
