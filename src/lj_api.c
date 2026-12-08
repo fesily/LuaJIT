@@ -1274,7 +1274,6 @@ LUA_API void lua_rawseti(lua_State *L, int idx, int n)
   TValue *dst, *src;
   lj_checkapi_slot(1);
   lj_gc_mark_fin_dirty(G(L));
-  sj_tab_check_const_write(G(L), t);
   dst = lj_tab_setint(L, t, n);
   src = L->top-1;
   copyTV(L, dst, src);
@@ -1303,7 +1302,6 @@ static int api_setmetatable(lua_State *L, int idx)
   if (tvistab(o)) {
     setgcref(tabV(o)->metatable, obj2gco(mt));
     sj_tab_clear_nometa_index(tabV(o));
-    sj_tab_check_const_write(g, tabV(o));
     if (mt) {
 #ifdef STARVEJIT
       sj_tab_mark_oop_inst(g, tabV(o), mt);

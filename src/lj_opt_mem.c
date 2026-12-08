@@ -442,8 +442,6 @@ cselim:
     if (irref_isk(ka) && !irt_isnum(IR(ka)->t)) {
       IRRef slim = (ta >= REF_BIAS) ? ta : REF_BASE;
       slim = sj_last_ccall(J, slim);
-      if (J->chain[IR_CALLXS] > slim)
-        slim = J->chain[IR_CALLXS];
       if (J->sj_last_tab_clear_ref > slim) {
         IRRef cref = J->sj_last_tab_clear_ref;
         while (cref > slim) {

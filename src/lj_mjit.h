@@ -40,15 +40,12 @@ typedef struct SJMjitIC {
   uint32_t mt_node_ofs;	/* Cached byte offset into mt->node (bit 0 = 2-hop flag). */
 } SJMjitIC;
 
-/* Monomorphic BC_GGET Inline Cache entry (40 bytes, 100% UAF-proof!). */
+/* Monomorphic BC_GGET Inline Cache entry (24 bytes, 100% UAF-proof without GC epoch!). */
 typedef struct SJMjitGGetIC {
   GCtab   *env;		/* Expected live fn->l.env (compared, NEVER dereferenced!). */
   Node    *node_base;	/* Expected live env->node (compared against live env->node!). */
   uint32_t hmask;	/* Expected live env->hmask. */
   uint32_t node_ofs;	/* Byte offset into live env->node. */
-  uint32_t const_epoch;	/* R30A-P2: Cached g->sj_const_epoch (0 = uncached/non-const). */
-  uint32_t _pad;
-  uint64_t const_val;	/* R30A-P2: Cached tagged TValue (valid iff env & const_epoch match). */
 } SJMjitGGetIC;
 
 /* Direct-Bridge per-site BC_CALL inline cache entry (UAF-proof via GC epoch + direct_count). */

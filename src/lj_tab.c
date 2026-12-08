@@ -1184,7 +1184,6 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
 #ifdef STARVEJIT
   g->sj_mjit_gc_epoch++;
-  sj_tab_check_const_write(g, t);
 #endif
 #if defined(STARVEJIT) && LJ_GC64
   if (t->colo & SJ_TAB_COLO_HASH) {
@@ -1514,6 +1513,8 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	uint8_t voted_a = (t->sj_fb_voted >> 4) & 0x03u;
 	uint8_t h_thresh = (fb->tpl_state == 3u) ? 8u : (fb->hbits == 0u ? 1u : 3u);
 	uint8_t a_thresh = (fb->tpl_state == 3u) ? 10u : (fb->asize_idx == 0u ? 1u : 5u);
+	if (fb->tpl_state == 3u && fb->hbits >= SJ_TNEW_FB_MAX_HBITS)
+	  return;  /* Max-size skeleton never retires on occasional array/rehash writes. */
 	if (fb->hbits < SJ_TNEW_FB_MAX_HBITS && hbits > fb->hbits &&
 	    hbits > voted_h) {
 	  uint32_t top = hbits > SJ_TNEW_FB_MAX_HBITS ? SJ_TNEW_FB_MAX_HBITS : hbits;
@@ -2298,7 +2299,6 @@ TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
   Node *n;
-  sj_tab_check_const_write(G(L), t);
   k.n = (lua_Number)key;
   n = hashnum(t, &k);
   do {

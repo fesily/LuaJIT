@@ -1438,7 +1438,7 @@ static void build_subroutines(BuildCtx *ctx)
 #if defined(STARVEJIT) && LJ_GC64
   |  test byte TAB:RA->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz ->fff_fallback
-  |  test word TAB:RB->sj_fb_slot, (SJ_TAB_UNMARKED_OOP + SJ_TAB_CONST_WATCHED)
+  |  test word TAB:RB->sj_fb_slot, SJ_TAB_UNMARKED_OOP
   |  jnz ->fff_fallback
 #endif
   |  mov TAB:RB->metatable, TAB:RA
@@ -4027,12 +4027,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  jz >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
   |6:
-  |  test word TAB:rcx->sj_fb_slot, SJ_TAB_CONST_WATCHED
-  |  jz >6
-  |  and word TAB:rcx->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_NO_CONST
-  |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
-  |6:
   |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
   |  jnz >3
   |  mov r8, TAB:rcx->metatable
@@ -4087,12 +4081,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >7
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
-  |7:
-  |  test word TAB:rcx->sj_fb_slot, SJ_TAB_CONST_WATCHED
-  |  jz >7
-  |  and word TAB:rcx->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_NO_CONST
-  |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
   |7:
   |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
   |  jnz >4
@@ -6683,14 +6671,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
     |1:
-#if defined(STARVEJIT) && LJ_GC64
-    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
-    |  jz >9
-    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
-    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
-    |9:
-#endif
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:  // Set array slot.
@@ -6760,12 +6740,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jne ->vmeta_tsetv
     |  cmp aword NODE:r8->key, LJ_TNIL
     |  jne ->vmeta_tsetv
-    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
-    |  jz >9
-    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
-    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
-    |9:
     |  mov NODE:r8->key, RC
     |  mov ITYPE, [BASE+RA*8]
     |  mov NODE:r8->val, ITYPE
@@ -6815,12 +6789,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:RB->sj_fb_voted, SJ_TAB_IS_MT2
     |  jz >9
     |  mov byte [DISPATCH+DISPATCH_GL(sj_mt2_index_epoch)], 1
-    |9:
-    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
-    |  jz >9
-    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
-    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
     |9:
 #endif
 #endif
@@ -6945,14 +6913,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
     |1:
-#if defined(STARVEJIT) && LJ_GC64
-    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
-    |  jz >9
-    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
-    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
-    |9:
-#endif
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:	 // Set array slot.
@@ -6993,14 +6953,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:
-#if defined(STARVEJIT) && LJ_GC64
-    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
-    |  jz >9
-    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
-    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
-    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
-    |9:
-#endif
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetr
     |  shl RCd, 3

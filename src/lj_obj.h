@@ -590,15 +590,11 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #define SJ_TAB_EVER_MT		0x40u
 #define SJ_TAB_NOMETA_INDEX	0x80u
 #define SJ_TAB_FB_VOTED_FLAGS	(SJ_TAB_IS_MT2 | SJ_TAB_EVER_MT | SJ_TAB_NOMETA_INDEX)
-/* Flag bits in upper 4 bits of GCtab.sj_fb_slot (low 12 bits hold slot 0..2048):
+/* Flag bits in upper 2 bits of GCtab.sj_fb_slot (low 14 bits hold slot 0..8192):
 **   bit 15 (0x8000): SJ_TAB_IS_TPL       — immutable BC_TDUP gc_tpl marker.
 **   bit 14 (0x4000): SJ_TAB_UNMARKED_OOP — may hold string key lacking SJ_STR_IN_OOP_INST.
-**   bit 13 (0x2000): SJ_TAB_CONST_WATCHED — reserved for R30A-P2 const-table folding.
-**   bit 12 (0x1000): SJ_TAB_NO_CONST     — reserved for R30A-P2 sticky non-const mark.
 */
-#define SJ_TAB_FB_SLOT_MASK	0x0fffu
-#define SJ_TAB_NO_CONST		0x1000u
-#define SJ_TAB_CONST_WATCHED	0x2000u
+#define SJ_TAB_FB_SLOT_MASK	0x3fffu
 #define SJ_TAB_UNMARKED_OOP	0x4000u
 #define SJ_TAB_IS_TPL		0x8000u
 #endif
@@ -785,7 +781,7 @@ typedef struct SJUdMtCache {
 
 #if LJ_GC64
 /* Adaptive TNEW(0,0) allocation-site pre-sizing feedback table (24B/slot, 48KB lazy). */
-#define SJ_TNEW_FB_SLOTS		2048u
+#define SJ_TNEW_FB_SLOTS		8192u
 #define SJ_TNEW_FB_MASK			(SJ_TNEW_FB_SLOTS - 1u)
 #define SJ_SLAB_MAX_HBITS		6u	/* 64 nodes = 1536B (+64B GCtab = 1600B = SJ_SLAB_MAX_SIZE) */
 #define SJ_TNEW_FB_MAX_HBITS		6u	/* Cap presize at 64 nodes (1600B colo); avoids 12KB bloat on sparse tick buckets */
@@ -955,7 +951,6 @@ typedef struct global_State {
   uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
   uint8_t sj_oop_inst_disabled;   /* 1 if a tombstone-bearing table entered an OOP class MT. */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
-  uint32_t sj_const_epoch;        /* R30A-P2: Bumped on write/clear/free of SJ_TAB_CONST_WATCHED. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
   /* Verified env cache for Tier-1.5 / Tier-2 SJ_TAB_PROP_PROXY_BIT fast-paths. */
   GCstr *sj_prop_pkey;            /* Backing key string (e.g. "_"), cleared in lj_str_free. */
@@ -1421,21 +1416,12 @@ LJ_FUNC int LJ_FASTCALL lj_obj_equal(cTValue *o1, cTValue *o2);
 LJ_FUNC const void * LJ_FASTCALL lj_obj_ptr(global_State *g, cTValue *o);
 
 #if defined(STARVEJIT) && LJ_GC64
-static LJ_AINLINE void sj_tab_check_const_write(global_State *g, GCtab *t)
-{
-  if (LJ_UNLIKELY(t->sj_fb_slot & SJ_TAB_CONST_WATCHED)) {
-    t->sj_fb_slot = (uint16_t)((t->sj_fb_slot & (uint16_t)~SJ_TAB_CONST_WATCHED) |
-                               (uint16_t)SJ_TAB_NO_CONST);
-    if (++g->sj_const_epoch == 0) g->sj_const_epoch = 1;
-  }
-}
 static LJ_AINLINE void sj_tab_check_mt2_write(global_State *g, GCtab *t)
 {
   if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_IS_MT2)) {
     t->sj_fb_voted &= (uint8_t)~SJ_TAB_IS_MT2;
     g->sj_mt2_index_epoch = 1;
   }
-  sj_tab_check_const_write(g, t);
 }
 static LJ_AINLINE void sj_tab_clear_nometa_index(GCtab *t)
 {
@@ -1453,7 +1439,6 @@ static LJ_AINLINE void sj_tab_on_str_insert(GCtab *t, GCstr *s)
   }
 }
 #else
-#define sj_tab_check_const_write(g, t)	do { UNUSED(g); UNUSED(t); } while (0)
 #define sj_tab_check_mt2_write(g, t)	do { UNUSED(g); UNUSED(t); } while (0)
 #define sj_tab_clear_nometa_index(t)	do { UNUSED(t); } while (0)
 #define sj_tab_on_str_insert(t, s)	do { UNUSED(t); UNUSED(s); } while (0)
