@@ -29,6 +29,7 @@ LJ_FUNC MCode *lj_mcode_estub_begin(jit_State *J);
 LJ_FUNC void lj_mcode_estub_end(jit_State *J, MCode *start);
 LJ_FUNC size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz);
 LJ_FUNC int lj_mcode_has_block(jit_State *J, size_t need);
+LJ_FUNC void lj_mcode_huge_free_all(jit_State *J);
 #define lj_mcode_commitbot(J, m)	(J->sj_mcres_bot = (m))
 #else
 #define lj_mcode_commitbot(J, m)	(J->mcbot = (m))

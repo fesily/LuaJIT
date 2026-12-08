@@ -612,6 +612,60 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 #define SJ_TAB_COLO_HASH	0x40
 #define SJ_TAB_COLO_HASH_MAX	6u
 #define sizetabcolohash(hbits)	(((size_t)1u << (hbits))*sizeof(Node) + sizeof(GCtab))
+
+/* R33A-SJShape: Pure-generic hidden-class / shape-backed string-keyed tables.
+** - GCtab.hmask == 0, GCtab.asize == 0, GCtab.node == &shape->nilnode
+** - GCtab.sj_freetop_ofs = SJ_SHAPE_TAG | (colo ? SJ_SHAPE_COLO : 0) | (cap_cls << 16) | shape_id
+** - GCtab.array == TValue *slots (colocated at (char*)t + 64 when SJ_SHAPE_COLO)
+** - GCtab.colo == SJ_TAB_COLO_SHAPE | cap_cls (sign bit 0x80 set if slots separated or unshaped)
+*/
+#define SJ_TAB_COLO_SHAPE	0x20
+#define SJ_SHAPE_TAG		0x80000000u
+#define SJ_SHAPE_COLO		0x40000000u
+#define SJ_SHAPE_ID_MASK	0x0000ffffu
+#define SJ_SHAPE_CAP_SHIFT	16u
+#define SJ_SHAPE_MAX_KEYS	56u
+#define SJ_SHAPE_NCAPCLS	11u
+#define SJ_SHAPE_MAX_TRANS	32u
+#define SJ_SHAPE_MAX_SHAPES	32767u
+#define SJ_SHAPE_F_HAS_MM	0x01u
+#define SJ_SHAPE_F_OOP_MARKED	0x02u
+
+typedef struct SJShapeTrans {
+  GCstr *key;
+  uint16_t next_id;
+} SJShapeTrans;
+
+typedef struct SJShape {
+  Node nilnode;			/* MUST be at offset 0: {val=nil, key=nil, next=NULL}! */
+  GCstr *inline_keys[4];	/* Inline keys[0..3] (NULL if slot >= nkeys) for O(1) poly JIT guard! */
+  uint32_t str_bloom;		/* 32-bit bloom of keys[0..nkeys-1]. */
+  uint16_t id;			/* Shape ID (1 = empty root, 2..SJ_SHAPE_MAX_SHAPES-1). */
+  uint16_t parent_id;		/* Parent shape ID (0 for root). */
+  uint8_t nkeys;		/* Number of string keys in this shape (0..56). */
+  uint8_t hash_mask;		/* Power-of-2 minus 1 for slot_hash (0 when nkeys==0). */
+  uint8_t flags;		/* SJ_SHAPE_F_* bitmask. */
+  uint8_t dict_only;		/* 1 if ntrans saturated (callers unshape). */
+  uint16_t ntrans;		/* Outgoing transition count (open-addressed in trans[]). */
+  uint16_t trans_cap;		/* Power-of-2 capacity of trans[] (0, 4, 8, ...). */
+  GCstr **keys;			/* nkeys GCstr* (marked as GC roots in gc_mark_gcroot). */
+  uint8_t *slot_hash;		/* Open-addressed sid & hash_mask -> slot+1 (0=empty). */
+  SJShapeTrans *trans;		/* Outgoing key -> next_id transition table. */
+} SJShape;
+
+LJ_STATIC_ASSERT(offsetof(SJShape, nilnode) == 0);
+
+LJ_DATA const uint8_t sj_shape_caps[SJ_SHAPE_NCAPCLS];
+#define sizetabcoloshape(cap_cls) \
+  ((size_t)sj_shape_caps[(cap_cls)] * sizeof(TValue) + sizeof(GCtab))
+#define sj_tab_is_shaped(t)	(((t)->sj_freetop_ofs & SJ_SHAPE_TAG) != 0)
+#define sj_tab_shape(t)		((SJShape *)noderef((t)->node))
+#define sj_tab_shape_id(t)	((t)->sj_freetop_ofs & SJ_SHAPE_ID_MASK)
+#define sj_tab_shape_capcls(t)	(((t)->sj_freetop_ofs >> SJ_SHAPE_CAP_SHIFT) & 0xffu)
+#define sj_tab_shape_is_colo(t)	(((t)->sj_freetop_ofs & SJ_SHAPE_COLO) != 0)
+#define sj_shape_make_tag(id, cap_cls, colo) \
+  (SJ_SHAPE_TAG | ((colo) ? SJ_SHAPE_COLO : 0u) | \
+   (((uint32_t)(cap_cls)) << SJ_SHAPE_CAP_SHIFT) | ((uint32_t)(id)))
 #endif
 #define tabref(r)	((GCtab *)gcref((r)))
 #define noderef(r)	(mref((r), Node))
@@ -837,8 +891,14 @@ typedef struct SJTNewFB {
   uint8_t tpl_state;	/* 0=idle, 1=probing1, 2=probing2, 3=ready, 4=disabled. */
   uint8_t alloc_cnt;	/* Saturating allocation counter for template learning. */
   uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..6). */
+  uint16_t shape_id;	/* R33A: learned terminal SJShape ID (0=none, 0xffff=disabled). */
+  uint8_t shape_cap_cls;/* R33A: learned colocated shape cap_cls (0..10). */
+  uint8_t shape_votes;	/* R33A: stability counter for shape_cap_cls / shape_id. */
+  uint8_t shape_diverge;/* R33A: distinct tables that diverged from shape_id chain. */
+  uint8_t shape_cap_votes;/* R33A: quorum counter for post-convergence cap growth. */
+  uint16_t shape_pad2_;
 } SJTNewFB;
-LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 24);
+LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 32);
 #endif
 
 #if !defined(LUAJIT_USE_VALGRIND)
@@ -956,6 +1016,9 @@ typedef struct global_State {
   uint8_t sj_mt2_index_epoch;     /* 0 while no SJ_TAB_IS_MT2 table has been mutated; 1 = invalidated. */
   uint8_t sj_oop_inst_disabled;   /* 1 if a tombstone-bearing table entered an OOP class MT. */
   uint8_t sj_g_std_epoch;         /* R31A-P5b: 0 while core stdlib keys in sj_g_std_env unmodified. */
+#if LJ_GC64
+  uint8_t sj_no_shape;            /* R33A: STARVEJIT_NO_SHAPE=1 kill-switch (fills pad). */
+#endif
   GCtab *sj_g_std_env;            /* R31A-P5b: mainthread(g)->env once armed (NULL until armed). */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */

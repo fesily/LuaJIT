@@ -130,8 +130,18 @@ typedef struct GG_State {
   SJSlabSuper *sj_slab_res_supers; /* mmap superblocks to munmap on lua_close. */
 #endif
 #endif
-#if defined(STARVEJIT) && LJ_TARGET_LINUX
-  struct MCHugeSuper *sj_mchuge;   /* 2 MB huge-page Tier-2 MCode superblocks. */
+#if defined(STARVEJIT)
+  struct MCFreeBlock *sj_mcbin_head[24]; /* O(1) segregated MCode free-block bins. */
+  uint32_t sj_mcbin_mask;                /* Bitmask of non-empty MCode free-block bins. */
+#if LJ_GC64
+  SJShape **sj_shapes;                   /* Immutable SJShape* pool (1..sj_shape_count). */
+  uint16_t sj_shape_count;               /* Number of allocated shapes (1 = root empty). */
+  uint16_t sj_shape_cap;                 /* Allocated capacity of sj_shapes[]. */
+#endif
+#if LJ_TARGET_LINUX
+  uint8_t sj_mchuge_boot_done;           /* 1 once boot-time 2MB THP pool attempted (never mid-tick). */
+  struct MCHugeSuper *sj_mchuge;         /* 2 MB huge-page Tier-2 MCode superblocks. */
+#endif
 #endif
 } GG_State;
 

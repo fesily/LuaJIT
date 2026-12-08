@@ -23,6 +23,7 @@
 #include "lj_target.h"
 #ifdef STARVEJIT
 #include "lj_debug.h"
+#include "lj_ircall.h"
 #endif
 #if LJ_HASFFI
 #include "lj_ctype.h"
@@ -699,9 +700,16 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 	}
 	op1 = ir->op1;
 	m = lj_ir_mode[ir->o];
-	if (irm_op1(m) == IRMref) op1 = snap_pref(J, T, map, nent, seen, op1);
-	op2 = ir->op2;
-	if (irm_op2(m) == IRMref) op2 = snap_pref(J, T, map, nent, seen, op2);
+#if defined(STARVEJIT) && LJ_GC64
+	if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) {
+	  op1 = 0; op2 = 0;
+	} else
+#endif
+	{
+	  if (irm_op1(m) == IRMref) op1 = snap_pref(J, T, map, nent, seen, op1);
+	  op2 = ir->op2;
+	  if (irm_op2(m) == IRMref) op2 = snap_pref(J, T, map, nent, seen, op2);
+	}
 	if (LJ_HASFFI && ir->o == IR_CNEWI) {
 	  if (LJ_32 && refp+1 < T->nins && (ir+1)->o == IR_HIOP) {
 	    lj_needsplit(J);  /* Emit joining HIOP. */
@@ -711,7 +719,13 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 	  J->slot[snap_slot(sn)] = emitir(ir->ot & ~(IRT_MARK|IRT_ISPHI), op1, op2);
 	} else {
 	  IRIns *irs;
+#if defined(STARVEJIT) && LJ_GC64
+	  TRef tr = (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit)
+	    ? emitir(IRTG(IR_TNEW, IRT_TAB), 0, 0)
+	    : emitir(ir->ot, op1, op2);
+#else
 	  TRef tr = emitir(ir->ot, op1, op2);
+#endif
 	  J->slot[snap_slot(sn)] = tr;
 	  for (irs = ir+1; irs < irlast; irs++)
 	    if (irs->r == RID_SINK && snap_sunk_store(T, ir, irs)) {
@@ -719,6 +733,14 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 	      TRef val, key = irr->op2, tmp = tr;
 	      if (irr->o != IR_FREF) {
 		IRIns *irk = &T->ir[key];
+#if defined(STARVEJIT) && LJ_GC64
+		if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit &&
+		    irr->o == IR_HREFK) {
+		  key = snap_replay_const(J, &T->ir[irk->op1]);
+		  tmp = emitir(IRT(IR_NEWREF, IRT_PGC), tr, key);
+		  goto skip_newref;
+		}
+#endif
 		if (irr->o == IR_HREFK)
 		  key = lj_ir_kslot(J, snap_replay_const(J, &T->ir[irk->op1]),
 				    irk->op2);
@@ -933,6 +955,9 @@ static void snap_unsink(jit_State *J, GCtrace *T, ExitState *ex,
 			IRIns *ir, TValue *o)
 {
   lj_assertJ(ir->o == IR_TNEW || ir->o == IR_TDUP ||
+#if defined(STARVEJIT) && LJ_GC64
+	     (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
+#endif
 	     ir->o == IR_CNEW || ir->o == IR_CNEWI,
 	     "sunk allocation with bad op %d", ir->o);
 #if LJ_HASFFI
@@ -994,8 +1019,9 @@ static void snap_unsink(jit_State *J, GCtrace *T, ExitState *ex,
 #endif
   {
     IRIns *irs, *irlast;
-    GCtab *t = ir->o == IR_TNEW ? lj_tab_new(J->L, ir->op1, ir->op2) :
-				  lj_tab_dup(J->L, ir_ktab(&T->ir[ir->op1]));
+    GCtab *t = ir->o == IR_TDUP ? lj_tab_dup(J->L, ir_ktab(&T->ir[ir->op1])) :
+	       ir->o == IR_TNEW ? lj_tab_new(J->L, ir->op1, ir->op2) :
+				  lj_tab_new(J->L, 0, 0);
     settabV(J->L, o, t);
     irlast = &T->ir[T->snap[snapno].ref];
     for (irs = ir+1; irs < irlast; irs++)

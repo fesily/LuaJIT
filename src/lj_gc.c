@@ -153,6 +153,23 @@ static void gc_mark_gcroot(global_State *g)
         gc_markobj(g, g->sj_tpl_pool[j].gc_tpl);
     }
   }
+  {
+    GG_State *GG = G2GG(g);
+    if (GG->sj_shapes) {
+      uint32_t j, n = GG->sj_shape_count;
+      for (j = 1u; j <= n; j++) {
+        SJShape *sh = GG->sj_shapes[j];
+        uint32_t k;
+        if (!sh) continue;
+        for (k = 0; k < sh->nkeys; k++)
+          gc_mark_str(sh->keys[k]);
+        for (k = 0; k < sh->trans_cap; k++) {
+          if (sh->trans[k].key)
+            gc_mark_str(sh->trans[k].key);
+        }
+      }
+    }
+  }
 #endif
 #endif
 }
@@ -332,6 +349,20 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
     }
   }
   if (LJ_LIKELY(weak == 0)) {  /* Fast path: non-weak table pointer-stride scan. */
+#if defined(STARVEJIT) && LJ_GC64
+    if (sj_tab_is_shaped(t)) {
+      SJShape *sh = sj_tab_shape(t);
+      uint32_t nk = sh->nkeys;
+      if (nk > 0) {
+        TValue *tv = tvref(t->array);
+        TValue *tvend = tv + nk;
+        do {
+          gc_marktv(g, tv);
+        } while (++tv < tvend);
+      }
+      return 0;
+    }
+#endif
     MSize asize = t->asize;
     if (asize > 0) {
       TValue *tv = tvref(t->array);
@@ -356,6 +387,20 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
   if (weak == LJ_GC_WEAK)  /* Nothing to mark if both keys/values are weak. */
     return 1;
   if (!(weak & LJ_GC_WEAKVAL)) {  /* Mark array part. */
+#if defined(STARVEJIT) && LJ_GC64
+    if (sj_tab_is_shaped(t)) {
+      SJShape *sh = sj_tab_shape(t);
+      uint32_t nk = sh->nkeys;
+      if (nk > 0) {
+        TValue *tv = tvref(t->array);
+        TValue *tvend = tv + nk;
+        do {
+          gc_marktv(g, tv);
+        } while (++tv < tvend);
+      }
+      return weak;
+    }
+#endif
     MSize i, asize = t->asize;
     for (i = 0; i < asize; i++)
       gc_marktv(g, arrayslot(t, i));
@@ -518,6 +563,10 @@ static size_t propagatemark(global_State *g)
     GCtab *t = gco2tab(o);
     if (gc_traverse_tab(g, t) > 0)
       black2gray(o);  /* Keep weak tables gray. */
+#if defined(STARVEJIT) && LJ_GC64
+    if (sj_tab_is_shaped(t))
+      return sizeof(GCtab) + sizeof(TValue) * sj_tab_shape(t)->nkeys;
+#endif
     return sizeof(GCtab) + sizeof(TValue) * t->asize +
 			   (t->hmask ? sizeof(Node) * (t->hmask + 1) : 0);
   } else if (LJ_LIKELY(gct == ~LJ_TFUNC)) {
@@ -676,6 +725,23 @@ static size_t sj_gc_obj_size(GCobj *o)
   if (gct == ~LJ_TTAB) {
     GCtab *t = gco2tab(o);
 #if LJ_GC64
+    if (t->colo & SJ_TAB_COLO_SHAPE) {
+      size_t sz = sizetabcoloshape((uint32_t)t->colo & 0x1fu);
+      if (sj_tab_is_shaped(t)) {
+        if (t->colo < 0)
+          sz += (size_t)sj_shape_caps[sj_tab_shape_capcls(t)] * sizeof(TValue);
+      } else {
+        if (t->asize > 0)
+          sz += (size_t)t->asize * sizeof(TValue);
+        if (t->hmask > 0)
+          sz += (size_t)(t->hmask + 1u) * sizeof(Node);
+      }
+      return sz;
+    }
+    if (sj_tab_is_shaped(t)) {
+      return sizeof(GCtab) +
+             (size_t)sj_shape_caps[sj_tab_shape_capcls(t)] * sizeof(TValue);
+    }
     if (t->colo & SJ_TAB_COLO_HASH) {
       size_t sz = sizetabcolohash((uint32_t)t->colo & 0x3fu);
       if (t->asize > 0)
@@ -929,6 +995,17 @@ static void gc_clearweak_presep(global_State *g, GCobj *o)
 	if (gc_mayclear(tv, 1))
 	  setnilV(tv);
       }
+#if defined(STARVEJIT) && LJ_GC64
+      if (sj_tab_is_shaped(t)) {
+        SJShape *sh = sj_tab_shape(t);
+        TValue *slots = tvref(t->array);
+        MSize nk = sh->nkeys;
+        for (i = 0; i < nk; i++) {
+          if (gc_mayclear(&slots[i], 1))
+            setnilV(&slots[i]);
+        }
+      }
+#endif
     }
     if (t->hmask > 0) {
       Node *node = noderef(t->node);
@@ -973,6 +1050,17 @@ static void gc_clearweak(global_State *g, GCobj *o)
 	if (gc_mayclear(tv, 1))
 	  setnilV(tv);
       }
+#if defined(STARVEJIT) && LJ_GC64
+      if (sj_tab_is_shaped(t)) {
+        SJShape *sh = sj_tab_shape(t);
+        TValue *slots = tvref(t->array);
+        MSize nk = sh->nkeys;
+        for (i = 0; i < nk; i++) {
+          if (gc_mayclear(&slots[i], 1))
+            setnilV(&slots[i]);
+        }
+      }
+#endif
     }
     if (t->hmask > 0) {
       Node *node = noderef(t->node);

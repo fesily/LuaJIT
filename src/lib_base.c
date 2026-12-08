@@ -138,6 +138,12 @@ LJLIB_ASM(setmetatable)		LJLIB_REC(.)
   sj_tab_clear_nometa_index(t);
   if (mt) {
 #ifdef STARVEJIT
+#if LJ_GC64
+    if (sj_tab_is_shaped(mt))
+      sj_tab_unshape(L, mt);
+    if (sj_tab_is_shaped(t) && lj_meta_fastg(G(L), mt, MM_mode) != NULL)
+      sj_tab_unshape(L, t);
+#endif
     sj_tab_mark_ever_mt(G(L), mt);
     sj_tab_mark_oop_inst(G(L), t, mt);
 #endif

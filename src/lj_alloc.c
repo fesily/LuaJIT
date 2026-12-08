@@ -1041,11 +1041,18 @@ static void *alloc_sys(mstate m, size_t nb)
 
 /* -----------------------  system deallocation -------------------------- */
 
-/* Unmap and unlink any mmapped segments that don't contain used chunks */
+/* Unmap and unlink any mmapped segments that don't contain used chunks.
+** Under StarveJIT, retain up to 32 MB of warm unused segments to prevent
+** collectgarbage("collect") -> munmap -> next-burst mmap/page-fault churn.
+** All segments are still cleanly unmapped in lj_alloc_destroy(). */
 static size_t release_unused_segments(mstate m)
 {
   size_t released = 0;
   size_t nsegs = 0;
+#ifdef STARVEJIT
+  size_t kept_unused = 0;
+  const size_t max_warm_keep = (size_t)32u * 1024u * 1024u;
+#endif
   msegmentptr pred = &m->seg;
   msegmentptr sp = pred->next;
   while (sp != 0) {
@@ -1058,6 +1065,14 @@ static size_t release_unused_segments(mstate m)
       size_t psize = chunksize(p);
       /* Can unmap if first chunk holds entire segment and not pinned */
       if (!cinuse(p) && (char *)p + psize == (char *)mem2chunk(sp)) {
+#ifdef STARVEJIT
+	if (kept_unused + size <= max_warm_keep) {
+	  kept_unused += size;
+	  pred = sp;
+	  sp = next;
+	  continue;
+	}
+#endif
 	tchunkptr tp = (tchunkptr)p;
 	if (p == m->dv) {
 	  m->dv = 0;

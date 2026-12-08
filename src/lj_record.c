@@ -750,6 +750,10 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   if (!tvistab(tv))
     return 0;
   t = tabV(tv);
+#if LJ_GC64
+  if (sj_tab_is_shaped(t))
+    return 0;
+#endif
   if (t->asize > 4 || t->hmask > 15)
     return 0;
   if (t->asize > 0) {
@@ -806,6 +810,9 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
                        IR(tref_ref(J->base[ra-1]))->i == 0 &&
                        tvistab(&J->L->base[ra-2]) &&
                        tabV(&J->L->base[ra-2])->asize == 0 &&
+#if LJ_GC64
+                       !sj_tab_is_shaped(tabV(&J->L->base[ra-2])) &&
+#endif
                        tabV(&J->L->base[ra-2])->hmask == 0);
     if (!empty_leave)
       lj_snap_add(J);  /* Required to make JLOOP the first ins in a side-trace. */
@@ -1894,6 +1901,10 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
     GCtab *tb = tabV(&ix->tabv);
     uint32_t nhbits;
     IRIns *ir;
+#if LJ_GC64
+    if (sj_tab_is_shaped(tb))
+      return;
+#endif
     if (!tvisnil(&ix->keyv))
       (void)lj_tab_set(J->L, tb, &ix->keyv);  /* Grow table right now. */
     nhbits = tb->hmask > 0 ? lj_fls(tb->hmask)+1 : 0;
@@ -2004,7 +2015,13 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
 #ifdef STARVEJIT
   uint32_t base = sj_pc_setbase(pc, SJ_HETERO_SLOTS / SJ_HETERO_WAYS, SJ_HETERO_WAYS);
   uint32_t empty = SJ_HETERO_SLOTS;
+#if LJ_GC64
+  uint32_t cur_slot = (!sj_tab_is_shaped(t) && t->hmask == 0) ? SJ_HREFK_EMPTY_SLOT : (uint32_t)(hslot / sizeof(Node));
+  uint32_t eff_hmask = sj_tab_is_shaped(t) ? (t->sj_freetop_ofs & 0x8000ffffu) : t->hmask;
+#else
+  uint32_t eff_hmask = t->hmask;
   uint32_t cur_slot = (t->hmask == 0) ? SJ_HREFK_EMPTY_SLOT : (uint32_t)(hslot / sizeof(Node));
+#endif
   for (i = base; i < base + SJ_HETERO_WAYS; i++) {
     if (J->sj_hetero_pc[i] == pc)
       return 1;
@@ -2029,20 +2046,46 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
         if (ir->o == IR_EQ && ir->op1 >= REF_FIRST && irref_isk(ir->op2)) {
           IRIns *irl = &P->ir[ir->op1];
           if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_HMASK &&
-              P->ir[ir->op2].i != (int32_t)t->hmask) {
+              (P->ir[ir->op2].i != (int32_t)t->hmask
+#if defined(STARVEJIT) && LJ_GC64
+               || sj_tab_is_shaped(t)
+#endif
+              )) {
             hmask_diff = 1;
 #ifdef STARVEJIT
             if ((P->ir[ir->op2].i == 0 || t->hmask == 0) && J->cur.nsnap == 1)
               key_match = 1;  /* Parent/child empty vs non-empty hash at this exit PC. */
 #endif
           }
+#if defined(STARVEJIT) && LJ_GC64
+          else if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_BLOOM &&
+                   P->ir[ir->op2].i == 0 && J->cur.nsnap == 1) {
+            hmask_diff = 1;
+            key_match = 1;  /* Parent guarded bloom==0 (empty); child is populated. */
+          }
+          else if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_NODE &&
+                   P->ir[ir->op2].o == IR_KKPTR) {
+            void *pnode = ir_kptr(&P->ir[ir->op2]);
+            if (pnode != (void *)noderef(t->node)) {
+              hmask_diff = 1;
+              if (J->cur.nsnap == 1 &&
+                  (pnode == (void *)niltvg(J2G(J)) ||
+                   (!sj_tab_is_shaped(t) && t->hmask == 0)))
+                key_match = 1;
+            }
+          }
+#endif
         } else if (ir->o == IR_HREFK && irref_isk(ir->op2)) {
           IRIns *irk = &P->ir[ir->op2];
           if (irk->o == IR_KSLOT && irref_isk(irk->op1)) {
             IRIns *irs = &P->ir[irk->op1];
             if (kstr != NULL && irs->o == IR_KGC && irt_isstr(irs->t) &&
                 ir_kstr(irs) == kstr) {
-              if (t->hmask == 0 || (GCSize)irk->op2 != hslot / sizeof(Node) || hmask_diff)
+              if ((t->hmask == 0
+#if defined(STARVEJIT) && LJ_GC64
+                   && !sj_tab_is_shaped(t)
+#endif
+                  ) || (GCSize)irk->op2 != hslot / sizeof(Node) || hmask_diff)
                 key_match = 1;
             }
           }
@@ -2063,21 +2106,25 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
     uint32_t sidx = sj_pc_setbase(pc, SJ_HREFK_SEEN_SLOTS, 1);
     SJHrefkSeen *seen = &J->sj_hrefk_seen[sidx];
     if (seen->pc == pc) {
-      if (seen->hmask1 == t->hmask && seen->slot1 == cur_slot) {
+      if (seen->hmask1 == eff_hmask && seen->slot1 == cur_slot) {
         /* Matches 1st observed layout (monomorphic/bimorphic stays on IR_HREFK/hmask==0). */
       } else if ((seen->slot1 == SJ_HREFK_EMPTY_SLOT) != (cur_slot == SJ_HREFK_EMPTY_SLOT)) {
         key_match = 1;  /* Alternating empty-hash <-> populated-hash -> promote to IR_HREF. */
+#if LJ_GC64
+      } else if (eff_hmask & 0x80000000u) {
+        key_match = 1;  /* Shaped site saw 2nd distinct shape -> promote immediately (inline_keys/HREF)! */
+#endif
       } else if (seen->slot2 == ~0u) {
-        seen->hmask2 = t->hmask;
+        seen->hmask2 = eff_hmask;
         seen->slot2 = cur_slot;
-      } else if (seen->hmask2 == t->hmask && seen->slot2 == cur_slot) {
+      } else if (seen->hmask2 == eff_hmask && seen->slot2 == cur_slot) {
         /* Matches 2nd observed layout (bimorphic stays on IR_HREFK). */
       } else {
-        key_match = 1;  /* 3rd distinct (hmask, slot) layout -> promote to IR_HREF. */
+        key_match = 1;  /* 3rd distinct (hmask/shape, slot) layout -> promote to IR_HREF. */
       }
     } else {
       seen->pc = pc;
-      seen->hmask1 = t->hmask;
+      seen->hmask1 = eff_hmask;
       seen->slot1 = cur_slot;
       seen->hmask2 = 0;
       seen->slot2 = ~0u;
@@ -2098,6 +2145,29 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
   }
   return 0;
 }
+
+#if defined(STARVEJIT) && LJ_GC64
+/* Emit shape-independent slot 0..3 lookup: guards sj_freetop_ofs < 0 and
+** sh->inline_keys[slot] == ks, then returns guard-free IR_HREFK(array, KSLOT).
+** Shared across ALL shapes that place `ks` at `slot` (e.g. `_` at 0, `inst` at 1)! */
+static TRef sj_rec_shape_inline_hrefk(jit_State *J, TRef tab, GCstr *ks,
+                                      TRef key, uint32_t slot)
+{
+  TRef ft = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_FREETOP);
+  TRef sh, kp, kld, arr, kslot;
+  /* Guard shaped BEFORE reading sh->inline_keys[slot]! */
+  emitir(IRTGI(IR_LT), ft, lj_ir_kint(J, 0));
+  sh = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_NODE);
+  kp = emitir(IRT(IR_ADD, IRT_PTR), sh,
+              lj_ir_kintp(J, (intptr_t)(offsetof(SJShape, inline_keys) +
+                                        (size_t)slot * sizeof(GCstr *))));
+  kld = emitir(IRT(IR_XLOAD, IRT_PTR), kp, IRXLOAD_READONLY);
+  emitir(IRTG(IR_EQ, IRT_PTR), kld, lj_ir_kintp(J, (intptr_t)ks));
+  arr = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
+  kslot = lj_ir_kslot(J, key, (IRRef)slot);
+  return emitir(IRT(IR_HREFK, IRT_PGC), arr, kslot);
+}
+#endif
 
 /* Record indexed key lookup. */
 static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
@@ -2167,6 +2237,109 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
   }
 
   /* Otherwise the key is located in the hash part. */
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    /* R33A-SJShape Stage 3: Full Tier-2 SSA IR for shaped tables! */
+    if (!tref_isstr(key)) {
+      /* Shaped tables only store string keys; non-string reads are absent when hmask == 0. */
+      if (ix->val == 0) {
+        TRef hm = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
+        emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, 0));
+        return lj_ir_kkptr(J, niltvg(J2G(J)));
+      }
+      if (tref_isinteger(key))
+        key = emitir(IRTN(IR_CONV), key, IRCONV_NUM_INT);
+      return emitir(IRT(IR_HREF, IRT_PGC), ix->tab, key);
+    }
+    if (tref_isk(key)) {
+      SJShape *sh = sj_tab_shape(t);
+      GCstr *ks = strV(&ix->keyv);
+      int32_t slot = sj_shape_find_slot(sh, ks);
+      int sj_poly_mm = 0;
+      if (!tref_isk(ix->tab)) {
+        if (ix->idxchain > 0 && ix->idxchain < LJ_MAX_IDXCHAIN) {
+          sj_poly_mm = 1;
+        } else {
+          IRRef tabref = tref_ref(ix->tab);
+          IRIns *tir = IR(tabref);
+          if (tir->o == IR_FLOAD && tir->op2 == IRFL_TAB_META) {
+            sj_poly_mm = 1;
+          } else if (!tref_isk(getcurrf(J))) {
+            if (J->pt->flags >= PROTO_CLC_POLY) {
+              sj_poly_mm = 1;
+            } else {
+              IRRef fref = J->chain[IR_FLOAD];
+              int lim = 32;
+              while (fref > tabref && --lim >= 0) {
+                IRIns *fir = IR(fref);
+                if (fir->op2 == IRFL_TAB_META && fir->op1 == tabref) {
+                  sj_poly_mm = 1;
+                  break;
+                }
+                fref = fir->prev;
+              }
+            }
+          }
+        }
+      }
+      if (slot >= 0) {
+        int hetero = sj_is_hetero_hrefk(J, t, ks, (GCSize)slot * sizeof(Node));
+        if (!sj_poly_mm && !hetero) {
+          /* Monomorphic shaped hit: 1 CSE/LICM-hoistable shape guard covers ALL
+          ** fields 0..55 of this object + fused 1-insn [arr + slot*8]! */
+          TRef node, arr, kslot;
+          *rbref = J->cur.nins;
+          *rbguard = J->guardemit;
+          node = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
+          emitir(IRTG(IR_EQ, IRT_PGC), node, lj_ir_kkptr(J, &sh->nilnode));
+          arr = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+          kslot = lj_ir_kslot(J, key, (IRRef)slot);
+          return emitir(IRT(IR_HREFK, IRT_PGC), arr, kslot);
+        }
+        if (slot < 4) {
+          /* Polymorphic shaped slot 0..3: emit shape-independent inline_keys[slot] == ks
+          ** unless parent ALREADY failed an inline_keys check (meaning slot differs across shapes!). */
+          int same_slot_ok = 1;
+          if (J->parent) {
+            GCtrace *P = traceref(J, J->parent);
+            if (P && J->exitno < P->nsnap) {
+              IRRef start = P->snap[J->exitno].ref;
+              IRRef end = (J->exitno + 1 < P->nsnap) ? P->snap[J->exitno + 1].ref : P->nins;
+              IRRef ref;
+              for (ref = start; ref < end; ref++) {
+                IRIns *xir = &P->ir[ref];
+                if (xir->o == IR_XLOAD && xir->op2 == IRXLOAD_READONLY &&
+                    xir->op1 >= REF_FIRST && P->ir[xir->op1].o == IR_ADD &&
+                    P->ir[xir->op1].op1 >= REF_FIRST &&
+                    P->ir[P->ir[xir->op1].op1].o == IR_FLOAD &&
+                    P->ir[P->ir[xir->op1].op1].op2 == IRFL_TAB_NODE) {
+                  same_slot_ok = 0;
+                  break;
+                }
+              }
+            }
+          }
+          if (same_slot_ok) {
+            *rbref = J->cur.nins;
+            *rbguard = J->guardemit;
+            return sj_rec_shape_inline_hrefk(J, ix->tab, ks, key, (uint32_t)slot);
+          }
+        }
+      }
+      if (slot < 0 && ix->val == 0 && !sj_poly_mm &&
+          (t->sj_str_bloom & (1u << (ks->sid & 31u))) != 0 &&
+          !sj_is_hetero_hrefk(J, t, ks, 0)) {
+        /* Monomorphic bloom false-positive absent read: 1 shape guard -> niltvg! */
+        TRef node = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
+        emitir(IRTG(IR_EQ, IRT_PGC), node, lj_ir_kkptr(J, &sh->nilnode));
+        return lj_ir_kkptr(J, niltvg(J2G(J)));
+      }
+    }
+    /* Polymorphic shaped hit, absent bloom miss, dynamic string key, or new-key write:
+    ** IR_HREF handles ALL shapes AND hash tables in a single polymorphic trace! */
+    return emitir(IRT(IR_HREF, IRT_PGC), ix->tab, key);
+  }
+#endif
   if (t->hmask == 0) {  /* Shortcut for empty hash part. */
 #ifdef STARVEJIT
     if (!tref_isnil(key) &&
@@ -2176,9 +2349,19 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
       return emitir(IRT(IR_HREF, IRT_PGC), ix->tab, key);
     }
 #endif
-    /* Guard that the hash part stays empty. */
-    TRef tmp = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
-    emitir(IRTGI(IR_EQ), tmp, lj_ir_kint(J, 0));
+    /* Guard that the hash part stays empty (for string keys with SJShape enabled,
+    ** sj_str_bloom == 0 proves zero string keys in BOTH hash and shaped tables
+    ** in 1 single 32-bit cmp, avoiding 64-bit kkptr!). */
+#if defined(STARVEJIT) && LJ_GC64
+    if (tref_isstr(key) && !J2G(J)->sj_no_shape) {
+      TRef tmp = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_BLOOM);
+      emitir(IRTGI(IR_EQ), tmp, lj_ir_kint(J, 0));
+    } else
+#endif
+    {
+      TRef tmp = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
+      emitir(IRTGI(IR_EQ), tmp, lj_ir_kint(J, 0));
+    }
     return lj_ir_kkptr(J, niltvg(J2G(J)));
   }
   if (tref_isinteger(key))  /* Hash keys are based on numbers, not ints. */
@@ -2446,8 +2629,19 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	    ok_tr = emitir(IRT(IR_XLOAD, IRT_U8),
 			   lj_ir_kptr(J, &J2G(J)->sj_prop_builtins_ok), 0);
 	    emitir(IRTGI(IR_NE), ok_tr, lj_ir_kint(J, 0));
-	    /* Polymorphic IR_HREF(t, pkey) — avoids HREFK hmask/slot side-trace explosion! */
-	    p_href = emitir(IRT(IR_HREF, IRT_PGC), ix->tab, lj_ir_kstr(J, pkey));
+	    /* Polymorphic rawget(t, pkey): use shape-independent inline_keys[0..3]
+	    ** when t is shaped (e.g. `_` at slot 0 across ALL prop-proxy classes!),
+	    ** else polymorphic IR_HREF(t, pkey). */
+	    if (sj_tab_is_shaped(t)) {
+	      int32_t pslot = sj_shape_find_slot(sj_tab_shape(t), pkey);
+	      if (pslot >= 0 && pslot < 4)
+	        p_href = sj_rec_shape_inline_hrefk(J, ix->tab, pkey,
+	                                           lj_ir_kstr(J, pkey), (uint32_t)pslot);
+	      else
+	        p_href = emitir(IRT(IR_HREF, IRT_PGC), ix->tab, lj_ir_kstr(J, pkey));
+	    } else {
+	      p_href = emitir(IRT(IR_HREF, IRT_PGC), ix->tab, lj_ir_kstr(J, pkey));
+	    }
 	    ptab_tr = emitir(IRTG(IR_HLOAD, IRT_TAB), p_href, 0);
 	    pmt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), ptab_tr, IRFL_TAB_META);
 	    emitir(IRTG(IR_EQ, IRT_TAB), pmt_tr, lj_ir_knull(J, IRT_TAB));
@@ -2496,7 +2690,15 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	      /* ok == 2: __index property hit -> return p[1] directly! */
 	      RecordIndex p1ix;
 	      TRef khref, p_tr, p_mt, res;
-	      khref = emitir(IRT(IR_HREF, IRT_PGC), ptab_tr, ix->key);
+	      if (sj_tab_is_shaped(ptab) && tref_isk(ix->key)) {
+	        int32_t kslot_i = sj_shape_find_slot(sj_tab_shape(ptab), ks);
+	        if (kslot_i >= 0 && kslot_i < 4)
+	          khref = sj_rec_shape_inline_hrefk(J, ptab_tr, ks, ix->key, (uint32_t)kslot_i);
+	        else
+	          khref = emitir(IRT(IR_HREF, IRT_PGC), ptab_tr, ix->key);
+	      } else {
+	        khref = emitir(IRT(IR_HREF, IRT_PGC), ptab_tr, ix->key);
+	      }
 	      p_tr = emitir(IRTG(IR_HLOAD, IRT_TAB), khref, 0);
 	      p_mt = emitir(IRT(IR_FLOAD, IRT_TAB), p_tr, IRFL_TAB_META);
 	      emitir(IRTG(IR_EQ, IRT_TAB), p_mt, lj_ir_knull(J, IRT_TAB));
@@ -2680,7 +2882,8 @@ retry_table_idx:
           kref = hxr->op2;
         } else if (hxr->o == IR_HREFK && !irref_isk(hxr->op1) &&
                    IR(hxr->op1)->o == IR_FLOAD &&
-                   IR(hxr->op1)->op2 == IRFL_TAB_NODE) {
+                   (IR(hxr->op1)->op2 == IRFL_TAB_NODE ||
+                    IR(hxr->op1)->op2 == IRFL_TAB_ARRAY)) {
           ta = IR(hxr->op1)->op1;
           kref = IR(hxr->op2)->op1;
         }
@@ -2842,6 +3045,17 @@ static IRType rec_next_types(GCtab *t, uint32_t idx)
       return (LJ_DUALNUM ? IRT_INT : IRT_NUM) + (itype2irt(a) << 8);
   }
   idx -= t->asize;
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    const SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    for (; idx < (uint32_t)sh->nkeys; idx++) {
+      if (!tvisnil(&slots[idx]))
+        return IRT_STR + (itype2irt(&slots[idx]) << 8);
+    }
+    return IRT_NIL + (IRT_NIL << 8);
+  }
+#endif
   for (; idx <= t->hmask; idx++) {
     Node *n = &noderef(t->node)[idx];
     if (!tvisnil(&n->val))
@@ -2910,11 +3124,19 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
         }
       } else if (idx >= tab->asize && idx != ~0u) {
         TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+#if LJ_GC64
+        TRef nd = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
+        if (!want_next_idx && !tref_isk(keyidx))
+          emitir(IRTGI(IR_NE), keyidx, lj_ir_kint(J, -1));
+        emitir(IRTGI(IR_ULE), asizeref, keyidx);
+        emitir(IRTG(IR_EQ, IRT_PGC), nd, lj_ir_kkptr(J, niltvg(J2G(J))));
+#else
         TRef hm = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_HMASK);
         if (!want_next_idx && !tref_isk(keyidx))
           emitir(IRTGI(IR_NE), keyidx, lj_ir_kint(J, -1));
         emitir(IRTGI(IR_ULE), asizeref, keyidx);
         emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, 0));
+#endif
         if (want_next_idx)
           ix->mobj = keyidx;
         ix->key = TREF_NIL;
@@ -3455,10 +3677,9 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
     int is_poly_fn = (J->pt->flags >= PROTO_CLC_POLY) &&
                      (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
-    if (is_poly_fn) {
-      /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184):
-      ** ALWAYS dispatch per-closure feedback/template instead of baking J->fn's
-      ** single size/template (or an unpresized TNEW(0,0)) into the shared trace.
+    if (is_poly_fn || (hbits & 0x80000000u)) {
+      /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184) OR
+      ** converged SJShape site: dispatch through feedback/shape fast stub!
       */
       return lj_ir_call(J, IRCALL_lj_tab_new_fb_jit,
                         getcurrf(J), lj_ir_kptr(J, (void *)(J->pc + 1)));

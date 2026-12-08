@@ -194,10 +194,12 @@ IRFPMDEF(FPMENUM)
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, sj_str_bloom)
 #define SJ_IRFL_TAB_SJFLAGS_OFS	offsetof(GCtab, sj_fb_voted)
 #define SJ_IRFL_TAB_FBSLOT_OFS	offsetof(GCtab, sj_fb_slot)
+#define SJ_IRFL_TAB_FREETOP_OFS	offsetof(GCtab, sj_freetop_ofs)
 #else
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, hmask)
 #define SJ_IRFL_TAB_SJFLAGS_OFS	offsetof(GCtab, nomm)
 #define SJ_IRFL_TAB_FBSLOT_OFS	offsetof(GCtab, hmask)
+#define SJ_IRFL_TAB_FREETOP_OFS	offsetof(GCtab, hmask)
 #endif
 
 #define IRFLDEF(_) \
@@ -218,6 +220,7 @@ IRFPMDEF(FPMENUM)
   _(TAB_SJFLAGS, SJ_IRFL_TAB_SJFLAGS_OFS) \
   _(TAB_FBSLOT, SJ_IRFL_TAB_FBSLOT_OFS) \
   _(TAB_BLOOM,	SJ_IRFL_TAB_BLOOM_OFS) \
+  _(TAB_FREETOP, SJ_IRFL_TAB_FREETOP_OFS) \
   _(UDATA_META,	offsetof(GCudata, metatable)) \
   _(UDATA_UDTYPE, offsetof(GCudata, udtype)) \
   _(UDATA_LEN,	offsetof(GCudata, len)) \

@@ -1639,6 +1639,9 @@ void lj_trace_freestate(global_State *g)
   }
 #endif
   lj_mcode_free(J);
+#ifdef STARVEJIT
+  lj_mcode_huge_free_all(J);
+#endif
   lj_mem_freevec(g, J->snapmapbuf, J->sizesnapmap, SnapEntry);
   lj_mem_freevec(g, J->snapbuf, J->sizesnap, SnapShot);
   lj_mem_freevec(g, J->irbuf + J->irbotlim, J->irtoplim - J->irbotlim, IRIns);

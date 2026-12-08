@@ -1296,17 +1296,27 @@ static int api_setmetatable(lua_State *L, int idx)
   }
   g = G(L);
 #ifdef STARVEJIT
-  if (mt)
+  if (mt) {
+#if LJ_GC64
+    if (sj_tab_is_shaped(mt))
+      sj_tab_unshape(L, mt);
+#endif
     sj_tab_mark_ever_mt(g, mt);
+  }
 #endif
   if (tvistab(o)) {
-    setgcref(tabV(o)->metatable, obj2gco(mt));
-    sj_tab_clear_nometa_index(tabV(o));
+    GCtab *t = tabV(o);
+#if defined(STARVEJIT) && LJ_GC64
+    if (mt && sj_tab_is_shaped(t) && lj_meta_fastg(g, mt, MM_mode) != NULL)
+      sj_tab_unshape(L, t);
+#endif
+    setgcref(t->metatable, obj2gco(mt));
+    sj_tab_clear_nometa_index(t);
     if (mt) {
 #ifdef STARVEJIT
-      sj_tab_mark_oop_inst(g, tabV(o), mt);
+      sj_tab_mark_oop_inst(g, t, mt);
 #endif
-      lj_gc_objbarriert(L, tabV(o), mt);
+      lj_gc_objbarriert(L, t, mt);
     }
   } else if (tvisudata(o)) {
     setgcref(udataV(o)->metatable, obj2gco(mt));
@@ -2035,6 +2045,21 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
     {
       GCtab *sub = tabV(sub_tv);
       uint32_t i, asize = sub->asize, hmask = sub->hmask;
+#if LJ_GC64
+      if (sj_tab_is_shaped(sub)) {
+        SJShape *sh = sj_tab_shape(sub);
+        const TValue *slots = tvref(sub->array);
+        for (i = 0; i < sh->nkeys; i++) {
+          if (!tvisnil(&slots[i])) {
+            if (!tvistab(&slots[i])) return 1;
+            if (sj_probe_table_str_field_ex(tabV(&slots[i]), s_field, mm_idx,
+                                            prop_fn, s_pstore, NULL) != 0)
+              return 1;
+          }
+        }
+      } else
+#endif
+      {
       Node *node = noderef(sub->node);
       for (i = 0; i < asize; i++) {
         cTValue *elem = arrayslot(sub, i);
@@ -2053,6 +2078,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
                                           prop_fn, s_pstore, NULL) != 0)
             return 1;
         }
+      }
       }
     }
   }
@@ -2120,6 +2146,17 @@ LUA_API int starvejit_table_subtable_empty(lua_State *L, int map_idx,
   if (!sub_tv || tvisnil(sub_tv)) return 1;
   if (!tvistab(sub_tv)) return 0;
   sub = tabV(sub_tv);
+#if LJ_GC64
+  if (sj_tab_is_shaped(sub)) {
+    SJShape *sh = sj_tab_shape(sub);
+    const TValue *slots = tvref(sub->array);
+    for (i = 0; i < sh->nkeys; i++) {
+      if (!tvisnil(&slots[i]))
+        return 0;
+    }
+    return 1;
+  }
+#endif
   asize = sub->asize;
   if (asize > 0) {
     const TValue *array = tvref(sub->array);
@@ -2318,6 +2355,21 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
   mm_idx = mmname_str(g, MM_index);
 
   asize = comps->asize;
+#if LJ_GC64
+  if (sj_tab_is_shaped(comps)) {
+    SJShape *sh = sj_tab_shape(comps);
+    const TValue *slots = tvref(comps->array);
+    for (i = 0; i < sh->nkeys; i++) {
+      if (!tvisnil(&slots[i])) {
+        if (!sj_check_one_comp_no_field(&slots[i], s_field, s_under, mm_idx,
+                                        class_idx_fn, mt_ptrs, mt_states,
+                                        mt_mask))
+          return 0;
+      }
+    }
+    return 1;
+  }
+#endif
   if (asize > 0) {
     const TValue *arr = tvref(comps->array);
     for (i = 0; i < asize; i++) {
@@ -2347,6 +2399,17 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
 static int sj_tab_is_completely_empty(const GCtab *t)
 {
   uint32_t i, asize = t->asize, hmask = t->hmask;
+#if LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    for (i = 0; i < sh->nkeys; i++) {
+      if (!tvisnil(&slots[i]))
+        return 0;
+    }
+    return 1;
+  }
+#endif
   if (asize > 0) {
     const TValue *arr = tvref(t->array);
     for (i = 0; i < asize; i++) {
@@ -2586,6 +2649,17 @@ LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
 
   if (LJ_UNLIKELY(!t || max_n < 0 || (max_n > 0 && !out)))
     return -1;
+#if LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    for (i = 0; i < sh->nkeys; i++) {
+      if (!tvisnil(&slots[i]))
+        return -1;
+    }
+    return 0;
+  }
+#endif
   hmask = t->hmask;
   if (hmask > 0) {
     const Node *node = noderef(t->node);

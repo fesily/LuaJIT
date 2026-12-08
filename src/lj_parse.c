@@ -1810,6 +1810,9 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
     }
   node = noderef(kt->node);
   hmask = kt->hmask;
+#if defined(STARVEJIT) && LJ_GC64
+  lj_assertFS(!sj_tab_is_shaped(kt), "parser kt must not be shaped");
+#endif
   for (i = 0; i <= hmask; i++) {
     Node *n = &node[i];
     if (tvhaskslot(&n->val)) {
@@ -2118,6 +2121,9 @@ static void fs_init(LexState *ls, FuncState *fs)
 #endif
   fs->framesize = 1;  /* Minimum frame size. */
   fs->kt = lj_tab_new(L, 0, 0);
+#if defined(STARVEJIT) && LJ_GC64
+  fs->kt->sj_fb_slot |= (uint16_t)SJ_TAB_IS_TPL;
+#endif
   /* Anchor table of constants in stack to avoid being collected. */
   settabV(L, L->top, fs->kt);
   incr_top(L);

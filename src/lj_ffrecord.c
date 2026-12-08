@@ -1670,6 +1670,32 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
       int fresh_empty = 0;
       if (!(mtab->sj_fb_voted & SJ_TAB_EVER_MT))
         sj_tab_mark_ever_mt(J2G(J), mtab);
+      if (!J2G(J)->sj_no_shape) {
+        if (!(mtab->nomm & (1u << MM_mode))) {
+          cTValue *mmode = lj_tab_getstr(mtab, mmname_str(J2G(J), MM_mode));
+          if (mmode && !tvisnil(mmode)) {
+            if (sj_tab_is_shaped(tab))
+              lj_trace_err(J, LJ_TRERR_NYIFFU);
+            if (tab->hmask == 0) {
+              TRef nd = emitir(IRT(IR_FLOAD, IRT_PGC), tr, IRFL_TAB_NODE);
+              emitir(IRTG(IR_EQ, IRT_PGC), nd, lj_ir_kkptr(J, niltvg(J2G(J))));
+            } else {
+              TRef hm = emitir(IRTI(IR_FLOAD), tr, IRFL_TAB_HMASK);
+              emitir(IRTGI(IR_NE), hm, lj_ir_kint(J, 0));
+            }
+          } else {
+            mtab->nomm |= (uint8_t)(1u << MM_mode);
+          }
+        }
+        if ((mtab->nomm & (1u << MM_mode)) &&
+            (sj_tab_is_shaped(tab) ||
+             (IR(tref_ref(tr))->o != IR_TNEW && IR(tref_ref(tr))->o != IR_TDUP))) {
+          TRef mnm = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_NOMM);
+          TRef mbit2 = emitir(IRTI(IR_BAND), mnm,
+                              lj_ir_kint(J, (int32_t)(1u << MM_mode)));
+          emitir(IRTGI(IR_NE), mbit2, lj_ir_kint(J, 0));
+        }
+      }
       if (!tref_isk(mt) && (mtab->sj_fb_voted & SJ_TAB_EVER_MT)) {
         TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_SJFLAGS);
         TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
@@ -1679,7 +1705,8 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
         IRRef tref = tref_ref(tr);
         IRIns *tir = IR(tref);
         if ((tir->o == IR_TNEW ||
-             (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit)) &&
+             (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit &&
+              (!sj_tab_is_shaped(tab) || !(tab->sj_fb_slot & SJ_TAB_UNMARKED_OOP)))) &&
             J->chain[IR_HSTORE] <= tref && J->chain[IR_ASTORE] <= tref &&
             J->chain[IR_NEWREF] <= tref && J->chain[IR_CALLS] <= tref &&
             J->chain[IR_CALLXS] <= tref) {
@@ -2093,7 +2120,8 @@ static int sj_tab_proven_nonempty(jit_State *J, IRRef tabref)
             tref = href->op1;
           } else if (href->o == IR_HREFK) {
             IRIns *node = IR(href->op1);
-            if (node->o == IR_FLOAD && node->op2 == IRFL_TAB_NODE)
+            if (node->o == IR_FLOAD &&
+                (node->op2 == IRFL_TAB_NODE || node->op2 == IRFL_TAB_ARRAY))
               tref = node->op1;
           }
         }
@@ -2115,7 +2143,8 @@ static int sj_tab_proven_nonempty(jit_State *J, IRRef tabref)
             tref = href->op1;
           } else if (href->o == IR_HREFK) {
             IRIns *node = IR(href->op1);
-            if (node->o == IR_FLOAD && node->op2 == IRFL_TAB_NODE)
+            if (node->o == IR_FLOAD &&
+                (node->op2 == IRFL_TAB_NODE || node->op2 == IRFL_TAB_ARRAY))
               tref = node->op1;
           }
         }
@@ -2188,13 +2217,23 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
             int32_t empty = lj_tab_isempty(t);
             if (!empty && sj_tab_proven_nonempty(J, tref_ref(tab))) {
               J->base[0] = TREF_TRUE | TREF_NONNIL_TMP;
-            } else if (t->hmask == 0 && t->asize <= 2u) {
+            } else if (t->hmask == 0 && t->asize <= 2u
+#if LJ_GC64
+                       && !sj_tab_is_shaped(t)
+#endif
+                      ) {
               /* R31A-P4a: Inline tiny array-only emptiness check (enables S2L
               ** forwarding from table.remove, zero stub call!). */
               TRef tr_asize = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_ASIZE);
               TRef tr_hmask = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_HMASK);
               emitir(IRTGI(IR_EQ), tr_asize, lj_ir_kint(J, (int32_t)t->asize));
               emitir(IRTGI(IR_EQ), tr_hmask, lj_ir_kint(J, 0));
+#if LJ_GC64
+              if (!J2G(J)->sj_no_shape) {
+                TRef tr_bloom = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_BLOOM);
+                emitir(IRTGI(IR_EQ), tr_bloom, lj_ir_kint(J, 0));
+              }
+#endif
               if (t->asize > 0) {
                 TRef array = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
                 if (empty) {

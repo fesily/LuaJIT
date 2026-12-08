@@ -80,6 +80,12 @@ LJ_FUNCA TValue * LJ_FASTCALL lj_tab_newkey_gc_slow(lua_State *L, GCtab *t, GCob
 LJ_FUNC void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t);
 LJ_FUNC void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt);
 LJ_FUNC void LJ_FASTCALL sj_tab_mark_oop_inst_jit(lua_State *L, GCtab *t);
+LJ_FUNC void sj_shape_freeall(global_State *g);
+LJ_FUNC int32_t sj_shape_find_slot(const SJShape *sh, const GCstr *key);
+LJ_FUNC GCtab *sj_tab_new_shaped(lua_State *L, uint32_t cap_cls, uint16_t shape_id);
+LJ_FUNC void sj_tab_unshape(lua_State *L, GCtab *t);
+LJ_FUNC TValue *sj_tab_shape_setstr(lua_State *L, GCtab *t, const GCstr *key);
+LJ_FUNCA TValue * LJ_FASTCALL sj_tab_shape_getstr_asm(GCtab *t, const GCstr *key);
 #else
 LJ_FUNC GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc);
 #define sj_tab_mark_ever_mt(g, t)	((void)0)

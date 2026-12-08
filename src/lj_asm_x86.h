@@ -268,8 +268,15 @@ static void asm_fuseahuref(ASMState *as, IRRef ref, RegSet allow)
       break;
     case IR_HREFK:
       if (mayfuse(as, ref)) {
+#if defined(STARVEJIT) && LJ_GC64
+	IRIns *f = IR(ir->op1);
+	int is_shape = (f->o == IR_FLOAD && f->op2 == IRFL_TAB_ARRAY);
+	as->mrm.base = (uint8_t)ra_alloc1(as, ir->op1, allow);
+	as->mrm.ofs = (int32_t)(IR(ir->op2)->op2 * (is_shape ? sizeof(TValue) : sizeof(Node)));
+#else
 	as->mrm.base = (uint8_t)ra_alloc1(as, ir->op1, allow);
 	as->mrm.ofs = (int32_t)(IR(ir->op2)->op2 * sizeof(Node));
+#endif
 	as->mrm.idx = RID_NONE;
 	return;
       }
@@ -1313,9 +1320,20 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
         for (r = vkref + 1; r < cur_ref; r++) {
           IROp op = IR(r)->o;
           if (op == IR_NEWREF || op == IR_CALLS || op == IR_CALLXS ||
+              (op == IR_CALLL && IR(r)->op2 == IRCALL_lj_vm_next) ||
+              op == IR_HSTORE || op == IR_ASTORE ||
               op == IR_LOOP || op == IR_PHI) {
             safe = 0;
             break;
+          }
+        }
+        if (safe) {
+          for (r = cur_ref + 1; r < as->T->nins; r++) {
+            IRIns *dr = IR(r);
+            if (dr->o == IR_HSTORE && dr->op1 == cur_ref) {
+              safe = 0;
+              break;
+            }
           }
         }
         if (safe) {
@@ -1401,6 +1419,70 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   }
 #if defined(STARVEJIT) && LJ_GC64
   l_niltv = emit_label(as);
+  /* R33A-SJShape: Cold hash-miss fallthrough for shaped tables!
+  ** Placed AFTER the hash loop so hash hits and bloom misses execute ZERO extra
+  ** instructions (shaped tables have hmask==0 and node==&sh->nilnode whose key
+  ** is LJ_TNIL / next==NULL, so they fall through here cleanly in 1 step!). */
+  if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape) {
+    checkmclim(as);
+    if (jmprel_ok((MCode *)(void *)lj_vm_href_str_shape_fast, as->mcp)) {
+      int need_dest = (destused || merge == IR_HLOAD);
+      /* Forward: dispatch ZF (0=found with dest=&slots[slot], 1=absent -> fall through to l_niltv). */
+      if (merge == IR_EQ) {
+        asm_guardcc(as, CC_NZ);
+      } else if (merge == IR_HLOAD) {
+        emit_jcc(as, CC_NZ, l_hit);
+      } else {
+        emit_jcc(as, CC_NZ, l_end);
+      }
+      /* Forward: move rcx -> dest (if needed), pop rdx/rcx (MOV/POP preserve ZF!). */
+      if (!need_dest || dest != RID_ECX)
+        emit_i8(as, XI_POP + RID_ECX);
+      if (!need_dest || dest != RID_EDX)
+        emit_i8(as, XI_POP + RID_EDX);
+      if (need_dest && dest != RID_ECX)
+        emit_rr(as, XO_MOV, dest|REX_64, RID_ECX|REX_64);
+      /* Forward: call lj_vm_href_str_shape_fast(rcx=tab, rdx=key) -> rcx, ZF. */
+      emit_call(as, (void *)lj_vm_href_str_shape_fast);
+      checkmclim(as);
+      /* Forward: load rcx = tab, rdx = key (dest, tab, key are pairwise distinct). */
+      if (isk) {
+        emit_loadu64(as, RID_EDX, (uint64_t)(uintptr_t)ir_kstr(irkey));
+        if (tab != RID_ECX)
+          emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
+      } else if (tab == RID_EDX && key == RID_ECX) {
+        emit_i8(as, XI_POP + RID_EDX);
+        emit_rr(as, XO_MOV, RID_ECX|REX_64, RID_EDX|REX_64);
+        emit_i8(as, XI_PUSH + RID_ECX);
+      } else if (tab == RID_EDX) {
+        if (key != RID_EDX)
+          emit_rr(as, XO_MOV, RID_EDX|REX_64, key|REX_64);
+        emit_rr(as, XO_MOV, RID_ECX|REX_64, RID_EDX|REX_64);
+      } else if (key == RID_ECX) {
+        emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
+        emit_rr(as, XO_MOV, RID_EDX|REX_64, RID_ECX|REX_64);
+      } else {
+        if (key != RID_EDX)
+          emit_rr(as, XO_MOV, RID_EDX|REX_64, key|REX_64);
+        if (tab != RID_ECX)
+          emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
+      }
+      if (!need_dest || dest != RID_EDX)
+        emit_i8(as, XI_PUSH + RID_EDX);
+      if (!need_dest || dest != RID_ECX)
+        emit_i8(as, XI_PUSH + RID_ECX);
+      /* Not shaped (ZF=1) -> jump directly to l_niltv (preserves ZF=1 for IR_NE!). */
+      emit_jcc(as, CC_Z, l_niltv);
+      emit_i8(as, (int32_t)0x80u);
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
+                (int32_t)(offsetof(GCtab, sj_freetop_ofs) + 3));
+    } else {
+      asm_guardcc(as, CC_NZ);
+      emit_i8(as, (int32_t)0x80u);
+      emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
+                (int32_t)(offsetof(GCtab, sj_freetop_ofs) + 3));
+    }
+  }
 #endif
 
   /* Follow hash chain until the end. */
@@ -1413,11 +1495,23 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   if (merge == IR_EQ)
     asm_guardcc(as, CC_E);
 #ifdef STARVEJIT
-  else if (merge == IR_HLOAD)
-    emit_sjcc(as, CC_E, l_hit);
+  else if (merge == IR_HLOAD) {
+#if LJ_GC64
+    if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape)
+      emit_jcc(as, CC_E, l_hit);
+    else
 #endif
-  else
-    emit_sjcc(as, CC_E, l_end);
+      emit_sjcc(as, CC_E, l_hit);
+  }
+#endif
+  else {
+#if defined(STARVEJIT) && LJ_GC64
+    if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape)
+      emit_jcc(as, CC_E, l_end);
+    else
+#endif
+      emit_sjcc(as, CC_E, l_end);
+  }
   checkmclim(as);
   if (irt_isnum(kt)) {
     if (isk) {
@@ -1578,11 +1672,12 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #if defined(STARVEJIT) && LJ_GC64
   /* 32-bit string-key bloom filter bypass (emitted last -> executes first):
   ** R29A-P2.1: Skip bloom when key is guarded present (merge == IR_NE, or
-  ** merge == IR_NOP immediately feeding a non-nil HLOAD). Keeps bloom on all
+  ** merge == 0 immediately feeding a non-nil HLOAD). Keeps bloom on all
   ** absent/nil-probing sites (IR_HLOAD, IR_EQ, nil HLOAD, HSTORE).
   */
   {
     int sj_skip_bloom = (merge == IR_NE);
+    int sj_long_jmp = !J2G(as->J)->sj_no_shape;
     if (!sj_skip_bloom && merge == 0) {
       IRRef href_ref = (IRRef)(ir - as->ir);
       if (href_ref + 1 < as->T->nins) {
@@ -1594,17 +1689,19 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     if (!sj_skip_bloom) {
       if (isk && irt_isstr(kt)) {
         uint32_t bit = ir_kstr(irkey)->sid & 31u;
+        MCLabel l_miss = ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv;
         checkmclim(as);
-        emit_sjcc(as, CC_Z,
-                  ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv);
+        if (sj_long_jmp) emit_jcc(as, CC_Z, l_miss);
+        else emit_sjcc(as, CC_Z, l_miss);
         emit_i8(as, (int32_t)(1u << (bit & 7u)));
         emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
                   (int32_t)(offsetof(GCtab, sj_str_bloom) + (bit >> 3)));
       } else if (!isk && irt_isstr(kt)) {
         /* Dynamic string-key 32-bit bloom bypass (BT reg, reg masks bit index mod 32!). */
+        MCLabel l_miss = ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv;
         checkmclim(as);
-        emit_sjcc(as, CC_AE,
-                  ((merge == IR_EQ && !destused) || merge == IR_HLOAD) ? l_end : l_niltv);
+        if (sj_long_jmp) emit_jcc(as, CC_AE, l_miss);
+        else emit_sjcc(as, CC_AE, l_miss);
         emit_rr(as, XO_BT, dest, tmp);
         emit_rmro(as, XO_MOV, tmp, tab, (int32_t)offsetof(GCtab, sj_str_bloom));
         emit_rmro(as, XO_MOV, dest, key, (int32_t)offsetof(GCstr, sid));
@@ -1618,6 +1715,27 @@ static void asm_hrefk(ASMState *as, IRIns *ir)
 {
   IRIns *kslot = IR(ir->op2);
   IRIns *irkey = IR(kslot->op1);
+#if defined(STARVEJIT) && LJ_GC64
+  IRIns *f = IR(ir->op1);
+  if (f->o == IR_FLOAD && f->op2 == IRFL_TAB_ARRAY) {
+    /* R33A-SJShape: Shaped slot address (&t->array[slot]); shape guard
+    ** FLOAD(t, IRFL_TAB_NODE) == &sh->nilnode already guarantees key == kstr. */
+    int32_t ofs = (int32_t)(kslot->op2 * sizeof(TValue));
+    Reg dest = ra_used(ir) ? ra_dest(as, ir, RSET_GPR) : RID_NONE;
+    Reg arr = ra_alloc1(as, ir->op1, RSET_GPR);
+    if (ra_hasreg(dest)) {
+      if (ofs != 0) {
+        if (dest == arr)
+          emit_gri(as, XG_ARITHi(XOg_ADD), dest|REX_GC64, ofs);
+        else
+          emit_rmro(as, XO_LEA, dest|REX_GC64, arr, ofs);
+      } else if (dest != arr) {
+        emit_rr(as, XO_MOV, dest|REX_GC64, arr);
+      }
+    }
+    return;
+  }
+#endif
   int32_t ofs = (int32_t)(kslot->op2 * sizeof(Node));
   Reg dest = ra_used(ir) ? ra_dest(as, ir, RSET_GPR) : RID_NONE;
   Reg node = ra_alloc1(as, ir->op1, RSET_GPR);

@@ -917,6 +917,20 @@ static int sj_push_event_core(lua_State *L, SJCoreFastCtx *ctx,
             }
           }
         }
+#if LJ_GC64
+        if (sj_tab_is_shaped(listeners_t)) {
+          SJShape *sh = sj_tab_shape(listeners_t);
+          TValue *slots = tvref(listeners_t->array);
+          uint32_t nk = sh->nkeys;
+          for (k = 0; k < nk; k++) {
+            cTValue *fv = &slots[k];
+            if (!tvisnil(fv)) {
+              if (LJ_UNLIKELY(!sj_push_fns_ipairs(L, fv)))
+                return sj_fallback_orig_n(L, nargs);
+            }
+          }
+        } else
+#endif
         if (listeners_t->hmask > 0) {
           Node *node = noderef(listeners_t->node);
           uint32_t hmask = listeners_t->hmask;
@@ -1871,6 +1885,25 @@ static void sj_instantiate_class_1arg(lua_State *L, SJCoreFastCtx *ctx,
                 }
               }
             }
+#if LJ_GC64
+            if (sj_tab_is_shaped(props)) {
+              SJShape *sh = sj_tab_shape(props);
+              TValue *slots = tvref(props->array);
+              uint32_t nk = sh->nkeys;
+              for (k = 0; k < nk; k++) {
+                if (!tvisnil(&slots[k])) {
+                  GCtab *pair = lj_tab_new(L, 3, 0);
+                  TValue *parr = tvref(pair->array);
+                  TValue *pslot;
+                  copyTV(L, &parr[2], &slots[k]);
+                  lj_gc_barriert(L, pair, &slots[k]);
+                  pslot = lj_tab_setstr(L, underscore, sh->keys[k]);
+                  settabV(L, pslot, pair);
+                  lj_gc_objbarriert(L, underscore, pair);
+                }
+              }
+            } else
+#endif
             if (props->hmask > 0) {
               Node *node = noderef(props->node);
               uint32_t hmask = props->hmask;
@@ -2148,6 +2181,24 @@ static int sj_mod_action_matches(lua_State *L, const SJCoreFastCtx *ctx,
       }
     }
   }
+#if LJ_GC64
+  if (sj_tab_is_shaped(mac)) {
+    SJShape *sh = sj_tab_shape(mac);
+    TValue *slots = tvref(mac->array);
+    uint32_t nk = sh->nkeys;
+    for (k = 0; k < nk; k++) {
+      cTValue *idmap = &slots[k];
+      if (!tvisnil(idmap)) {
+        cTValue *id;
+        if (!tvistab(idmap) || tabref(tabV(idmap)->metatable) != NULL)
+          return 1;
+        id = lj_tab_get(L, tabV(idmap), name_tv);
+        if (id && !tvisnil(id))
+          return 1;
+      }
+    }
+  } else
+#endif
   if (mac->hmask > 0) {
     Node *node = noderef(mac->node);
     uint32_t hmask = mac->hmask;

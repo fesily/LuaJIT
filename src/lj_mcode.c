@@ -391,7 +391,12 @@ static void *mcode_alloc(jit_State *J, size_t sz)
 typedef struct MCFreeBlock {
   MCode *bot;
   MCode *top;
+  struct MCSlab *slab;
+  struct MCFreeBlock *prev;
   struct MCFreeBlock *next;
+  struct MCFreeBlock *bin_prev;
+  struct MCFreeBlock *bin_next;
+  uint8_t bin_idx;
 } MCFreeBlock;
 
 typedef struct MCSlab {
@@ -407,6 +412,45 @@ typedef struct MCSlab {
   struct MCSlab *next;
 } MCSlab;
 
+#define SJ_MCBIN_NUM	24u
+
+static LJ_AINLINE uint32_t mcode_size_bin(size_t sz)
+{
+  uint32_t s, lg, b;
+  if (sz < 256u) return 0u;
+  s = (sz > 0x7fffffffu) ? 0x7fffffffu : (uint32_t)sz;
+  lg = lj_fls(s);
+  b = (lg - 8u) * 2u + 1u + ((s >> (lg - 1u)) & 1u);
+  return (b >= SJ_MCBIN_NUM) ? (SJ_MCBIN_NUM - 1u) : b;
+}
+
+static LJ_AINLINE void mcode_bin_insert(jit_State *J, MCFreeBlock *blk)
+{
+  GG_State *GG = J2GG(J);
+  size_t sz = (size_t)((char *)blk->top - (char *)blk->bot);
+  uint32_t b = mcode_size_bin(sz);
+  MCFreeBlock *head = GG->sj_mcbin_head[b];
+  blk->bin_idx = (uint8_t)b;
+  blk->bin_prev = NULL;
+  blk->bin_next = head;
+  if (head) head->bin_prev = blk;
+  GG->sj_mcbin_head[b] = blk;
+  GG->sj_mcbin_mask |= (1u << b);
+}
+
+static LJ_AINLINE void mcode_bin_remove(jit_State *J, MCFreeBlock *blk)
+{
+  GG_State *GG = J2GG(J);
+  uint32_t b = (uint32_t)blk->bin_idx;
+  if (blk->bin_prev) blk->bin_prev->bin_next = blk->bin_next;
+  else GG->sj_mcbin_head[b] = blk->bin_next;
+  if (blk->bin_next) blk->bin_next->bin_prev = blk->bin_prev;
+  if (!GG->sj_mcbin_head[b])
+    GG->sj_mcbin_mask &= ~(1u << b);
+  blk->bin_prev = NULL;
+  blk->bin_next = NULL;
+}
+
 #if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 14
@@ -414,7 +458,9 @@ typedef struct MCSlab {
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
-#define SJ_MCODE_HUGE_SZ	(2u * 1024u * 1024u)
+#define SJ_MCODE_HUGE_ALIGN	(2u * 1024u * 1024u)
+#define SJ_MCODE_HUGE_BOOT_SZ	(20u * 1024u * 1024u)
+#define SJ_MCODE_HUGE_WORDS	10u  /* Up to 640 slices (20 MB / 32 KB). */
 
 typedef struct MCHugeSuper {
   struct MCHugeSuper *next;
@@ -422,13 +468,12 @@ typedef struct MCHugeSuper {
   size_t size;
   size_t slice_sz;
   uint32_t nslices;
-  uint64_t used_mask;
+  uint64_t used_mask[SJ_MCODE_HUGE_WORDS];
 } MCHugeSuper;
 
-static MCode *mcode_alloc_huge_super(jit_State *J)
+static MCode *mcode_alloc_huge_region(jit_State *J, size_t hsz, MCode *last_base)
 {
-  const size_t hsz = SJ_MCODE_HUGE_SZ;
-  const uintptr_t mask = (uintptr_t)(hsz - 1u);
+  const uintptr_t mask = (uintptr_t)(SJ_MCODE_HUGE_ALIGN - 1u);
 #ifdef LJ_TARGET_JUMPRANGE
   uintptr_t hmin, hmax, hint;
   int i = 0, j;
@@ -440,15 +485,12 @@ static MCode *mcode_alloc_huge_super(jit_State *J)
   hmax = J->mcmax & ~mask;
   if (hmax <= hmin || hmax - hmin < hsz)
     return NULL;
-  {
-    MCHugeSuper *last = J2GG(J)->sj_mchuge;
-    if (last && (uintptr_t)last->base >= hmin + hsz)
-      hint = (uintptr_t)last->base - hsz;
-    else if (J->mcarea && (((uintptr_t)J->mcarea & ~mask) >= hmin + hsz))
-      hint = ((uintptr_t)J->mcarea & ~mask) - hsz;
-    else
-      goto probe;
-  }
+  if (last_base && (uintptr_t)last_base >= hmin + hsz)
+    hint = (uintptr_t)last_base - hsz;
+  else if (J->mcarea && (((uintptr_t)J->mcarea & ~mask) >= hmin + hsz))
+    hint = ((uintptr_t)J->mcarea & ~mask) - hsz;
+  else
+    goto probe;
   for (i = 0; i < 16; i++) {
     void *p;
     if (hint >= hmin && hint + hsz <= hmax) {
@@ -458,19 +500,19 @@ static MCode *mcode_alloc_huge_super(jit_State *J)
           return (MCode *)p;
         mcode_free(p, hsz);
       }
-      /* Over-allocate 4 MB at hint and trim to exact 2 MB alignment in range. */
-      p = mcode_alloc_at(hint, hsz * 2u, MCPROT_GEN);
+      /* Over-allocate hsz + 2 MB at hint and trim to exact 2 MB alignment in range. */
+      p = mcode_alloc_at(hint, hsz + SJ_MCODE_HUGE_ALIGN, MCPROT_GEN);
       if (p) {
         uintptr_t raddr = (uintptr_t)p;
         uintptr_t aaddr = (raddr + mask) & ~mask;
         if (mcode_inrange(J, aaddr, hsz)) {
           size_t head = (size_t)(aaddr - raddr);
-          size_t tail = (hsz * 2u) - head - hsz;
+          size_t tail = (hsz + SJ_MCODE_HUGE_ALIGN) - head - hsz;
           if (head) munmap(p, head);
           if (tail) munmap((char *)aaddr + hsz, tail);
           return (MCode *)aaddr;
         }
-        mcode_free(p, hsz * 2u);
+        mcode_free(p, hsz + SJ_MCODE_HUGE_ALIGN);
       }
     }
   probe:
@@ -482,13 +524,13 @@ static MCode *mcode_alloc_huge_super(jit_State *J)
   }
   return NULL;
 #else
-  void *p = mcode_alloc_at(0, hsz * 2u, MCPROT_GEN);
+  void *p = mcode_alloc_at(0, hsz + SJ_MCODE_HUGE_ALIGN, MCPROT_GEN);
   if (!p) return NULL;
   {
     uintptr_t raddr = (uintptr_t)p;
     uintptr_t aaddr = (raddr + mask) & ~mask;
     size_t head = (size_t)(aaddr - raddr);
-    size_t tail = (hsz * 2u) - head - hsz;
+    size_t tail = (hsz + SJ_MCODE_HUGE_ALIGN) - head - hsz;
     if (head) munmap(p, head);
     if (tail) munmap((char *)aaddr + hsz, tail);
     return (MCode *)aaddr;
@@ -500,42 +542,74 @@ static MCode *mcode_huge_alloc_slice(jit_State *J, size_t sz)
 {
   GG_State *GG = J2GG(J);
   MCHugeSuper *hs;
-  uint32_t nslices;
-  if (sz < 32768u || sz > SJ_MCODE_HUGE_SZ || (SJ_MCODE_HUGE_SZ % sz) != 0)
-    return NULL;
-  nslices = (uint32_t)(SJ_MCODE_HUGE_SZ / sz);
-  if (nslices == 0 || nslices > 64u)
+  if (sz < 32768u || sz > SJ_MCODE_HUGE_ALIGN || (SJ_MCODE_HUGE_ALIGN % sz) != 0)
     return NULL;
   for (hs = GG->sj_mchuge; hs != NULL; hs = hs->next) {
-    uint64_t full = (nslices == 64u) ? ~(uint64_t)0 : (((uint64_t)1 << nslices) - 1u);
-    if (hs->slice_sz == sz && hs->used_mask != full) {
-      uint32_t bit = 0;
-      while (bit < nslices && (hs->used_mask & ((uint64_t)1 << bit)))
-        bit++;
-      if (bit < nslices) {
-        hs->used_mask |= ((uint64_t)1 << bit);
-        return (MCode *)((char *)hs->base + (size_t)bit * sz);
+    uint32_t w, nwords;
+    if (hs->slice_sz == 0) {
+      hs->slice_sz = sz;
+      hs->nslices = (uint32_t)(hs->size / sz);
+    }
+    if (hs->slice_sz != sz) continue;
+    nwords = (hs->nslices + 63u) >> 6;
+    for (w = 0; w < nwords; w++) {
+      uint32_t rem = hs->nslices - (w << 6);
+      uint64_t full = (rem >= 64u) ? ~(uint64_t)0 : (((uint64_t)1 << rem) - 1u);
+      if (hs->used_mask[w] != full) {
+        uint64_t avail = (~hs->used_mask[w]) & full;
+        uint32_t bit = (uint32_t)__builtin_ctzll(avail);
+        uint32_t idx = (w << 6) + bit;
+        hs->used_mask[w] |= ((uint64_t)1 << bit);
+        return (MCode *)((char *)hs->base + (size_t)idx * sz);
       }
     }
   }
+  /* Boot-only THP superblock pre-allocation: allocate up to 10 x 2 MB (20 MB)
+  ** huge-page regions ONCE at first MCode init; NEVER call MADV_HUGEPAGE mid-run
+  ** (avoids Linux synchronous direct compaction stalls during live ticks!). */
+  if (GG->sj_mchuge_boot_done)
+    return NULL;
+  GG->sj_mchuge_boot_done = 1u;
   {
-    MCode *base = mcode_alloc_huge_super(J);
-    if (!base) return NULL;
-    hs = (MCHugeSuper *)malloc(sizeof(MCHugeSuper));
-    if (!hs) {
-      mcode_free(base, SJ_MCODE_HUGE_SZ);
-      return NULL;
+    size_t maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
+    size_t target = SJ_MCODE_HUGE_BOOT_SZ;
+    uint32_t nblocks, k;
+    MCode *first_ret = NULL;
+    if (maxmcode < target)
+      target = maxmcode & ~(size_t)(SJ_MCODE_HUGE_ALIGN - 1u);
+    nblocks = (uint32_t)(target / SJ_MCODE_HUGE_ALIGN);
+    if (nblocks < 1u) nblocks = 1u;
+    if (nblocks > 10u) nblocks = 10u;
+    MCHugeSuper **tailp = &GG->sj_mchuge;
+    MCode *last_base = NULL;
+    while (*tailp) {
+      last_base = (*tailp)->base;
+      tailp = &(*tailp)->next;
     }
-    (void)madvise(base, SJ_MCODE_HUGE_SZ, MADV_HUGEPAGE);
-    (void)madvise(base, SJ_MCODE_HUGE_SZ, MADV_POPULATE_WRITE);
-    hs->base = base;
-    hs->size = SJ_MCODE_HUGE_SZ;
-    hs->slice_sz = sz;
-    hs->nslices = nslices;
-    hs->used_mask = 1u;
-    hs->next = GG->sj_mchuge;
-    GG->sj_mchuge = hs;
-    return base;
+    for (k = 0; k < nblocks; k++) {
+      MCode *base = mcode_alloc_huge_region(J, SJ_MCODE_HUGE_ALIGN, last_base);
+      if (!base) break;
+      hs = (MCHugeSuper *)calloc(1, sizeof(MCHugeSuper));
+      if (!hs) {
+        mcode_free(base, SJ_MCODE_HUGE_ALIGN);
+        break;
+      }
+      (void)madvise(base, SJ_MCODE_HUGE_ALIGN, MADV_HUGEPAGE);
+      (void)madvise(base, SJ_MCODE_HUGE_ALIGN, MADV_POPULATE_WRITE);
+      hs->base = base;
+      hs->size = SJ_MCODE_HUGE_ALIGN;
+      hs->slice_sz = sz;
+      hs->nslices = (uint32_t)(SJ_MCODE_HUGE_ALIGN / sz);
+      if (!first_ret) {
+        hs->used_mask[0] = 1u;
+        first_ret = base;
+      }
+      hs->next = NULL;
+      *tailp = hs;
+      tailp = &hs->next;
+      last_base = base;
+    }
+    return first_ret;
   }
 }
 
@@ -546,25 +620,41 @@ static void mcode_huge_release_slice(jit_State *J, MCode *area)
   for (hs = J2GG(J)->sj_mchuge; hs != NULL; hs = hs->next) {
     uintptr_t lo = (uintptr_t)hs->base;
     if (addr >= lo && addr < lo + hs->size) {
-      uint32_t bit = (uint32_t)((addr - lo) / hs->slice_sz);
-      if (bit < hs->nslices)
-        hs->used_mask &= ~((uint64_t)1 << bit);
+      uint32_t idx = (uint32_t)((addr - lo) / hs->slice_sz);
+      if (idx < hs->nslices)
+        hs->used_mask[idx >> 6] &= ~((uint64_t)1 << (idx & 63u));
       return;
     }
   }
 }
 
-static void mcode_huge_free_all(jit_State *J)
+static void mcode_huge_reset_all(jit_State *J)
+{
+  MCHugeSuper *hs;
+  for (hs = J2GG(J)->sj_mchuge; hs != NULL; hs = hs->next) {
+    memset(hs->used_mask, 0, sizeof(hs->used_mask));
+    hs->slice_sz = 0;
+    hs->nslices = 0;
+  }
+}
+
+void lj_mcode_huge_free_all(jit_State *J)
 {
   GG_State *GG = J2GG(J);
   MCHugeSuper *hs = GG->sj_mchuge;
   GG->sj_mchuge = NULL;
+  GG->sj_mchuge_boot_done = 0u;
   while (hs != NULL) {
     MCHugeSuper *next = hs->next;
     mcode_free(hs->base, hs->size);
     free(hs);
     hs = next;
   }
+}
+#else
+void lj_mcode_huge_free_all(jit_State *J)
+{
+  UNUSED(J);
 }
 #endif
 
@@ -610,24 +700,36 @@ static void mcode_slab_free_range(jit_State *J, MCSlab *slab,
   lj_assertJ(!cur || top <= cur->bot, "MCode free block overlaps next");
 
   if (prev && prev->top == bot && cur && top == cur->bot) {
+    mcode_bin_remove(J, prev);
+    mcode_bin_remove(J, cur);
     prev->top = cur->top;
     prev->next = cur->next;
+    if (cur->next) cur->next->prev = prev;
     free(cur);
+    mcode_bin_insert(J, prev);
     merged = prev;
   } else if (prev && prev->top == bot) {
+    mcode_bin_remove(J, prev);
     prev->top = top;
+    mcode_bin_insert(J, prev);
     merged = prev;
   } else if (cur && top == cur->bot) {
+    mcode_bin_remove(J, cur);
     cur->bot = bot;
+    mcode_bin_insert(J, cur);
     merged = cur;
   } else {
     MCFreeBlock *n = (MCFreeBlock *)malloc(sizeof(MCFreeBlock));
     if (!n) return;
     n->bot = bot;
     n->top = top;
+    n->slab = slab;
+    n->prev = prev;
     n->next = cur;
     if (prev) prev->next = n;
     else slab->free_list = n;
+    if (cur) cur->prev = n;
+    mcode_bin_insert(J, n);
     merged = n;
   }
   slab->free_bytes += add_sz;
@@ -685,6 +787,8 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
 
   blk->bot = ubot;
   blk->top = utop;
+  blk->slab = slab;
+  blk->prev = NULL;
   blk->next = NULL;
 
   slab->area = area;
@@ -699,6 +803,7 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   slab->next = J->sj_mcslabs;
   J->sj_mcslabs = slab;
   J->sj_mcfree_bytes += usz;
+  mcode_bin_insert(J, blk);
   return slab;
 }
 
@@ -757,9 +862,16 @@ size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz)
 
 int lj_mcode_has_block(jit_State *J, size_t need)
 {
-  MCSlab *slab;
-  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
-    if (slab->max_free >= need)
+  GG_State *GG = J2GG(J);
+  uint32_t b0 = mcode_size_bin(need);
+  uint32_t hi_mask = (b0 + 1u < SJ_MCBIN_NUM)
+                       ? (GG->sj_mcbin_mask & (~0u << (b0 + 1u)))
+                       : 0u;
+  MCFreeBlock *b;
+  if (hi_mask)
+    return 1;
+  for (b = GG->sj_mcbin_head[b0]; b; b = b->bin_next) {
+    if ((size_t)((char *)b->top - (char *)b->bot) >= need)
       return 1;
   }
   return 0;
@@ -770,28 +882,42 @@ static void mcode_find_best_block(jit_State *J, size_t min_sz,
                                   MCFreeBlock **out_prev,
                                   MCFreeBlock **out_blk)
 {
-  MCSlab *slab, *best_slab = NULL;
-  MCFreeBlock *best_prev = NULL, *best_blk = NULL;
+  GG_State *GG = J2GG(J);
+  uint32_t b0 = mcode_size_bin(min_sz);
+  MCFreeBlock *best_blk = NULL, *b;
   size_t best_sz = ~(size_t)0;
+  int steps = 0;
 
-  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
-    MCFreeBlock *prev = NULL, *b;
-    if (slab->max_free < min_sz) continue;
-    for (b = slab->free_list; b; prev = b, b = b->next) {
+  /* 1. Check exact size class bin (bounded scan for tight best fit). */
+  for (b = GG->sj_mcbin_head[b0]; b && steps < 12; b = b->bin_next, steps++) {
+    size_t sz = (size_t)((char *)b->top - (char *)b->bot);
+    if (sz >= min_sz && sz < best_sz) {
+      best_sz = sz;
+      best_blk = b;
+      if (sz == min_sz) break;
+    }
+  }
+  /* 2. O(1) lowest non-empty strictly larger bin (guaranteed >= min_sz). */
+  if (!best_blk && b0 + 1u < SJ_MCBIN_NUM) {
+    uint32_t hi = GG->sj_mcbin_mask & (~0u << (b0 + 1u));
+    if (hi) {
+      uint32_t b1 = lj_ffs(hi);
+      best_blk = GG->sj_mcbin_head[b1];
+    }
+  }
+  /* 3. Fallback full scan of b0 if >12 smaller blocks preceded a valid block in b0. */
+  if (!best_blk) {
+    for (; b; b = b->bin_next) {
       size_t sz = (size_t)((char *)b->top - (char *)b->bot);
-      if (sz >= min_sz && sz < best_sz) {
-        best_sz = sz;
-        best_slab = slab;
-        best_prev = prev;
+      if (sz >= min_sz) {
         best_blk = b;
-        if (sz == min_sz) goto found;
+        break;
       }
     }
   }
-found:
-  *out_slab = best_slab;
-  *out_prev = best_prev;
   *out_blk = best_blk;
+  *out_slab = best_blk ? best_blk->slab : NULL;
+  *out_prev = best_blk ? best_blk->prev : NULL;
 }
 
 static void mcode_find_largest_block(jit_State *J, size_t min_sz,
@@ -799,26 +925,22 @@ static void mcode_find_largest_block(jit_State *J, size_t min_sz,
                                      MCFreeBlock **out_prev,
                                      MCFreeBlock **out_blk)
 {
-  MCSlab *slab, *best_slab = NULL;
-  MCFreeBlock *best_prev = NULL, *best_blk = NULL;
+  GG_State *GG = J2GG(J);
+  MCFreeBlock *best_blk = NULL, *b;
   size_t best_sz = 0;
-
-  for (slab = J->sj_mcslabs; slab; slab = slab->next) {
-    MCFreeBlock *prev = NULL, *b;
-    if (slab->max_free < min_sz || slab->max_free <= best_sz) continue;
-    for (b = slab->free_list; b; prev = b, b = b->next) {
+  if (GG->sj_mcbin_mask) {
+    uint32_t top_b = lj_fls(GG->sj_mcbin_mask);
+    for (b = GG->sj_mcbin_head[top_b]; b; b = b->bin_next) {
       size_t sz = (size_t)((char *)b->top - (char *)b->bot);
       if (sz >= min_sz && sz > best_sz) {
         best_sz = sz;
-        best_slab = slab;
-        best_prev = prev;
         best_blk = b;
       }
     }
   }
-  *out_slab = best_slab;
-  *out_prev = best_prev;
   *out_blk = best_blk;
+  *out_slab = best_blk ? best_blk->slab : NULL;
+  *out_prev = best_blk ? best_blk->prev : NULL;
 }
 
 /* Free all MCode areas (regular slabs + dedicated exit-stub slab). */
@@ -836,6 +958,8 @@ void lj_mcode_free(jit_State *J)
   J->mcarea = NULL;
   J->szmcarea = 0;
   J->szallmcarea = 0;
+  memset(J2GG(J)->sj_mcbin_head, 0, sizeof(J2GG(J)->sj_mcbin_head));
+  J2GG(J)->sj_mcbin_mask = 0;
   while (slab) {
     MCSlab *next = slab->next;
     MCFreeBlock *blk = slab->free_list;
@@ -852,7 +976,7 @@ void lj_mcode_free(jit_State *J)
     slab = next;
   }
 #if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
-  mcode_huge_free_all(J);
+  mcode_huge_reset_all(J);
 #endif
   if (J->sj_estub_area) {
     mcode_free(J->sj_estub_area, J->sj_estub_size);
@@ -917,6 +1041,7 @@ static int mcode_reclaim_impl(jit_State *J, int keep_empty)
       J->sj_mcfree_bytes -= slab->free_bytes;
       while (blk) {
         MCFreeBlock *bnext = blk->next;
+        mcode_bin_remove(J, blk);
         free(blk);
         blk = bnext;
       }
@@ -997,8 +1122,10 @@ MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
   }
 
   bsz = (size_t)((char *)best_blk->top - (char *)best_blk->bot);
+  mcode_bin_remove(J, best_blk);
   if (best_prev) best_prev->next = best_blk->next;
   else best_slab->free_list = best_blk->next;
+  if (best_blk->next) best_blk->next->prev = best_prev;
   best_slab->free_bytes -= bsz;
   J->sj_mcfree_bytes -= bsz;
   if (bsz == best_slab->max_free)

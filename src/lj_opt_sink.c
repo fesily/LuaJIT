@@ -13,6 +13,7 @@
 #include "lj_ir.h"
 #include "lj_jit.h"
 #include "lj_iropt.h"
+#include "lj_ircall.h"
 #include "lj_target.h"
 
 /* Some local macros to save typing. Undef'd at the end. */
@@ -30,7 +31,11 @@ static IRIns *sink_checkalloc(jit_State *J, IRIns *irs)
 	     ir->o == IR_FREF || ir->o == IR_ADD))
     return NULL;  /* Unhandled reference type (for XSTORE). */
   ir = IR(ir->op1);
-  if (!(ir->o == IR_TNEW || ir->o == IR_TDUP || ir->o == IR_CNEW))
+  if (!(ir->o == IR_TNEW || ir->o == IR_TDUP || ir->o == IR_CNEW
+#if defined(STARVEJIT) && LJ_GC64
+        || (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit)
+#endif
+     ))
     return NULL;  /* Not an allocation. */
   return ir;  /* Return allocation. */
 }
@@ -128,11 +133,27 @@ static void sink_mark_ins(jit_State *J)
     case IR_CALLS:
       irt_setmark(IR(ir->op1)->t);  /* Mark (potentially) stored values. */
       break;
+#if defined(STARVEJIT) && LJ_GC64
+    case IR_CALLA:
+      if (ir->op2 == IRCALL_lj_tab_new_fb_jit) {
+        if (irt_ismarked(ir->t) && ir->op1 >= REF_FIRST)
+          irt_setmark(IR(ir->op1)->t);
+        break;
+      }
+      if (irt_ismarked(ir->t) || irt_isguard(ir->t)) {
+        if (ir->op1 >= REF_FIRST) irt_setmark(IR(ir->op1)->t);
+      }
+      break;
+#endif
     case IR_PHI: {
       IRIns *irl = IR(ir->op1), *irr = IR(ir->op2);
       irl->prev = irr->prev = 0;  /* Clear PHI value counts. */
       if (irl->o == irr->o &&
 	  (irl->o == IR_TNEW || irl->o == IR_TDUP ||
+#if defined(STARVEJIT) && LJ_GC64
+	   (irl->o == IR_CALLA && irl->op2 == IRCALL_lj_tab_new_fb_jit &&
+	    irr->op2 == IRCALL_lj_tab_new_fb_jit) ||
+#endif
 	   (LJ_HASFFI && (irl->o == IR_CNEW || irl->o == IR_CNEWI))))
 	break;
       irt_setmark(irl->t);
@@ -203,6 +224,15 @@ static void sink_sweep_ins(jit_State *J)
 	ir->prev = REGSP_INIT;
       }
       break;
+#if defined(STARVEJIT) && LJ_GC64
+    case IR_CALLA:
+      if (ir->op2 != IRCALL_lj_tab_new_fb_jit) {
+        irt_clearmark(ir->t);
+        ir->prev = REGSP_INIT;
+        break;
+      }
+      /* fallthrough */
+#endif
 #if LJ_HASFFI
     case IR_CNEW: case IR_CNEWI:
 #endif
@@ -220,6 +250,9 @@ static void sink_sweep_ins(jit_State *J)
       IRIns *ira = IR(ir->op2);
       if (!irt_ismarked(ira->t) &&
 	  (ira->o == IR_TNEW || ira->o == IR_TDUP ||
+#if defined(STARVEJIT) && LJ_GC64
+	   (ira->o == IR_CALLA && ira->op2 == IRCALL_lj_tab_new_fb_jit) ||
+#endif
 	   (LJ_HASFFI && (ira->o == IR_CNEW || ira->o == IR_CNEWI)))) {
 	ir->prev = REGSP(RID_SINK, 0);
       } else {
@@ -253,6 +286,9 @@ void lj_opt_sink(jit_State *J)
 			 JIT_F_OPT_DCE|JIT_F_OPT_CSE|JIT_F_OPT_FOLD);
   if ((J->flags & need) == need &&
       (J->chain[IR_TNEW] || J->chain[IR_TDUP] ||
+#if defined(STARVEJIT) && LJ_GC64
+       J->chain[IR_CALLA] ||
+#endif
        (LJ_HASFFI && (J->chain[IR_CNEW] || J->chain[IR_CNEWI])))) {
     if (!J->loopref)
       sink_mark_snap(J, &J->cur.snap[J->cur.nsnap-1]);

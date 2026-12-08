@@ -325,6 +325,7 @@
 |// Assumes DISPATCH is relative to GL.
 #define DISPATCH_GL(field)	(GG_DISP2G + (int)offsetof(global_State, field))
 #define DISPATCH_J(field)	(GG_DISP2J + (int)offsetof(jit_State, field))
+#define DISPATCH_GG(field)	(GG_OFS(field) - GG_OFS(dispatch))
 |
 #define PC2PROTO(field)  ((int)offsetof(GCproto, field)-(int)sizeof(GCproto))
 |
@@ -3027,6 +3028,10 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |5:  // Traverse hash part.
   |  sub NEXT_IDX, NEXT_ASIZE
+#if defined(STARVEJIT) && LJ_GC64
+  |  cmp dword NEXT_TAB->sj_freetop_ofs, 0
+  |  jl >8
+#endif
   |  mov NEXT_TMPd, NEXT_TAB->hmask
   |  cmp NEXT_IDX, NEXT_TMPd;  ja >9
   |  imul NEXT_PTRd, NEXT_IDX, #NODE
@@ -3045,6 +3050,31 @@ static void build_subroutines(BuildCtx *ctx)
   |  lea NEXT_PTR, NEXT_RES_PTR
   |  mov qword [NEXT_PTR+qword*1], LJ_TNIL
   |  ret
+#if defined(STARVEJIT) && LJ_GC64
+  |8:  // Traverse shaped table slots[0..sh->nkeys-1].
+  |  mov NEXT_PTR, NEXT_TAB->node		// SJShape *sh
+  |  movzx NEXT_ASIZE, byte [NEXT_PTR+(int)offsetof(SJShape, nkeys)]
+  |  cmp NEXT_IDX, NEXT_ASIZE;  jae >3
+  |  mov NEXT_PTR, NEXT_TAB->array		// TValue *slots
+  |5:
+  |  mov NEXT_TMP, qword [NEXT_PTR+NEXT_IDX*8]
+  |  cmp NEXT_TMP, LJ_TNIL;  jne >4
+  |  add NEXT_IDX, 1
+  |  cmp NEXT_IDX, NEXT_ASIZE;  jb <5
+  |3:
+  |  xor NEXT_ASIZE, NEXT_ASIZE
+  |  jmp <9
+  |4:
+  |  lea NEXT_PTR, NEXT_RES_PTR
+  |  mov qword [NEXT_PTR], NEXT_TMP
+  |  mov NEXT_TMP, NEXT_TAB->node
+  |  mov NEXT_TMP, [NEXT_TMP+(int)offsetof(SJShape, keys)]
+  |  mov NEXT_TMP, [NEXT_TMP+NEXT_IDX*8]
+  |  settp NEXT_TMP, LJ_TSTR
+  |  mov qword [NEXT_PTR+qword*1], NEXT_TMP
+  |  NEXT_RES_IDX 1
+  |  ret
+#endif
   |.endif
   |
   |// Zero-XMM-clobber slow trampoline for JIT slab IR_TNEW.
@@ -4319,10 +4349,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  endbr
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
   |  je ->vm_tnew_empty_fast
-  |  // R28A-P6A: L1-resident per-closure tpl_id bypass!
+  |  // R28A-P6A + R33A-SJShape: L1-resident per-closure tpl_id / shape fb_slot bypass!
   |  movzx eax, word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)]
   |  test eax, eax
   |  jz >1
+  |  test eax, 0x8000
+  |  jnz >5
   |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_tpl_disabled)], 0
   |  jne >1
   |  push r8
@@ -4342,6 +4374,34 @@ static void build_subroutines(BuildCtx *ctx)
   |  add dword [DISPATCH+DISPATCH_GL(sj_tpl_clock)], 1
   |  mov rcx, rax
   |  jmp ->vm_tdup_skel_fast_in
+  |5:
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_no_shape)], 0
+  |  jne >1
+  |  push r8
+  |  push r9
+  |  mov r8, rdx
+  |  sub r8, [rcx+(int)offsetof(GCfuncL, pc)]
+  |  shr r8, 2
+  |  movzx r9d, word [rcx+(int)offsetof(GCfuncL, sj_tnew_pcoffs)]
+  |  cmp r8, r9
+  |  jne >2
+  |  mov r8, [DISPATCH+DISPATCH_GL(sj_tnew_fb)]
+  |  test r8, r8
+  |  jz >2
+  |  and eax, SJ_TAB_FB_SLOT_MASK
+  |  sub eax, 1
+  |  mov r9d, eax
+  |  shl rax, 5
+  |  add rax, r8
+  |  cmp byte [rax+(int)offsetof(SJTNewFB, asize_idx)], 0
+  |  jne >4
+  |  cmp word [rax+(int)offsetof(SJTNewFB, shape_id)], 0xffff
+  |  je >4
+  |  cmp byte [rax+(int)offsetof(SJTNewFB, shape_votes)], 4
+  |  jb >4
+  |  push r10
+  |  mov r10, rax
+  |  jmp ->vm_tnew_shape_fast_in
   |4:
   |  mov word [rcx+(int)offsetof(GCfuncL, sj_tnew_slot)], 0
   |2:
@@ -4370,11 +4430,21 @@ static void build_subroutines(BuildCtx *ctx)
   |  jnz >1
   |  mov r8d, 1
   |1:
-  |  lea r10, [r9+r9*2]
-  |  shl r10, 3				// sizeof(SJTNewFB) == 24
+  |  mov r10, r9
+  |  shl r10, 5				// sizeof(SJTNewFB) == 32
   |  add r10, rax			// r10 = SJTNewFB *fb
   |  cmp r8, qword [r10+(int)offsetof(SJTNewFB, tag)]
   |  jne >8
+  |  // R33A-SJShape: if site converged to a shape, allocate colocated slab directly in ASM!
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_no_shape)], 0
+  |  jne >2
+  |  cmp byte [r10+(int)offsetof(SJTNewFB, asize_idx)], 0
+  |  jne >2
+  |  cmp word [r10+(int)offsetof(SJTNewFB, shape_id)], 0xffff
+  |  je >2
+  |  cmp byte [r10+(int)offsetof(SJTNewFB, shape_votes)], 4
+  |  jae ->vm_tnew_shape_fast_in
+  |2:
   |  // Path A: Ready skeleton template (tpl_state == 3 && !tpl_disabled && tpl_id >= 1)
   |  cmp byte [r10+(int)offsetof(SJTNewFB, tpl_state)], 3
   |  jne >3
@@ -4451,6 +4521,22 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov word TAB:rax->sj_fb_slot, dx
   |  movzx edx, byte [r10+(int)offsetof(SJTNewFB, gen)]
   |  mov byte TAB:rax->sj_fb_gen, dl
+  |  // Decay outlier votes every 32 ASM allocs so rare large tables never bloat empty sites.
+  |  movzx ecx, byte [r10+(int)offsetof(SJTNewFB, decay_cnt)]
+  |  add ecx, 1
+  |  mov byte [r10+(int)offsetof(SJTNewFB, decay_cnt)], cl
+  |  cmp ecx, 32
+  |  jb >7
+  |  mov byte [r10+(int)offsetof(SJTNewFB, decay_cnt)], 0
+  |  mov ecx, dword [r10+(int)offsetof(SJTNewFB, h_lvl_votes)]
+  |  shr ecx, 1
+  |  and ecx, 0x7f7f7f7f
+  |  mov dword [r10+(int)offsetof(SJTNewFB, h_lvl_votes)], ecx
+  |  movzx ecx, word [r10+(int)offsetof(SJTNewFB, h_lvl_votes)+4]
+  |  shr ecx, 1
+  |  and ecx, 0x7f7f
+  |  mov word [r10+(int)offsetof(SJTNewFB, h_lvl_votes)+4], cx
+  |  shr byte [r10+(int)offsetof(SJTNewFB, a_votes)], 1
   |7:
   |  pop r10; pop r9; pop r8
   |  ret
@@ -4476,6 +4562,122 @@ static void build_subroutines(BuildCtx *ctx)
   |8:
   |  pop r10; pop r9; pop r8
   |9:
+  |  xor eax, eax
+  |  ret
+  |
+  |// R33A-SJShape: Zero-C-call colocated shape slab allocator (80..512B).
+  |// Entered from vm_tnew_fb_fast with r8, r9, r10 already pushed on stack!
+  |// Input: r10 = SJTNewFB *fb, r9d = fb slot (0..8191), DISPATCH.
+  |// Output: rax = GCtab * (or NULL -> caller falls back to C).
+  |->vm_tnew_shape_fast_in:
+  |  push r11
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >9
+  |  movzx eax, word [r10+(int)offsetof(SJTNewFB, shape_id)]
+  |  cmp eax, 2
+  |  jae >1
+  |  mov eax, 1
+  |1:
+  |  movzx edx, word [DISPATCH+DISPATCH_GG(sj_shape_count)]
+  |  cmp eax, edx
+  |  ja >9
+  |  mov r11, [DISPATCH+DISPATCH_GG(sj_shapes)]
+  |  test r11, r11
+  |  jz >9
+  |  mov r11, [r11+rax*8]			// r11 = SJShape *sh
+  |  test r11, r11
+  |  jz >9
+  |  movzx edx, byte [r10+(int)offsetof(SJTNewFB, shape_cap_cls)]
+  |  cmp edx, SJ_SHAPE_NCAPCLS
+  |  jae >9
+  |  // Unpack (cap/2) from 55-bit constant: {1,2,3,4,6,8,12,16,20,24,28}
+  |  lea ecx, [rdx+rdx*4]			// cl = cap_cls * 5
+  |  mov64 r8, 0x0073148310620c41ULL
+  |  shr r8, cl
+  |  and r8d, 31				// r8d = cap / 2
+  |  lea eax, [r8+r8]				// eax = cap
+  |  movzx ecx, byte [r11+(int)offsetof(SJShape, nkeys)]
+  |  cmp eax, ecx
+  |  jb >9					// cap < sh->nkeys -> C adjusts cap_cls
+  |  shl r8d, 4				// r8d = cap * 8 = cap_bytes (16..448)
+  |  // Map cap_cls (0..10) -> slab_cls (8, 10..19)
+  |  mov eax, 8
+  |  test edx, edx
+  |  jz >2
+  |  lea eax, [rdx+9]
+  |2:
+  |  shl eax, 5
+  |  lea rcx, [DISPATCH+rax+DISPATCH_GL(sj_slab.bins)]
+  |  mov rax, [rcx]
+  |  test rax, rax
+  |  jz >3
+  |  mov rdx, [rax]
+  |  mov [rcx], rdx
+  |  sub dword [rcx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  slab_pf rdx
+  |  jmp >4
+  |3:
+  |  mov rax, [rcx+(int)offsetof(SJSlabBin, bump)]
+  |  lea rdx, [rax+r8+64]
+  |  cmp rdx, [rcx+(int)offsetof(SJSlabBin, bump_end)]
+  |  ja >9
+  |  mov [rcx+(int)offsetof(SJSlabBin, bump)], rdx
+  |4:
+  |  // rax = GCtab *t, r8d = cap_bytes, r11 = SJShape *sh, r10 = fb, r9d = slot
+  |  lea rdx, [r8+64]
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], rdx
+  |  mov rcx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov TAB:rax->nextgc, rcx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx ecx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and ecx, LJ_GC_WHITES
+  |  mov byte TAB:rax->marked, cl
+  |  mov byte TAB:rax->gct, ~LJ_TTAB
+  |  mov byte TAB:rax->nomm, SJ_TAB_NOMM_INIT
+  |  test byte [r11+(int)offsetof(SJShape, flags)], SJ_SHAPE_F_HAS_MM
+  |  jz >5
+  |  mov byte TAB:rax->nomm, 0
+  |5:
+  |  movzx edx, byte [r10+(int)offsetof(SJTNewFB, shape_cap_cls)]
+  |  lea ecx, [rdx+SJ_TAB_COLO_SHAPE]
+  |  mov byte TAB:rax->colo, cl
+  |  lea ecx, [r9+1]
+  |  cmp byte [r11+(int)offsetof(SJShape, nkeys)], 0
+  |  je >6
+  |  test byte [r11+(int)offsetof(SJShape, flags)], SJ_SHAPE_F_OOP_MARKED
+  |  jnz >6
+  |  or ecx, SJ_TAB_UNMARKED_OOP
+  |6:
+  |  mov word TAB:rax->sj_fb_slot, cx
+  |  movzx ecx, byte [r10+(int)offsetof(SJTNewFB, gen)]
+  |  mov byte TAB:rax->sj_fb_gen, cl
+  |  mov byte TAB:rax->sj_fb_voted, 0
+  |  lea rcx, [rax+64]
+  |  mov TAB:rax->array, rcx
+  |  mov qword TAB:rax->metatable, 0
+  |  mov TAB:rax->node, r11			// &sh->nilnode == sh
+  |  mov dword TAB:rax->asize, 0
+  |  mov dword TAB:rax->hmask, 0
+  |  shl edx, 16
+  |  or edx, (int)(SJ_SHAPE_TAG | SJ_SHAPE_COLO)
+  |  movzx r10d, word [r11+(int)offsetof(SJShape, id)]
+  |  or edx, r10d
+  |  mov dword TAB:rax->sj_freetop_ofs, edx
+  |  mov edx, dword [r11+(int)offsetof(SJShape, str_bloom)]
+  |  mov dword TAB:rax->sj_str_bloom, edx
+  |  // Zero-branch 16B-stride LJ_TNIL fill of slots[0..cap-1]
+  |  lea rdx, [rcx+r8]
+  |7:
+  |  mov qword [rcx], -1
+  |  mov qword [rcx+8], -1
+  |  add rcx, 16
+  |  cmp rcx, rdx
+  |  jb <7
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |9:
+  |  pop r11; pop r10; pop r9; pop r8
   |  xor eax, eax
   |  ret
   |
@@ -4981,6 +5183,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  // R28A-P4A: Zero-push hash-only fast path (ZERO side-exit guards in trace!).
   |  cmp dword TAB:rcx->asize, 0
   |  jne >8
+#if LJ_GC64
+  |  cmp dword TAB:rcx->sj_freetop_ofs, 0
+  |  jl ->vm_next_fast_shaped
+#endif
   |  mov eax, TAB:rcx->hmask
   |  cmp edx, eax;  ja >4
   |  mov rcx, TAB:rcx->node
@@ -5055,6 +5261,38 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop r9
   |  pop r8
   |  ret
+#if LJ_GC64
+  |->vm_next_fast_shaped:  // Shaped table fast traversal (clobbers only rax, rcx, rdx, flags).
+  |  push r8
+  |  push r9
+  |  mov edx, edx
+  |  mov r8, TAB:rcx->node			// SJShape *sh
+  |  movzx eax, byte [r8+(int)offsetof(SJShape, nkeys)]
+  |  cmp edx, eax;  jae >5
+  |  mov r9, TAB:rcx->array			// TValue *slots
+  |1:
+  |  mov rcx, qword [r9+rdx*8]
+  |  cmp rcx, LJ_TNIL;  jne >2
+  |  add edx, 1
+  |  cmp edx, eax;  jb <1
+  |5:
+  |  lea rax, NEXT_FAST_RES_PTR
+  |  mov qword [rax+qword*1], LJ_TNIL
+  |  pop r9
+  |  pop r8
+  |  ret
+  |2:
+  |  lea rax, NEXT_FAST_RES_PTR
+  |  mov qword [rax], rcx			// val
+  |  mov r9, [r8+(int)offsetof(SJShape, keys)]
+  |  mov r9, [r9+rdx*8]
+  |  settp rcx, r9, LJ_TSTR
+  |  mov qword [rax+qword*1], rcx		// key
+  |  add edx, 1
+  |  pop r9
+  |  pop r8
+  |  ret
+#endif
   |
   |// All-register-preserving slow-path stub for HLOAD(IRT_NIL, HREF(tab, str)).
   |// Input: rcx = GCtab *t, rdx = GCstr *k.
@@ -5078,6 +5316,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  push rax
   |  mov eax, STR:rdx->sid
   |3:
+  |  cmp dword TAB:rcx->sj_freetop_ofs, 0
+  |  jl >5
   |  and eax, TAB:rcx->hmask
   |  lea rax, [rax+rax*2]
   |  shl rax, 3
@@ -5096,6 +5336,89 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |2:
   |  cmp qword NODE:rax->val, LJ_TNIL	// ZF=1 iff nil, ZF=0 iff non-nil
+  |  pop rax
+  |  ret
+  |5:  // Shaped table probe (preserves all GPRs/XMMs; returns ZF=1 iff absent/nil).
+  |  push r8
+  |  push r9
+  |  push r10
+  |  mov r8, TAB:rcx->node		// SJShape *sh
+  |  movzx r9d, byte [r8+(int)offsetof(SJShape, hash_mask)]
+  |  test r9d, r9d
+  |  jz >6
+  |  and eax, r9d
+  |  mov r10, [r8+(int)offsetof(SJShape, slot_hash)]
+  |  mov r8, [r8+(int)offsetof(SJShape, keys)]
+  |7:
+  |  movzx r9d, byte [r10+rax]
+  |  test r9d, r9d
+  |  jz >6
+  |  cmp [r8+r9*8-8], rdx
+  |  je >8
+  |  add eax, 1
+  |  mov r9, TAB:rcx->node
+  |  movzx r9d, byte [r9+(int)offsetof(SJShape, hash_mask)]
+  |  and eax, r9d
+  |  jmp <7
+  |8:
+  |  mov r8, TAB:rcx->array
+  |  cmp qword [r8+r9*8-8], LJ_TNIL	// ZF=1 iff nil, ZF=0 iff non-nil
+  |  pop r10
+  |  pop r9
+  |  pop r8
+  |  pop rax
+  |  ret
+  |6:
+  |  xor eax, eax			// ZF=1 (absent)
+  |  pop r10
+  |  pop r9
+  |  pop r8
+  |  pop rax
+  |  ret
+  |
+  |// R33A-SJShape: Register-preserving shaped table string lookup for Tier-2 IR_HREF.
+  |// Input: rcx = GCtab *t (shaped), rdx = GCstr *k.
+  |// Output: rcx = &slots[slot] (ZF=0) if found, or rcx = 0 (ZF=1) if absent.
+  |// Clobbers ONLY rcx and FLAGS. Preserves ALL other GPRs & ALL 16 XMMs!
+  |->vm_href_str_shape_fast:
+  |  endbr
+  |  push rax
+  |  push r8
+  |  push r9
+  |  push r10
+  |  mov r8, TAB:rcx->node		// SJShape *sh
+  |  movzx r9d, byte [r8+(int)offsetof(SJShape, hash_mask)]
+  |  test r9d, r9d
+  |  jz >6
+  |  mov eax, STR:rdx->sid
+  |  and eax, r9d
+  |  mov r10, [r8+(int)offsetof(SJShape, slot_hash)]
+  |  mov r8, [r8+(int)offsetof(SJShape, keys)]
+  |7:
+  |  movzx r9d, byte [r10+rax]
+  |  test r9d, r9d
+  |  jz >6
+  |  cmp [r8+r9*8-8], rdx
+  |  je >8
+  |  add eax, 1
+  |  mov r9, TAB:rcx->node
+  |  movzx r9d, byte [r9+(int)offsetof(SJShape, hash_mask)]
+  |  and eax, r9d
+  |  jmp <7
+  |8:
+  |  mov r8, TAB:rcx->array
+  |  lea rcx, [r8+r9*8-8]
+  |  test rcx, rcx			// ZF=0 (rcx != 0)
+  |  pop r10
+  |  pop r9
+  |  pop r8
+  |  pop rax
+  |  ret
+  |6:
+  |  xor ecx, ecx			// ZF=1 (absent)
+  |  pop r10
+  |  pop r9
+  |  pop r8
   |  pop rax
   |  ret
 #endif
@@ -6645,6 +6968,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jnc >6
 #endif
     |  mov TMPRd, TAB:RB->hmask
+#if defined(STARVEJIT) && LJ_GC64
+    |  test TMPRd, TMPRd
+    |  jz >3
+#endif
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
     |  add NODE:TMPR, TAB:RB->node
@@ -6679,8 +7006,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:TMPR->nomm, SJ_TAB_SELFIDX_BIT
     |  jz ->vmeta_tgets
     |  mov r8, TAB:TMPR			// Save mt for absent fast-nil check.
-    |  mov ITYPEd, STR:RC->sid
-    |  and ITYPEd, TAB:TMPR->hmask
+    |  mov ITYPEd, TAB:TMPR->hmask
+    |  test ITYPEd, ITYPEd
+    |  jz ->vmeta_tgets
+    |  and ITYPEd, STR:RC->sid
     |  imul ITYPEd, #NODE
     |  add NODE:ITYPE, TAB:TMPR->node
     |  mov NODE:TMPR, NODE:ITYPE
@@ -6721,6 +7050,36 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  or byte TAB:RB->sj_fb_voted, SJ_TAB_NOMETA_INDEX
 #endif
     |  jmp <2				// 'no __index' flag set: done.
+#if defined(STARVEJIT) && LJ_GC64
+    |3:  // hmask == 0: check if shaped table (sj_freetop_ofs < 0).
+    |  cmp dword TAB:RB->sj_freetop_ofs, 0
+    |  jge <6				// Plain empty hash table -> nil/metatable.
+    |  mov r8, TAB:RB->node		// r8 = SJShape *sh
+    |  mov TMPR, [r8+(int)offsetof(SJShape, slot_hash)]
+    |  test TMPR, TMPR
+    |  jz <6
+    |  mov ITYPEd, STR:RC->sid
+    |  movzx r9d, byte [r8+(int)offsetof(SJShape, hash_mask)]
+    |  and ITYPEd, r9d
+    |  mov r8, [r8+(int)offsetof(SJShape, keys)]
+    |8:
+    |  movzx r9d, byte [TMPR+ITYPE]
+    |  test r9d, r9d
+    |  jz <6
+    |  cmp [r8+r9*8-8], STR:RC
+    |  jne >3
+    |  mov TMPR, TAB:RB->array
+    |  mov ITYPE, [TMPR+r9*8-8]
+    |  cmp ITYPE, LJ_TNIL
+    |  je <5
+    |  jmp <2
+    |3:
+    |  add ITYPEd, 1
+    |  mov r9, TAB:RB->node
+    |  movzx r9d, byte [r9+(int)offsetof(SJShape, hash_mask)]
+    |  and ITYPEd, r9d
+    |  jmp <8
+#endif
     break;
   case BC_TGETB:
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
@@ -6932,6 +7291,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 #endif
 #endif
     |  mov TMPRd, TAB:RB->hmask
+#if defined(STARVEJIT) && LJ_GC64
+    |  test TMPRd, TMPRd
+    |  jz ->vm_tsets_h0
+#endif
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
     |  mov byte TAB:RB->nomm, 0		// Clear metamethod cache.
@@ -7036,6 +7399,59 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte GCOBJ:ITYPE->gch.marked, LJ_GC_WHITES	// iswhite(val)
     |  jz <3
     |  jmp <9
+#if defined(STARVEJIT) && LJ_GC64
+    |->vm_tsets_h0:  // hmask == 0 in BC_TSETS_Z: check if shaped table (sj_freetop_ofs < 0).
+    |  settp ITYPE, STR:RC, LJ_TSTR
+    |  cmp dword TAB:RB->sj_freetop_ofs, 0
+    |  jge >1				// Plain empty table -> __newindex / newkey!
+    |  mov r8, TAB:RB->node		// r8 = SJShape *sh
+    |  mov TMPR, [r8+(int)offsetof(SJShape, slot_hash)]
+    |  test TMPR, TMPR
+    |  jz >1
+    |  mov ITYPEd, STR:RC->sid
+    |  movzx r9d, byte [r8+(int)offsetof(SJShape, hash_mask)]
+    |  and ITYPEd, r9d
+    |  mov r8, [r8+(int)offsetof(SJShape, keys)]
+    |7:
+    |  movzx r9d, byte [TMPR+ITYPE]
+    |  test r9d, r9d
+    |  jz >1
+    |  cmp [r8+r9*8-8], STR:RC
+    |  jne >5
+    |  mov byte TAB:RB->nomm, 0
+    |  mov TMPR, TAB:RB->array
+    |  lea TMPR, [TMPR+r9*8-8]		// TMPR = &slots[slot]
+    |  cmp aword [TMPR], LJ_TNIL
+    |  je <4				// Nil tombstone -> check __newindex!
+    |  jmp <2				// Non-nil existing slot -> write + barrier!
+    |5:
+    |  add ITYPEd, 1
+    |  mov r9, TAB:RB->node
+    |  movzx r9d, byte [r9+(int)offsetof(SJShape, hash_mask)]
+    |  and ITYPEd, r9d
+    |  jmp <7
+    |1:  // Key missing in hmask==0 / shaped table: check __newindex then lj_tab_newkey.
+    |  settp ITYPE, STR:RC, LJ_TSTR
+    |  mov byte TAB:RB->nomm, 0
+    |  mov TAB:TMPR, TAB:RB->metatable
+    |  test TAB:TMPR, TAB:TMPR
+    |  jz >6
+    |  test byte TAB:TMPR->nomm, 1<<MM_newindex
+    |  jz ->vmeta_tsets
+    |6:
+    |  mov TMP1, ITYPE
+    |  mov L:CARG1, SAVE_L
+    |  mov L:CARG1->base, BASE
+    |  lea CARG3, TMP1
+    |  mov CARG2, TAB:RB
+    |  mov SAVE_PC, PC
+    |  call extern lj_tab_newkey
+    |  mov L:CARG1, SAVE_L
+    |  mov BASE, L:CARG1->base
+    |  mov TMPR, rax
+    |  movzx RAd, PC_RA
+    |  jmp <2
+#endif
     break;
   case BC_TSETB:
     |  ins_ABC	// RA = src, RB = table, RC = byte literal
@@ -7349,6 +7765,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |
     |5:  // Traverse hash part.
     |  sub RCd, TMPRd
+#if defined(STARVEJIT) && LJ_GC64
+    |  cmp dword TAB:RB->sj_freetop_ofs, 0
+    |  jl >8
+#endif
     |6:
     |  cmp RCd, TAB:RB->hmask; ja <3	// End of iteration? Branch to ITERL+1.
     |  imul ITYPEd, RCd, #NODE
@@ -7366,6 +7786,26 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |7:  // Skip holes in hash part.
     |  add RCd, 1
     |  jmp <6
+#if defined(STARVEJIT) && LJ_GC64
+    |8:  // Traverse shaped table slots[0..sh->nkeys-1].
+    |  mov r8, TAB:RB->node		// r8 = SJShape *sh
+    |  movzx TMPRd, byte [r8+(int)offsetof(SJShape, nkeys)]
+    |9:
+    |  cmp RCd, TMPRd; jae <3		// End of iteration -> ITERL+1
+    |  cmp aword [ITYPE+RC*8], LJ_TNIL; je >5
+    |  mov TMPR, [ITYPE+RC*8]
+    |  mov [BASE+RA*8+8], TMPR
+    |  mov r9, [r8+(int)offsetof(SJShape, keys)]
+    |  mov r9, [r9+RC*8]
+    |  settp r9, LJ_TSTR
+    |  mov [BASE+RA*8], r9
+    |  add RCd, 1
+    |  mov [BASE+RA*8-8], RCd
+    |  jmp <2
+    |5:
+    |  add RCd, 1
+    |  jmp <9
+#endif
     break;
 
   case BC_ISNEXT:

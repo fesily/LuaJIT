@@ -303,6 +303,7 @@ static void close_state(lua_State *L)
     g->allocf(g->allocd, g->sj_tnew_fb, SJ_TNEW_FB_SLOTS * sizeof(SJTNewFB), 0);
     g->sj_tnew_fb = NULL;
   }
+  sj_shape_freeall(g);
 #endif
 #ifdef STARVEJIT
   sj_direct_free(g);
@@ -392,6 +393,10 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
     else
       g->sj_tnew_presize = 0;
     g->sj_tnew_presize_locked = (env && env[0] == '0' && env[1] == '\0') ? 1 : 0;
+    {
+      const char *nsenv = getenv("STARVEJIT_NO_SHAPE");
+      g->sj_no_shape = (nsenv && nsenv[0] == '1' && nsenv[1] == '\0') ? 1 : 0;
+    }
     g->sj_tnew_tpl_disabled = (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
   }
 #endif
