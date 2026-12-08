@@ -127,6 +127,7 @@ typedef struct GG_State {
   uint32_t sj_slab_res_avail;      /* Free 64 KB blocks currently in reserve. */
   uint32_t sj_slab_res_total;      /* Total 64 KB blocks across superblocks. */
   uint32_t sj_slab_res_enabled;    /* 1 for default luaL_newstate / explicit reserve. */
+  uint32_t sj_slab_res_target_blks;/* R34A: target pre-faulted 64 KB blocks (default 512 = 32 MB). */
   SJSlabSuper *sj_slab_res_supers; /* mmap superblocks to munmap on lua_close. */
 #endif
 #endif

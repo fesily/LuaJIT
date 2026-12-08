@@ -4070,6 +4070,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |  cmp rdx, [DISPATCH+DISPATCH_GL(gcroot[GCROOT_MMNAME+MM_mode])]
+  |  jne >6
+  |  and byte TAB:rcx->sj_fb_voted, (uint8_t)(~SJ_TAB_NO_WEAK_MT)
   |6:
   |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
   |  jnz >3
@@ -4125,6 +4128,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >7
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
+  |  cmp rdx, [DISPATCH+DISPATCH_GL(gcroot[GCROOT_MMNAME+MM_mode])]
+  |  jne >7
+  |  and byte TAB:rcx->sj_fb_voted, (uint8_t)(~SJ_TAB_NO_WEAK_MT)
   |7:
   |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
   |  jnz >4
@@ -4678,6 +4684,185 @@ static void build_subroutines(BuildCtx *ctx)
   |  ret
   |9:
   |  pop r11; pop r10; pop r9; pop r8
+  |  xor eax, eax
+  |  ret
+  |
+  |// R34A-Track2B: Register-preserving slab allocator for IRCALL_sj_func_newL_imm (nuv <= 2).
+  |// Input: rcx = GCfuncL *parent, rdx = GCproto *pt (pt->sizeuv <= 2), DISPATCH.
+  |// Output: rax = GCfunc *fn (or NULL -> clean side-exit to interpreter).
+  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL 16 XMMs!
+  |->vm_fnew_imm_fast:
+  |  endbr
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >8
+  |  push r8
+  |  push r9
+  |  push r10
+  |  push r11
+  |  mov r8, rdx			// r8 = GCproto *pt
+  |  mov r9, rcx			// r9 = GCfuncL *parent
+  |  movzx ecx, byte PROTO:r8->sizeuv
+  |  xor r10d, r10d			// r10 = uv0
+  |  xor r11d, r11d			// r11 = uv1
+  |  test ecx, ecx
+  |  jz >5
+  |  // ---- Resolve uv0 ----
+  |  mov rdx, PROTO:r8->uv
+  |  movzx edx, word [rdx]
+  |  test edx, PROTO_UV_LOCAL
+  |  jnz >1
+  |  mov r10, [r9+rdx*8+(int)offsetof(GCfuncL, uvptr)]
+  |  jmp >2
+  |1:
+  |  lea rcx, [DISPATCH+DISPATCH_GL(sj_slab.bins)+128]	// bins[4] = 48B (GCupval)
+  |  mov rax, [rcx]
+  |  test rax, rax
+  |  jz >3
+  |  mov r10, [rax]
+  |  mov [rcx], r10
+  |  sub dword [rcx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  slab_pf r10
+  |  jmp >4
+  |3:
+  |  mov rax, [rcx+(int)offsetof(SJSlabBin, bump)]
+  |  lea r10, [rax+48]
+  |  cmp r10, [rcx+(int)offsetof(SJSlabBin, bump_end)]
+  |  ja >9
+  |  mov [rcx+(int)offsetof(SJSlabBin, bump)], r10
+  |4:
+  |  add qword [DISPATCH+DISPATCH_GL(gc.total)], 48
+  |  mov rcx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov UPVAL:rax->nextgc, rcx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx ecx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and ecx, LJ_GC_WHITES
+  |  mov UPVAL:rax->marked, cl
+  |  mov byte UPVAL:rax->gct, ~LJ_TUPVAL
+  |  mov byte UPVAL:rax->closed, 1
+  |  mov ecx, edx
+  |  shr ecx, 14
+  |  and ecx, 1
+  |  mov byte UPVAL:rax->immutable, cl
+  |  mov qword UPVAL:rax->tv, -1
+  |  lea rcx, UPVAL:rax->tv
+  |  mov UPVAL:rax->v, rcx
+  |  shl edx, 24
+  |  mov ecx, dword LFUNC:r9->pc
+  |  xor edx, ecx
+  |  mov dword UPVAL:rax->dhash, edx
+  |  mov r10, rax
+  |2:
+  |  cmp byte PROTO:r8->sizeuv, 2
+  |  jb >5
+  |  // ---- Resolve uv1 ----
+  |  mov rdx, PROTO:r8->uv
+  |  movzx edx, word [rdx+2]
+  |  test edx, PROTO_UV_LOCAL
+  |  jnz >1
+  |  mov r11, [r9+rdx*8+(int)offsetof(GCfuncL, uvptr)]
+  |  jmp >5
+  |1:
+  |  lea rcx, [DISPATCH+DISPATCH_GL(sj_slab.bins)+128]	// bins[4] = 48B (GCupval)
+  |  mov rax, [rcx]
+  |  test rax, rax
+  |  jz >3
+  |  mov r11, [rax]
+  |  mov [rcx], r11
+  |  sub dword [rcx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  slab_pf r11
+  |  jmp >4
+  |3:
+  |  mov rax, [rcx+(int)offsetof(SJSlabBin, bump)]
+  |  lea r11, [rax+48]
+  |  cmp r11, [rcx+(int)offsetof(SJSlabBin, bump_end)]
+  |  ja >9
+  |  mov [rcx+(int)offsetof(SJSlabBin, bump)], r11
+  |4:
+  |  add qword [DISPATCH+DISPATCH_GL(gc.total)], 48
+  |  mov rcx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov UPVAL:rax->nextgc, rcx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx ecx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and ecx, LJ_GC_WHITES
+  |  mov UPVAL:rax->marked, cl
+  |  mov byte UPVAL:rax->gct, ~LJ_TUPVAL
+  |  mov byte UPVAL:rax->closed, 1
+  |  mov ecx, edx
+  |  shr ecx, 14
+  |  and ecx, 1
+  |  mov byte UPVAL:rax->immutable, cl
+  |  mov qword UPVAL:rax->tv, -1
+  |  lea rcx, UPVAL:rax->tv
+  |  mov UPVAL:rax->v, rcx
+  |  shl edx, 24
+  |  mov ecx, dword LFUNC:r9->pc
+  |  xor edx, ecx
+  |  mov dword UPVAL:rax->dhash, edx
+  |  mov r11, rax
+  |5:
+  |  // ---- Allocate GCfuncL from bins[nuv+3] (40/48/56B) ----
+  |  movzx edx, byte PROTO:r8->sizeuv
+  |  lea ecx, [rdx+3]
+  |  shl ecx, 5
+  |  lea rcx, [DISPATCH+rcx+DISPATCH_GL(sj_slab.bins)]
+  |  lea edx, [rdx*8+40]		// edx = slot_sz (40, 48, or 56)
+  |  mov rax, [rcx]
+  |  test rax, rax
+  |  jz >1
+  |  mov rdx, [rax]
+  |  mov [rcx], rdx
+  |  sub dword [rcx+(int)offsetof(SJSlabBin, free_cnt)], 1
+  |  slab_pf rdx
+  |  movzx edx, byte PROTO:r8->sizeuv
+  |  lea edx, [rdx*8+40]
+  |  jmp >2
+  |1:
+  |  mov rax, [rcx+(int)offsetof(SJSlabBin, bump)]
+  |  add rdx, rax
+  |  cmp rdx, [rcx+(int)offsetof(SJSlabBin, bump_end)]
+  |  ja >9
+  |  mov [rcx+(int)offsetof(SJSlabBin, bump)], rdx
+  |  sub rdx, rax
+  |2:
+  |  add [DISPATCH+DISPATCH_GL(gc.total)], rdx
+  |  mov rcx, [DISPATCH+DISPATCH_GL(gc.root)]
+  |  mov LFUNC:rax->nextgc, rcx
+  |  mov [DISPATCH+DISPATCH_GL(gc.root)], rax
+  |  add dword [DISPATCH+DISPATCH_GL(gcgen.young_objs)], 1
+  |  movzx ecx, byte [DISPATCH+DISPATCH_GL(gc.currentwhite)]
+  |  and ecx, LJ_GC_WHITES
+  |  mov LFUNC:rax->marked, cl
+  |  mov byte LFUNC:rax->gct, ~LJ_TFUNC
+  |  mov byte LFUNC:rax->ffid, FF_LUA
+  |  movzx ecx, byte PROTO:r8->sizeuv
+  |  mov LFUNC:rax->nupvalues, cl
+  |  mov dword [rax+(int)offsetof(GCfuncL, sj_tnew_slot)], 0
+  |  lea rdx, [r8+(int)sizeof(GCproto)]
+  |  mov LFUNC:rax->pc, rdx
+  |  mov rdx, LFUNC:r9->env
+  |  mov LFUNC:rax->env, rdx
+  |  test ecx, ecx
+  |  jz >6
+  |  mov [rax+(int)offsetof(GCfuncL, uvptr)], r10
+  |  cmp ecx, 2
+  |  jb >6
+  |  mov [rax+(int)offsetof(GCfuncL, uvptr)+8], r11
+  |6:
+  |  movzx edx, byte PROTO:r8->flags
+  |  mov ecx, edx
+  |  and ecx, 0xe0
+  |  cmp ecx, 0xe0
+  |  je >7
+  |  add edx, PROTO_CLCOUNT
+  |  mov byte PROTO:r8->flags, dl
+  |7:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |9:
+  |  pop r11; pop r10; pop r9; pop r8
+  |8:
   |  xor eax, eax
   |  ret
   |
@@ -5376,16 +5561,18 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop rax
   |  ret
   |
-  |// R33A-SJShape: Register-preserving shaped table string lookup for Tier-2 IR_HREF.
-  |// Input: rcx = GCtab *t (shaped), rdx = GCstr *k.
+  |// R33A-SJShape / R34A: Register-preserving shaped table string lookup for Tier-2 IR_HREF.
+  |// Input: rcx = GCtab *t (shaped), rdx = GCstr *k (raw OR tagged LJ_TSTR|GCstr*!).
   |// Output: rcx = &slots[slot] (ZF=0) if found, or rcx = 0 (ZF=1) if absent.
   |// Clobbers ONLY rcx and FLAGS. Preserves ALL other GPRs & ALL 16 XMMs!
   |->vm_href_str_shape_fast:
   |  endbr
   |  push rax
+  |  push rdx
   |  push r8
   |  push r9
   |  push r10
+  |  cleartp STR:rdx
   |  mov r8, TAB:rcx->node		// SJShape *sh
   |  movzx r9d, byte [r8+(int)offsetof(SJShape, hash_mask)]
   |  test r9d, r9d
@@ -5412,6 +5599,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop r10
   |  pop r9
   |  pop r8
+  |  pop rdx
   |  pop rax
   |  ret
   |6:
@@ -5419,6 +5607,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  pop r10
   |  pop r9
   |  pop r8
+  |  pop rdx
   |  pop rax
   |  ret
 #endif
@@ -6704,6 +6893,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |7:
     |  test RDd, 0x7ff
     |  jnz >8
+    |  cmp TMPRd, 4
+    |  ja >9
+    |  cmp byte [DISPATCH+DISPATCH_GL(sj_no_shape)], 0
+    |  jne >9
+    |  cmp byte [DISPATCH+DISPATCH_GL(sj_tnew_presize)], 0
+    |  jne >4				// R34A: route record literal BC_TNEW(0,1..4) through SJTNewFB!
+    |9:
     |  cmp TMPRd, SJ_TAB_COLO_HASH_MAX
     |  ja >8
     |  // Pure colocated hash hbits 1..6: nsz = 24<<hbits, cls from packed table

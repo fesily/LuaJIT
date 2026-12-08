@@ -2075,6 +2075,16 @@ static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
             }
           }
 #endif
+        } else if (ir->o == IR_LT && ir->op1 >= REF_FIRST && irref_isk(ir->op2)) {
+#if defined(STARVEJIT) && LJ_GC64
+          IRIns *irl = &P->ir[ir->op1];
+          if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_FREETOP &&
+              P->ir[ir->op2].i == 0 && !sj_tab_is_shaped(t)) {
+            hmask_diff = 1;
+            if (J->cur.nsnap == 1)
+              key_match = 1;  /* Parent guarded shaped (freetop<0); child is hash. */
+          }
+#endif
         } else if (ir->o == IR_HREFK && irref_isk(ir->op2)) {
           IRIns *irk = &P->ir[ir->op2];
           if (irk->o == IR_KSLOT && irref_isk(irk->op1)) {
@@ -2296,8 +2306,8 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
           kslot = lj_ir_kslot(J, key, (IRRef)slot);
           return emitir(IRT(IR_HREFK, IRT_PGC), arr, kslot);
         }
-        if (slot < 4) {
-          /* Polymorphic shaped slot 0..3: emit shape-independent inline_keys[slot] == ks
+        if (slot < 8) {
+          /* Polymorphic shaped slot 0..7: emit shape-independent inline_keys[slot] == ks
           ** unless parent ALREADY failed an inline_keys check (meaning slot differs across shapes!). */
           int same_slot_ok = 1;
           if (J->parent) {
@@ -2632,9 +2642,9 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	    /* Polymorphic rawget(t, pkey): use shape-independent inline_keys[0..3]
 	    ** when t is shaped (e.g. `_` at slot 0 across ALL prop-proxy classes!),
 	    ** else polymorphic IR_HREF(t, pkey). */
-	    if (sj_tab_is_shaped(t)) {
+	    if (sj_tab_is_shaped(t) && !sj_is_hetero_hrefk(J, t, pkey, 0)) {
 	      int32_t pslot = sj_shape_find_slot(sj_tab_shape(t), pkey);
-	      if (pslot >= 0 && pslot < 4)
+	      if (pslot >= 0 && pslot < 8)
 	        p_href = sj_rec_shape_inline_hrefk(J, ix->tab, pkey,
 	                                           lj_ir_kstr(J, pkey), (uint32_t)pslot);
 	      else
@@ -2690,9 +2700,10 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	      /* ok == 2: __index property hit -> return p[1] directly! */
 	      RecordIndex p1ix;
 	      TRef khref, p_tr, p_mt, res;
-	      if (sj_tab_is_shaped(ptab) && tref_isk(ix->key)) {
+	      if (sj_tab_is_shaped(ptab) && tref_isk(ix->key) &&
+	          !sj_is_hetero_hrefk(J, ptab, ks, 0)) {
 	        int32_t kslot_i = sj_shape_find_slot(sj_tab_shape(ptab), ks);
-	        if (kslot_i >= 0 && kslot_i < 4)
+	        if (kslot_i >= 0 && kslot_i < 8)
 	          khref = sj_rec_shape_inline_hrefk(J, ptab_tr, ks, ix->key, (uint32_t)kslot_i);
 	        else
 	          khref = emitir(IRT(IR_HREF, IRT_PGC), ptab_tr, ix->key);
@@ -3673,9 +3684,11 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
   TRef tr;
   if (asize == 0x7ff) asize = 0x801;
 #if defined(STARVEJIT) && LJ_GC64
-  if (ah == 0 && J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb) {
+  if ((ah == 0 || (!J2G(J)->sj_no_shape && asize == 0 && hbits >= 1u && hbits <= 4u)) &&
+      J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb) {
+    uint32_t orig_hbits = hbits;
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
-    int is_poly_fn = (J->pt->flags >= PROTO_CLC_POLY) &&
+    int is_poly_fn = (ah == 0) && (J->pt->flags >= PROTO_CLC_POLY) &&
                      (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
     if (is_poly_fn || (hbits & 0x80000000u)) {
       /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184) OR
@@ -3688,6 +3701,7 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
       /* Proto-table template cloning: emit IR_TDUP directly, do NOT register in rbchash. */
       return emitir(IRTG(IR_TDUP, IRT_TAB), lj_ir_ktab(J, tpl), 0);
     }
+    if (hbits < orig_hbits) hbits = orig_hbits;
   }
 #endif
   tr = emitir(IRTG(IR_TNEW, IRT_TAB), asize, hbits);
@@ -4779,8 +4793,8 @@ void lj_record_setup(jit_State *J)
         lj_trace_err(J, LJ_TRERR_BLACKL);
       }
     }
-    if (T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +
-				    J->param[JIT_P_tryside]) {
+    if (T->snap[J->exitno].count >=
+        sj_eff_hotexit(J, T, J->exitno) + J->param[JIT_P_tryside]) {
 #else
     if ((traceref(J, J->cur.root)->nchild >= J->param[JIT_P_maxside] ||
 	 T->snap[J->exitno].count >= J->param[JIT_P_hotexit] +

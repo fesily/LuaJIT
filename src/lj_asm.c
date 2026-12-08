@@ -1169,6 +1169,7 @@ static void asm_snew(ASMState *as, IRIns *ir)
 static void asm_tnew_stub(ASMState *as, IRIns *ir);
 static void asm_tdup_stub(ASMState *as, IRIns *ir);
 static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref);
+static void asm_fnew_imm_stub(ASMState *as, IRIns *ir, GCproto *pt, IRRef fnref);
 static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef posref, IRRef lenref);
 static void asm_tab_isempty_stub(ASMState *as, IRIns *ir, IRRef tabref);
 static void asm_vm_next_stub(ASMState *as, IRIns *ir, IRRef tabref, IRRef idxref);
@@ -1518,6 +1519,14 @@ static void asm_call(ASMState *as, IRIns *ir)
       irref_isk(args[2])) {
     asm_tnew_fb_stub(as, ir, args[1], args[2]);
     return;
+  }
+  if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm &&
+      irref_isk(args[1])) {
+    GCproto *pt = gco2pt(ir_kgc(IR(args[1])));
+    if (pt->sizeuv <= 2u) {
+      asm_fnew_imm_stub(as, ir, pt, args[2]);
+      return;
+    }
   }
   if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift) {
     asm_tab_remove_shift_stub(as, ir, args[0], args[1], args[2]);

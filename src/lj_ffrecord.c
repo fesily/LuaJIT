@@ -1668,10 +1668,18 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
       GCtab *tab = tabV(&rd->argv[0]);
       GCtab *mtab = tabV(&rd->argv[1]);
       int fresh_empty = 0;
+      uint32_t need_mt_flags = SJ_TAB_EVER_MT;
       if (!(mtab->sj_fb_voted & SJ_TAB_EVER_MT))
         sj_tab_mark_ever_mt(J2G(J), mtab);
       if (!J2G(J)->sj_no_shape) {
-        if (!(mtab->nomm & (1u << MM_mode))) {
+        if ((mtab->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_NO_WEAK_MT)) ==
+            (SJ_TAB_EVER_MT | SJ_TAB_NO_WEAK_MT)) {
+          /* R34A: Fold sticky SJ_TAB_NO_WEAK_MT into existing IRFL_TAB_SJFLAGS check
+          ** (0 extra IR, immune to function Comp:Method() zeroing mtab->nomm!). */
+          if (sj_tab_is_shaped(tab) ||
+              (IR(tref_ref(tr))->o != IR_TNEW && IR(tref_ref(tr))->o != IR_TDUP))
+            need_mt_flags |= SJ_TAB_NO_WEAK_MT;
+        } else {
           cTValue *mmode = lj_tab_getstr(mtab, mmname_str(J2G(J), MM_mode));
           if (mmode && !tvisnil(mmode)) {
             if (sj_tab_is_shaped(tab))
@@ -1683,23 +1691,21 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
               TRef hm = emitir(IRTI(IR_FLOAD), tr, IRFL_TAB_HMASK);
               emitir(IRTGI(IR_NE), hm, lj_ir_kint(J, 0));
             }
-          } else {
+          } else if (sj_tab_is_shaped(tab) ||
+                     (IR(tref_ref(tr))->o != IR_TNEW && IR(tref_ref(tr))->o != IR_TDUP)) {
             mtab->nomm |= (uint8_t)(1u << MM_mode);
+            TRef mnm = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_NOMM);
+            TRef mbit2 = emitir(IRTI(IR_BAND), mnm,
+                                lj_ir_kint(J, (int32_t)(1u << MM_mode)));
+            emitir(IRTGI(IR_NE), mbit2, lj_ir_kint(J, 0));
           }
         }
-        if ((mtab->nomm & (1u << MM_mode)) &&
-            (sj_tab_is_shaped(tab) ||
-             (IR(tref_ref(tr))->o != IR_TNEW && IR(tref_ref(tr))->o != IR_TDUP))) {
-          TRef mnm = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_NOMM);
-          TRef mbit2 = emitir(IRTI(IR_BAND), mnm,
-                              lj_ir_kint(J, (int32_t)(1u << MM_mode)));
-          emitir(IRTGI(IR_NE), mbit2, lj_ir_kint(J, 0));
-        }
       }
-      if (!tref_isk(mt) && (mtab->sj_fb_voted & SJ_TAB_EVER_MT)) {
+      if ((mtab->sj_fb_voted & need_mt_flags) == need_mt_flags &&
+          (!tref_isk(mt) || (need_mt_flags & SJ_TAB_NO_WEAK_MT))) {
         TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_SJFLAGS);
-        TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
-        emitir(IRTGI(IR_NE), mbit, lj_ir_kint(J, 0));
+        TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)need_mt_flags));
+        emitir(IRTGI(IR_EQ), mbit, lj_ir_kint(J, (int32_t)need_mt_flags));
       }
       if (!tref_isk(tr)) {
         IRRef tref = tref_ref(tr);

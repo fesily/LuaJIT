@@ -588,6 +588,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 64);
 **                                       g->sj_mt2_index_epoch = 1.
 */
 #define SJ_TAB_OOP_MT		0x01u	/* Valid ONLY when SJ_TAB_EVER_MT is set (mt has SELFIDX/PROP_PROXY). */
+#define SJ_TAB_NO_WEAK_MT	0x02u	/* Valid ONLY when SJ_TAB_EVER_MT is set (mt has no __mode key). */
 #define SJ_TAB_IS_MT2		0x08u
 #define SJ_TAB_EVER_MT		0x40u
 #define SJ_TAB_NOMETA_INDEX	0x80u
@@ -638,7 +639,7 @@ typedef struct SJShapeTrans {
 
 typedef struct SJShape {
   Node nilnode;			/* MUST be at offset 0: {val=nil, key=nil, next=NULL}! */
-  GCstr *inline_keys[4];	/* Inline keys[0..3] (NULL if slot >= nkeys) for O(1) poly JIT guard! */
+  GCstr *inline_keys[8];	/* Inline keys[0..7] (NULL if slot >= nkeys) for O(1) poly JIT guard! */
   uint32_t str_bloom;		/* 32-bit bloom of keys[0..nkeys-1]. */
   uint16_t id;			/* Shape ID (1 = empty root, 2..SJ_SHAPE_MAX_SHAPES-1). */
   uint16_t parent_id;		/* Parent shape ID (0 for root). */
@@ -891,12 +892,14 @@ typedef struct SJTNewFB {
   uint8_t tpl_state;	/* 0=idle, 1=probing1, 2=probing2, 3=ready, 4=disabled. */
   uint8_t alloc_cnt;	/* Saturating allocation counter for template learning. */
   uint8_t h_lvl_votes[SJ_TNEW_FB_MAX_HBITS]; /* Distinct-table votes per hbits level (1..6). */
-  uint16_t shape_id;	/* R33A: learned terminal SJShape ID (0=none, 0xffff=disabled). */
+#define SJ_FB_SHAPE_FROZEN	0x01u	/* R34A: shape_id frozen at LCP (longest common prefix). */
+  uint16_t shape_id;	/* R33A: learned LCP/terminal SJShape ID (0=none, 0xffff=disabled). */
   uint8_t shape_cap_cls;/* R33A: learned colocated shape cap_cls (0..10). */
   uint8_t shape_votes;	/* R33A: stability counter for shape_cap_cls / shape_id. */
-  uint8_t shape_diverge;/* R33A: distinct tables that diverged from shape_id chain. */
+  uint8_t shape_diverge;/* R33A: distinct tables that unshaped/non-string (disable >= 2). */
   uint8_t shape_cap_votes;/* R33A: quorum counter for post-convergence cap growth. */
-  uint16_t shape_pad2_;
+  uint8_t shape_flags;	/* R34A: SJ_FB_SHAPE_* flags (bit 0 = FROZEN at LCP). */
+  uint8_t shape_max_nkeys;/* R34A: max observed shaped nkeys for cap tracking. */
 } SJTNewFB;
 LJ_STATIC_ASSERT(sizeof(SJTNewFB) == 32);
 #endif

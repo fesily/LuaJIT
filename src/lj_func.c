@@ -206,6 +206,10 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
 */
 GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
 {
+#if LJ_GC64
+  LJ_STATIC_ASSERT(sizeLfunc(0) == 40 && sizeLfunc(1) == 48 &&
+		   sizeLfunc(2) == 56 && sizeof(GCupval) == 48);
+#endif
   GCfunc *fn = func_newL(L, pt, tabref(parent->env));
   GCRef *puv = parent->uvptr;
   MSize i, nuv = pt->sizeuv;

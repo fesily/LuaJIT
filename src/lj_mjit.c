@@ -616,7 +616,8 @@ static void mjit_h_tnew(lua_State *L, TValue *base, uint32_t ra,
   GCtab *t;
   mjit_sync(L, base, pc_next);
   lj_gc_check_fixtop(L);
-  if (d == 0) {
+  if (d == 0 || (!G(L)->sj_no_shape && G(L)->sj_tnew_presize &&
+                 (d & 0x7ffu) == 0u && (d >> 11) >= 1u && (d >> 11) <= 4u)) {
     t = lj_tab_new_fb(L, pc_next);
   } else {
     uint32_t a = d & 0x7ffu;
@@ -1552,9 +1553,11 @@ static int mjit_try_ff_fast(lua_State *L, TValue *base, GCfunc *fn, TValue *args
         GCtab *nmt = tabV(&args[1]);
 #if LJ_GC64
         if (sj_tab_is_shaped(nmt)) return 0;
-        if (sj_tab_is_shaped(t) && !(nmt->nomm & (1u << MM_mode))) return 0;
-#endif
         sj_tab_mark_ever_mt(g, nmt);
+        if (sj_tab_is_shaped(t) && !(nmt->sj_fb_voted & SJ_TAB_NO_WEAK_MT)) return 0;
+#else
+        sj_tab_mark_ever_mt(g, nmt);
+#endif
         setgcref(t->metatable, obj2gco(nmt));
         sj_tab_clear_nometa_index(t);
         sj_tab_mark_oop_inst(g, t, nmt);
@@ -1867,6 +1870,7 @@ enum {
 #define OFS_SHAPE_HMASK	((int32_t)offsetof(SJShape, hash_mask))
 #define OFS_SHAPE_KEYS	((int32_t)offsetof(SJShape, keys))
 #define OFS_SHAPE_SLOTHASH ((int32_t)offsetof(SJShape, slot_hash))
+#define OFS_SHAPE_INLINE0 ((int32_t)offsetof(SJShape, inline_keys))
 
 #define OFS_FB_TAG	((int32_t)offsetof(SJTNewFB, tag))
 #define OFS_FB_TPL_ID	((int32_t)offsetof(SJTNewFB, tpl_id))
@@ -1971,6 +1975,8 @@ LJ_STATIC_ASSERT(sizeof(SJSlabBin) == 32);
   (GG_DISP2G + (int32_t)offsetof(global_State, gcroot[GCROOT_MMNAME + MM_metatable]))
 #define OFS_DISP_MM_CALL \
   (GG_DISP2G + (int32_t)offsetof(global_State, gcroot[GCROOT_MMNAME + MM_call]))
+#define OFS_DISP_MM_MODE \
+  (GG_DISP2G + (int32_t)offsetof(global_State, gcroot[GCROOT_MMNAME + MM_mode]))
 #define OFS_DISP_TNEW_PRESIZE \
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_tnew_presize))
 #define OFS_DISP_TNEW_TPL_DIS \
@@ -2288,6 +2294,11 @@ static void e_or8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
   m_rex(c, 0, 0, 0, base); m_u8(c, 0x80); m_modrm_disp(c, 1, base, disp); m_u8(c, imm);
 }
 
+static void e_and8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
+{
+  m_rex(c, 0, 0, 0, base); m_u8(c, 0x80); m_modrm_disp(c, 4, base, disp); m_u8(c, imm);
+}
+
 static void e_lea(MjitCtx *c, int dst, int base, int32_t disp)
 {
   m_rex(c, 1, dst, 0, base); m_u8(c, 0x8d); m_modrm_disp(c, dst, base, disp);
@@ -2602,6 +2613,12 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_EVER_MT);
     j_no_emt = e_jcc_rel32(c, CC_E);
     e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_MT);
+    e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_MM_MODE);
+    {
+      uint32_t j_not_mode = e_jcc_rel32(c, CC_NE);
+      e_and8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)~SJ_TAB_NO_WEAK_MT);
+      e_patch_here(c, j_not_mode);
+    }
     e_patch_here(c, j_no_emt);
   }
   e_patch_here(c, j_nomt);
@@ -3372,7 +3389,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
   {
     uint32_t j_to_body, j_notab, j_bloom0, j_found, j_miss, j_tomb, j_noblack;
     uint32_t j_tsic_to_notab, j_tsic_to_found, j_tsic_to_miss, j_tsic_to_tomb;
-    uint32_t j_ts_sh, j_pp_t_sh, j_pp_pt_sh;
+    uint32_t j_ts_sh, j_pp_t_sh, j_pp_pt_sh, j_sh_pr_slow;
     uint32_t j_black_ins, j_nomt, j_nonimm, j_noprop;
     uint32_t j_pp_s1, j_pp_s2, j_pp_s3;
     uint32_t j_pp_gotpt, j_pp_nopt, j_pp_pt_notab, j_pp_pt_mt, j_pp_pt_bl;
@@ -3395,7 +3412,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     {
       uint32_t j_nt, j_m1, j_m2, j_m3, j_m4, j_m5, j_ic_tomb, j_ic_blk;
       uint32_t j_p_bl0, j_p_found, j_p_miss;
-      uint32_t j_sh_ic_blk, j_sh_tb1, j_sh_tb2, j_sh_pr_slow, j_shm1;
+      uint32_t j_sh_ic_blk, j_sh_tb1, j_sh_tb2, j_shm1;
 
       j_nt = e_check_tp_clear(c, X_RCX, X_R11, LJ_TTAB);
       e_check_prop_env_inval(c, X_RCX, X_RDX);
@@ -3490,6 +3507,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       /* Tombstone already matched in r10, needs black/prop-proxy handling in STUB_TSETS (skip re-hash!). */
       e_patch_here(c, j_m4);
       e_patch_here(c, j_m5);
+      e_patch_here(c, j_sh_tb2);
       e_push(c, R_KBASE);
       e_mov_ri32(c, X_RSI, 0);
       e_mov32_rm(c, X_RAX, X_RDX, OFS_STR_SID);
@@ -3580,19 +3598,21 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
         /* Non-nil shaped slot overwrite: O(1) share with j_tsic_to_found! */
         {
           uint32_t j_to_f = e_jmp_rel32(c);
+          e_patch_here(c, j_sh_tomb);
+          j_sh_pr_slow = e_jmp_rel32(c);		/* -> j_tsic_to_tomb (r10=&slots[slot], rsi=0!) */
           e_patch_here(c, j_sh_empty);
           e_patch_here(c, j_sh_miss);
-          e_patch_here(c, j_sh_tomb);
           e_mov_ri32(c, X_RSI, 0);
-          j_sh_pr_slow = e_jmp_rel32(c);
-          e_patch_here(c, j_p_found);
-          e_mov_rr(c, R_KBASE, X_R10);
-          e_sub_rr(c, R_KBASE, X_R11);
-          e_mov32_mr(c, X_R8, OFS_TIC_OFS, R_KBASE);
-          e_mov32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
-          e_mov32_mr(c, X_R8, OFS_TIC_HMASK, R_KBASE);
-          e_patch_here(c, j_to_f);
-          j_tsic_to_found = e_jmp_rel32(c);
+          { uint32_t j_to_m = e_jmp_rel32(c); e_patch_here(c, j_p_found);
+            e_mov_rr(c, R_KBASE, X_R10);
+            e_sub_rr(c, R_KBASE, X_R11);
+            e_mov32_mr(c, X_R8, OFS_TIC_OFS, R_KBASE);
+            e_mov32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
+            e_mov32_mr(c, X_R8, OFS_TIC_HMASK, R_KBASE);
+            e_patch_here(c, j_to_f);
+            j_tsic_to_found = e_jmp_rel32(c);
+            e_patch_here(c, j_to_m);
+          }
         }
       }
 
@@ -3602,10 +3622,8 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
 
       e_patch_here(c, j_nt);
       e_patch_here(c, j_sh_tb1);
-      e_patch_here(c, j_sh_tb2);
       e_push(c, R_KBASE);
       e_mov_ri32(c, X_RSI, 0);
-      e_patch_here(c, j_sh_pr_slow);
       j_tsic_to_notab = e_jmp_rel32(c);
     }
 
@@ -3677,6 +3695,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_mov_ri32(c, X_R10, 0);			/* r10 = NULL => new key insert */
     e_patch_here(c, j_tomb);
     e_patch_here(c, j_tsic_to_tomb);
+    e_patch_here(c, j_sh_pr_slow);
     /* If table is GC-black, delegate to C (handles key + val barriers safely). */
     e_test8_mi(c, X_RCX, OFS_TAB_MARKED, (uint8_t)LJ_GC_BLACK);
     j_black_ins = e_jcc_rel32(c, CC_NE);
@@ -3698,67 +3717,110 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_test_rr(c, X_R9, X_R9);
     j_pp_s3 = e_jcc_rel32(c, CC_E);
     /* Lookup ptab = rawget(t, pkey) (r9 = pkey, rcx = t, r8 = ic|0, preserve r10!). */
-    e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
-    j_pp_t_sh = e_jcc_rel32(c, CC_L);
-    e_mov_ri64(c, X_R11, (uint64_t)LJ_TSTR << 47);
-    e_or_rr(c, X_R11, X_R9);			/* r11 = tagged pkey */
-    /* R31A-P3d: Fast pkey ("_") IC check using unused ic->mt_hmask / ic->mt_node_ofs! */
     {
-      uint32_t j_pic_miss1, j_pic_miss2, j_pic_miss3, j_pic_hit, j_noic;
-      e_test_rr(c, X_R8, X_R8);
-      j_pic_miss1 = e_jcc_rel32(c, CC_E);
-      e_mov32_rm(c, R_KBASE, X_R8, OFS_TIC_MT_HMASK);
-      e_test32_rr(c, R_KBASE, R_KBASE);
-      j_pic_miss2 = e_jcc_rel32(c, CC_E);
-      e_cmp32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
-      j_pic_miss3 = e_jcc_rel32(c, CC_NE);
-      e_mov32_rm(c, R_KBASE, X_R8, OFS_TIC_MT_OFS);
-      e_add_rm(c, R_KBASE, X_RCX, OFS_TAB_NODE);
-      e_cmp_rm(c, X_R11, R_KBASE, OFS_NODE_KEY);
-      j_pic_hit = e_jcc_rel32(c, CC_E);
-      e_patch_here(c, j_pic_miss1);
-      e_patch_here(c, j_pic_miss2);
-      e_patch_here(c, j_pic_miss3);
-      /* Slow pkey hash probe on t. */
-      e_mov32_rm(c, X_R9, X_R9, OFS_STR_SID);
-      e_mov32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
-      e_and32_rr(c, R_KBASE, X_R9);
-      e_mul3_reg(c, R_KBASE);
-      e_shl_ri(c, R_KBASE, 3);
-      e_add_rm(c, R_KBASE, X_RCX, OFS_TAB_NODE);
+      uint32_t j_pp_sh_gotval = 0, j_pp_t_sh_m1 = 0, j_pp_t_sh_m2 = 0, j_pp_t_sh_big = 0;
+      e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
+      j_pp_t_sh = e_jcc_rel32(c, CC_L);
+      e_mov_ri64(c, X_R11, (uint64_t)LJ_TSTR << 47);
+      e_or_rr(c, X_R11, X_R9);			/* r11 = tagged pkey */
+      /* R31A-P3d: Fast pkey ("_") IC check using unused ic->mt_hmask / ic->mt_node_ofs! */
+      {
+        uint32_t j_pic_miss1, j_pic_miss2, j_pic_miss3, j_pic_hit, j_noic;
+        e_test_rr(c, X_R8, X_R8);
+        j_pic_miss1 = e_jcc_rel32(c, CC_E);
+        e_mov32_rm(c, R_KBASE, X_R8, OFS_TIC_MT_HMASK);
+        e_test32_rr(c, R_KBASE, R_KBASE);
+        j_pic_miss2 = e_jcc_rel32(c, CC_E);
+        e_cmp32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
+        j_pic_miss3 = e_jcc_rel32(c, CC_NE);
+        e_mov32_rm(c, R_KBASE, X_R8, OFS_TIC_MT_OFS);
+        e_add_rm(c, R_KBASE, X_RCX, OFS_TAB_NODE);
+        e_cmp_rm(c, X_R11, R_KBASE, OFS_NODE_KEY);
+        j_pic_hit = e_jcc_rel32(c, CC_E);
+        e_patch_here(c, j_pic_miss1);
+        e_patch_here(c, j_pic_miss2);
+        e_patch_here(c, j_pic_miss3);
+        /* Slow pkey hash probe on t. */
+        e_mov32_rm(c, X_R9, X_R9, OFS_STR_SID);
+        e_mov32_rm(c, R_KBASE, X_RCX, OFS_TAB_HMASK);
+        e_and32_rr(c, R_KBASE, X_R9);
+        e_mul3_reg(c, R_KBASE);
+        e_shl_ri(c, R_KBASE, 3);
+        e_add_rm(c, R_KBASE, X_RCX, OFS_TAB_NODE);
+        {
+          uint32_t lp = (uint32_t)c->len;
+          e_cmp_rm(c, X_R11, R_KBASE, OFS_NODE_KEY);
+          j_pp_gotpt = e_jcc_rel32(c, CC_E);
+          e_mov_rm(c, R_KBASE, R_KBASE, OFS_NODE_NEXT);
+          e_test_rr(c, R_KBASE, R_KBASE);
+          { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+        }
+        j_pp_nopt = e_jmp_rel32(c);
+        e_patch_here(c, j_pp_gotpt);
+        /* Populate pkey IC if ic != NULL. */
+        e_test_rr(c, X_R8, X_R8);
+        j_noic = e_jcc_rel32(c, CC_E);
+        e_mov_rm(c, X_R11, X_RCX, OFS_TAB_NODE);
+        e_mov_rr(c, X_R9, R_KBASE);
+        e_sub_rr(c, X_R9, X_R11);
+        e_mov32_mr(c, X_R8, OFS_TIC_MT_OFS, X_R9);
+        e_mov32_rm(c, X_R9, X_RCX, OFS_TAB_HMASK);
+        e_mov32_mr(c, X_R8, OFS_TIC_MT_HMASK, X_R9);
+        e_patch_here(c, j_noic);
+        e_patch_here(c, j_pic_hit);
+      }
+      e_mov_rm(c, R_KBASE, R_KBASE, OFS_NODE_VAL);
+      j_pp_sh_gotval = e_jmp_rel32(c);
+
+      /* R34A: Shaped table t -> O(1) inline_keys[0..7] lookup for pkey! */
+      e_patch_here(c, j_pp_t_sh);
+      e_mov_rm(c, R_KBASE, X_RCX, OFS_TAB_NODE);
+      e_movzx8_rm(c, X_R11, R_KBASE, OFS_SHAPE_HMASK);
+      e_test32_rr(c, X_R11, X_R11);
+      j_pp_t_sh_m1 = e_jcc_rel32(c, CC_E);
+      e_mov32_rm(c, X_R8, X_R9, OFS_STR_SID);
+      e_and32_rr(c, X_R8, X_R11);
       {
         uint32_t lp = (uint32_t)c->len;
-        e_cmp_rm(c, X_R11, R_KBASE, OFS_NODE_KEY);
-        j_pp_gotpt = e_jcc_rel32(c, CC_E);
-        e_mov_rm(c, R_KBASE, R_KBASE, OFS_NODE_NEXT);
-        e_test_rr(c, R_KBASE, R_KBASE);
-        { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+        uint32_t j_hit;
+        e_mov_rm(c, X_R11, R_KBASE, OFS_SHAPE_SLOTHASH);
+        e_movzx8_rm_sib(c, X_R11, X_R11, X_R8, 0, 0);
+        e_test32_rr(c, X_R11, X_R11);
+        j_pp_t_sh_m2 = e_jcc_rel32(c, CC_E);
+        e_sub32_ri(c, X_R11, 1);
+        e_cmp32_ri(c, X_R11, 8);
+        j_pp_t_sh_big = e_jcc_rel32(c, CC_AE);
+        e_cmp_rm_sib(c, X_R9, R_KBASE, X_R11, 3, OFS_SHAPE_INLINE0);
+        j_hit = e_jcc_rel32(c, CC_E);
+        e_add32_ri(c, X_R8, 1);
+        e_movzx8_rm(c, X_R11, R_KBASE, OFS_SHAPE_HMASK);
+        e_and32_rr(c, X_R8, X_R11);
+        { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp); }
+        e_patch_here(c, j_hit);
       }
-      j_pp_nopt = e_jmp_rel32(c);
-      e_patch_here(c, j_pp_gotpt);
-      /* Populate pkey IC if ic != NULL. */
-      e_test_rr(c, X_R8, X_R8);
-      j_noic = e_jcc_rel32(c, CC_E);
-      e_mov_rm(c, X_R11, X_RCX, OFS_TAB_NODE);
-      e_mov_rr(c, X_R9, R_KBASE);
-      e_sub_rr(c, X_R9, X_R11);
-      e_mov32_mr(c, X_R8, OFS_TIC_MT_OFS, X_R9);
-      e_mov32_rm(c, X_R9, X_RCX, OFS_TAB_HMASK);
-      e_mov32_mr(c, X_R8, OFS_TIC_MT_HMASK, X_R9);
-      e_patch_here(c, j_noic);
-      e_patch_here(c, j_pic_hit);
+      e_mov_rm(c, R_KBASE, X_RCX, OFS_TAB_ARRAY);
+      e_mov_rm_sib(c, R_KBASE, R_KBASE, X_R11, 3, 0);
+      e_patch_here(c, j_pp_sh_gotval);
+      /* Reuse j_pp_t_sh as combined slow-bail jump for shaped pkey miss/slot>=8! */
+      {
+        uint32_t j_ok = e_jmp_rel32(c);
+        e_patch_here(c, j_pp_t_sh_m1);
+        e_patch_here(c, j_pp_t_sh_m2);
+        e_patch_here(c, j_pp_t_sh_big);
+        j_pp_t_sh = e_jmp_rel32(c);
+        e_patch_here(c, j_ok);
+      }
     }
-    e_mov_rm(c, R_KBASE, R_KBASE, OFS_NODE_VAL);
     j_pp_pt_notab = e_check_tp_clear(c, R_KBASE, X_R11, LJ_TTAB);
     e_cmp64_mi32(c, R_KBASE, OFS_TAB_MT, 0);
     j_pp_pt_mt = e_jcc_rel32(c, CC_NE);
     e_mov32_rm(c, X_R11, R_KBASE, OFS_TAB_BLOOM);
     e_bt32_rr(c, X_R11, X_RAX);
     {
-      /* R31A-P3d: Inline ptab[key] probe on bloom bit hit (eliminates ~30% bloom-FP
-      ** C fallbacks to mjit_h_tsets during _ctor field initialization!). */
+      /* R31A-P3d + R34A: Inline ptab[key] probe (hash OR shaped) on bloom bit hit! */
       uint32_t j_pp_bl0 = e_jcc_rel32(c, CC_AE);	/* jnc => definitely no setter! */
       uint32_t j_pp_h0, j_pp_kfound, j_pp_notfound;
+      uint32_t j_pp_pt_sh_empty, j_pp_pt_sh_miss, j_pp_pt_sh_big, j_pp_pt_sh_setter;
       e_cmp32_mi(c, R_KBASE, OFS_TAB_FREETOP_OFS, 0);
       j_pp_pt_sh = e_jcc_rel32(c, CC_L);
       e_mov32_rm(c, X_R8, R_KBASE, OFS_TAB_HMASK);
@@ -3782,9 +3844,50 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       e_patch_here(c, j_pp_kfound);
       e_cmp64_mi32(c, X_R8, OFS_NODE_VAL, -1);	/* tombstone nil => no setter! */
       j_pp_pt_bl = e_jcc_rel32(c, CC_NE);	/* real setter exists => C slow path */
+      {
+        uint32_t j_pp_skip_sh = e_jmp_rel32(c);
+        e_patch_here(c, j_pp_pt_sh);
+        e_mov_rm(c, X_R9, R_KBASE, OFS_TAB_NODE);
+        e_movzx8_rm(c, X_R8, X_R9, OFS_SHAPE_HMASK);
+        e_test32_rr(c, X_R8, X_R8);
+        j_pp_pt_sh_empty = e_jcc_rel32(c, CC_E);
+        e_mov32_rr(c, X_R11, X_RAX);
+        e_and32_rr(c, X_R11, X_R8);
+        {
+          uint32_t lp = (uint32_t)c->len;
+          uint32_t j_hit;
+          e_mov_rm(c, X_R8, X_R9, OFS_SHAPE_SLOTHASH);
+          e_movzx8_rm_sib(c, X_R8, X_R8, X_R11, 0, 0);
+          e_test32_rr(c, X_R8, X_R8);
+          j_pp_pt_sh_miss = e_jcc_rel32(c, CC_E);
+          e_sub32_ri(c, X_R8, 1);
+          e_cmp32_ri(c, X_R8, 8);
+          j_pp_pt_sh_big = e_jcc_rel32(c, CC_AE);
+          e_cmp_rm_sib(c, X_RDX, X_R9, X_R8, 3, OFS_SHAPE_INLINE0);
+          j_hit = e_jcc_rel32(c, CC_E);
+          e_add32_ri(c, X_R11, 1);
+          e_movzx8_rm(c, X_R8, X_R9, OFS_SHAPE_HMASK);
+          e_and32_rr(c, X_R11, X_R8);
+          { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp); }
+          e_patch_here(c, j_hit);
+        }
+        e_mov_rm(c, X_R9, R_KBASE, OFS_TAB_ARRAY);
+        e_cmp64_mi32_sib(c, X_R9, X_R8, 3, 0, -1);
+        j_pp_pt_sh_setter = e_jcc_rel32(c, CC_NE);
+        {
+          uint32_t j_pp_sh_ok = e_jmp_rel32(c);
+          e_patch_here(c, j_pp_pt_sh_big);
+          e_patch_here(c, j_pp_pt_sh_setter);
+          j_pp_pt_sh = e_jmp_rel32(c);		/* real setter / slot>=8 -> C slow */
+          e_patch_here(c, j_pp_sh_ok);
+        }
+        e_patch_here(c, j_pp_skip_sh);
+      }
       e_patch_here(c, j_pp_bl0);
       e_patch_here(c, j_pp_h0);
       e_patch_here(c, j_pp_notfound);
+      e_patch_here(c, j_pp_pt_sh_empty);
+      e_patch_here(c, j_pp_pt_sh_miss);
     }
 
     /* Raw write/insert authorized! Load val into r8. */
@@ -4925,7 +5028,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
     {
       uint32_t j_notsh = e_jcc_rel32(c, CC_GE);
-      e_test8_mi(c, X_RDX, OFS_TAB_NOMM, (uint8_t)(1u << MM_mode));
+      e_test8_mi(c, X_RDX, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_NO_WEAK_MT);
       j_slow[nslow++] = e_jcc_rel32(c, CC_E);
       e_patch_here(c, j_notsh);
     }
@@ -4967,9 +5070,9 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_bt32_rr(c, X_R10, X_RAX);
     {
       uint32_t j_bloom0 = e_jcc_rel32(c, CC_AE);
-      uint32_t j_found;
+      uint32_t j_found, j_rg_sh, j_rg_sh_nil1, j_rg_sh_nil2, j_rg_sh_hit;
       e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
-      j_slow[nslow++] = e_jcc_rel32(c, CC_L);
+      j_rg_sh = e_jcc_rel32(c, CC_L);
       e_mov32_rm(c, X_R10, X_RCX, OFS_TAB_HMASK);
       e_and32_rr(c, X_R10, X_RAX);
       e_mul3_reg(c, X_R10);
@@ -4983,7 +5086,40 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
         e_test_rr(c, X_R10, X_R10);
         { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
       }
+      {
+        uint32_t j_nil = e_jmp_rel32(c);
+        /* R34A: Shaped rawget(t, str_key) — 0 C calls! */
+        e_patch_here(c, j_rg_sh);
+        e_mov_rm(c, X_R11, X_RCX, OFS_TAB_NODE);
+        e_movzx8_rm(c, X_R10, X_R11, OFS_SHAPE_HMASK);
+        e_test32_rr(c, X_R10, X_R10);
+        j_rg_sh_nil1 = e_jcc_rel32(c, CC_E);
+        e_and32_rr(c, X_RAX, X_R10);
+        e_mov_rm(c, R_KBASE, X_R11, OFS_SHAPE_SLOTHASH);
+        e_mov_rm(c, X_R11, X_R11, OFS_SHAPE_KEYS);
+        {
+          uint32_t lp = (uint32_t)c->len;
+          e_movzx8_rm_sib(c, X_R9, R_KBASE, X_RAX, 0, 0);
+          e_test32_rr(c, X_R9, X_R9);
+          j_rg_sh_nil2 = e_jcc_rel32(c, CC_E);
+          e_sub32_ri(c, X_R9, 1);
+          e_cmp_rm_sib(c, X_RDX, X_R11, X_R9, 3, 0);
+          j_rg_sh_hit = e_jcc_rel32(c, CC_E);
+          e_add32_ri(c, X_RAX, 1);
+          e_and32_rr(c, X_RAX, X_R10);
+          { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp); }
+        }
+        e_patch_here(c, j_rg_sh_hit);
+        e_mov_rm(c, X_R10, X_RCX, OFS_TAB_ARRAY);
+        e_mov_rm_sib(c, X_RAX, X_R10, X_R9, 3, 0);
+        e_mov_mr_sib(c, R_BASE, X_R8, 3, 0, X_RAX);
+        e_pop(c, R_KBASE);
+        e_ret(c);
+        e_patch_here(c, j_nil);
+      }
       e_patch_here(c, j_bloom0);
+      e_patch_here(c, j_rg_sh_nil1);
+      e_patch_here(c, j_rg_sh_nil2);
       e_mov64_mi32_sib(c, R_BASE, X_R8, 3, 0, -1);
       e_pop(c, R_KBASE);
       e_ret(c);
@@ -5000,6 +5136,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     j_chk_tins = e_jcc_rel32(c, CC_NE);
     {
       uint32_t j_rs_bl0, j_rs_found, j_rs_miss, j_rs_ret1, j_rs_ret2;
+      uint32_t j_rs_sh, j_rs_sh_hit;
       e_cmp32_ri(c, X_RSI, 4);
       j_slow[nslow++] = e_jcc_rel32(c, CC_B);
       e_cmp32_ri(c, X_R10, 1);
@@ -5017,7 +5154,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       e_bt32_rr(c, X_R11, X_RAX);
       j_rs_bl0 = e_jcc_rel32(c, CC_AE);
       e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
-      j_slow[nslow++] = e_jcc_rel32(c, CC_L);
+      j_rs_sh = e_jcc_rel32(c, CC_L);
       e_mov32_rm(c, X_R11, X_RCX, OFS_TAB_HMASK);
       e_and32_rr(c, X_R11, X_RAX);
       e_mul3_reg(c, X_R11);
@@ -5032,6 +5169,33 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
         { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
       }
       j_rs_miss = e_jmp_rel32(c);
+
+      /* R34A: Shaped rawset(t, str_key, val) for existing slots (preserves R_KBASE/RSI/RDI!) */
+      e_patch_here(c, j_rs_sh);
+      e_mov_rm(c, X_R9, X_RCX, OFS_TAB_NODE);
+      e_movzx8_rm(c, X_R11, X_R9, OFS_SHAPE_HMASK);
+      e_test32_rr(c, X_R11, X_R11);
+      j_slow[nslow++] = e_jcc_rel32(c, CC_E);
+      e_and32_rr(c, X_RAX, X_R11);
+      {
+        uint32_t lp = (uint32_t)c->len;
+        e_mov_rm(c, X_R11, X_R9, OFS_SHAPE_SLOTHASH);
+        e_movzx8_rm_sib(c, X_R11, X_R11, X_RAX, 0, 0);
+        e_test32_rr(c, X_R11, X_R11);
+        j_slow[nslow++] = e_jcc_rel32(c, CC_E);
+        e_sub32_ri(c, X_R11, 1);
+        e_cmp32_ri(c, X_R11, 8);
+        j_slow[nslow++] = e_jcc_rel32(c, CC_AE);
+        e_cmp_rm_sib(c, X_RDX, X_R9, X_R11, 3, OFS_SHAPE_INLINE0);
+        j_rs_sh_hit = e_jcc_rel32(c, CC_E);
+        e_add32_ri(c, X_RAX, 1);
+        e_movzx8_rm(c, X_R11, X_R9, OFS_SHAPE_HMASK);
+        e_and32_rr(c, X_RAX, X_R11);
+        { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp); }
+      }
+      e_patch_here(c, j_rs_sh_hit);
+      e_mov_rm(c, X_R9, X_RCX, OFS_TAB_ARRAY);
+      e_lea_sib(c, X_R11, X_R9, X_R11, 3, 0);		/* r11 = &slots[slot] (OFS_NODE_VAL == 0) */
 
       /* Existing key or tombstone overwrite! */
       e_patch_here(c, j_rs_found);
@@ -8376,7 +8540,8 @@ static int mjit_compile_proto(MjitCtx *c)
       e_mov_ri32(c, X_RDI, ra | ((pc + 1u) << 16));
       e_mov_ri32(c, X_RSI, rd);
 #if defined(SJ_USE_SLAB) && LJ_HASJIT
-      if (rd == 0u) {
+      if (rd == 0u || (!g->sj_no_shape && g->sj_tnew_presize &&
+                       asize == 0u && hbits >= 1u && hbits <= 4u)) {
         e_call_stub(c, STUB_TNEW_ZERO);
       } else if (hbits == 0u && asize <= LJ_MAX_COLOSIZE) {
         uint32_t sz = (uint32_t)sizeof(GCtab) + asize * (uint32_t)sizeof(TValue);
@@ -8985,7 +9150,16 @@ void * LJ_FASTCALL lj_mjit_compile(lua_State *L, GCproto *pt)
       /* Arm 3-Tier promotion counter for eligible fixed-arg monomorphic protos! */
       if (!(pt->flags & PROTO_VARARG) && g->sj_mjit_t2_hotfunc > 0 &&
           ((pt->flags & 0xe0u) < PROTO_CLC_POLY)) {
-        pt->sj_mjit_t2_cnt = g->sj_mjit_t2_hotfunc;
+        uint16_t t2_cnt = g->sj_mjit_t2_hotfunc;
+#if LJ_HASJIT
+        {
+          jit_State *J = G2J(g);
+          int32_t floor_cnt = J->param[JIT_P_hotloop] - J->param[JIT_P_hotexit];
+          if (floor_cnt > (int32_t)t2_cnt && floor_cnt <= 65535)
+            t2_cnt = (uint16_t)floor_cnt;
+        }
+#endif
+        pt->sj_mjit_t2_cnt = t2_cnt;
         pt->sj_mjit_t2_tries = 2u;
       } else {
         pt->sj_mjit_t2_cnt = 0;

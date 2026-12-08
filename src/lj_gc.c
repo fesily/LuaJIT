@@ -32,14 +32,19 @@
 #include "sj_profiler.h"
 #endif
 #if defined(SJ_USE_SLAB) && LJ_TARGET_LINUX
+#include <stdlib.h>
 #include <sys/mman.h>
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
 #define SJ_SLAB_RESERVE_BLK    65536u
-#define SJ_SLAB_RESERVE_SUPER  (4u * 1024u * 1024u)
-#define SJ_SLAB_RESERVE_REFILL (2u * 1024u * 1024u)
-#define SJ_SLAB_RESERVE_MAXREQ (64u * 1024u * 1024u)
+#define SJ_SLAB_RESERVE_SUPER  (32u * 1024u * 1024u)
+#define SJ_SLAB_RESERVE_REFILL (4u * 1024u * 1024u)
+#define SJ_SLAB_RESERVE_MAXREQ (128u * 1024u * 1024u)
+#define SJ_SLAB_HUGE_ALIGN     (2u * 1024u * 1024u)
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
 #define SJ_SLAB_CHUNK_RESERVE  0x80000000u
 #else
 #define SJ_SLAB_CHUNK_RESERVE  0u
@@ -2289,27 +2294,64 @@ LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
 #if LJ_TARGET_LINUX
 void sj_slab_enable_reserve(global_State *g)
 {
-  G2GG(g)->sj_slab_res_enabled = 1u;
+  GG_State *GG = G2GG(g);
+  const char *env = getenv("STARVEJIT_SLAB_RESERVE_MB");
+  uint32_t mb = SJ_SLAB_RESERVE_SUPER / (1024u * 1024u);
+  if (env && env[0] != '\0') {
+    char *endp = NULL;
+    unsigned long v = strtoul(env, &endp, 10);
+    if (endp && endp != env) {
+      if (v > 128ul) v = 128ul;
+      mb = (uint32_t)v;
+    }
+  }
+  GG->sj_slab_res_target_blks = mb * 16u; /* 16 x 64 KB = 1 MB */
+  GG->sj_slab_res_enabled = (mb > 0u) ? 1u : 0u;
 }
 
-static uint32_t sj_slab_reserve_grow(global_State *g, size_t nbytes)
+static uint32_t sj_slab_reserve_grow(global_State *g, size_t nbytes, int allow_thp)
 {
   GG_State *GG = G2GG(g);
   size_t sz;
   uint32_t nblks, i;
-  void *p;
+  void *p = MAP_FAILED;
   SJSlabSuper *sb;
   if (nbytes < SJ_SLAB_RESERVE_REFILL)
     nbytes = SJ_SLAB_RESERVE_REFILL;
   if (nbytes > SJ_SLAB_RESERVE_MAXREQ)
     nbytes = SJ_SLAB_RESERVE_MAXREQ;
   sz = (nbytes + (SJ_SLAB_RESERVE_BLK - 1u)) & ~(size_t)(SJ_SLAB_RESERVE_BLK - 1u);
-  p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (LJ_UNLIKELY(p == MAP_FAILED))
-    return 0;
-  if (LJ_UNLIKELY(!checkptrGC(p) || !checkptrGC((char *)p + sz - 1u))) {
-    munmap(p, sz);
-    return 0;
+  /* R34A: Boot-only 2 MB THP superblock backing for the initial slab reserve
+  ** (eliminates millions of dTLB misses on Lua tables; NEVER used mid-run!). */
+  if (allow_thp && sz >= SJ_SLAB_HUGE_ALIGN && (sz & (SJ_SLAB_HUGE_ALIGN - 1u)) == 0) {
+    size_t extra = sz + SJ_SLAB_HUGE_ALIGN;
+    char *raw = (char *)mmap(NULL, extra, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw != MAP_FAILED) {
+      uintptr_t raddr = (uintptr_t)raw;
+      uintptr_t aaddr = (raddr + (SJ_SLAB_HUGE_ALIGN - 1u)) &
+                        ~(uintptr_t)(SJ_SLAB_HUGE_ALIGN - 1u);
+      size_t head = (size_t)(aaddr - raddr);
+      size_t tail = extra - head - sz;
+      char *aligned = (char *)aaddr;
+      if (head) munmap(raw, head);
+      if (tail) munmap(aligned + sz, tail);
+      if (LJ_LIKELY(checkptrGC(aligned) && checkptrGC(aligned + sz - 1u))) {
+        (void)madvise(aligned, sz, MADV_HUGEPAGE);
+        p = (void *)aligned;
+      } else {
+        munmap(aligned, sz);
+      }
+    }
+  }
+  if (p == MAP_FAILED) {
+    p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (LJ_UNLIKELY(p == MAP_FAILED))
+      return 0;
+    if (LJ_UNLIKELY(!checkptrGC(p) || !checkptrGC((char *)p + sz - 1u))) {
+      munmap(p, sz);
+      return 0;
+    }
   }
   if (madvise(p, sz, MADV_POPULATE_WRITE) != 0) {
     volatile char *vp = (volatile char *)p;
@@ -2362,8 +2404,13 @@ LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
   if (bin->nchunks >= 2u && csz <= SJ_SLAB_RESERVE_BLK &&
       G2GG(g)->sj_slab_res_enabled) {
     GG_State *GG = G2GG(g);
-    if (LJ_UNLIKELY(GG->sj_slab_res_free == NULL))
-      sj_slab_reserve_grow(g, SJ_SLAB_RESERVE_REFILL);
+    if (LJ_UNLIKELY(GG->sj_slab_res_free == NULL)) {
+      int boot_thp = (GG->sj_slab_res_total == 0);
+      size_t grow = (boot_thp && GG->sj_slab_res_target_blks > 0)
+                      ? (size_t)GG->sj_slab_res_target_blks * SJ_SLAB_RESERVE_BLK
+                      : SJ_SLAB_RESERVE_REFILL;
+      sj_slab_reserve_grow(g, grow, boot_thp);
+    }
     if (LJ_LIKELY(GG->sj_slab_res_free != NULL)) {
       chunk = (SJSlabChunk *)GG->sj_slab_res_free;
       GG->sj_slab_res_free = *(void **)chunk;
@@ -2668,8 +2715,9 @@ void sj_slab_trim(global_State *g)
 #if LJ_TARGET_LINUX
   {
     GG_State *GG = G2GG(g);
-    if (GG->sj_slab_res_total > 0 && GG->sj_slab_res_avail < 64u)
-      sj_slab_reserve_grow(g, (size_t)(64u - GG->sj_slab_res_avail) * SJ_SLAB_RESERVE_BLK);
+    uint32_t target = GG->sj_slab_res_target_blks ? GG->sj_slab_res_target_blks : 64u;
+    if (GG->sj_slab_res_total > 0 && GG->sj_slab_res_avail < target)
+      sj_slab_reserve_grow(g, (size_t)(target - GG->sj_slab_res_avail) * SJ_SLAB_RESERVE_BLK, 0);
     if (GG->sj_slab_res_avail >= 4u)
       GG->sj_slab_res_free = sj_slab_sort_list(GG->sj_slab_res_free);
   }
@@ -2757,7 +2805,7 @@ LUA_API size_t starvejit_prefault_reserve(lua_State *L, size_t target_bytes)
     size_t need = target_bytes - avail_bytes;
     while (need > 0) {
       size_t step = (need > SJ_SLAB_RESERVE_MAXREQ) ? SJ_SLAB_RESERVE_MAXREQ : need;
-      uint32_t added = sj_slab_reserve_grow(g, step);
+      uint32_t added = sj_slab_reserve_grow(g, step, (GG->sj_slab_res_total == 0));
       if (added == 0)
         break;
       {

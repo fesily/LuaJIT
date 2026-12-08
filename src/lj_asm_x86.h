@@ -1366,6 +1366,18 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #endif
 #if defined(STARVEJIT) && LJ_GC64
   MCLabel l_niltv;
+  int sj_may_be_shaped = 0;
+  if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape) {
+    IRIns *irtab = IR(ir->op1);
+    if (irref_isk(ir->op1)) {
+      sj_may_be_shaped = sj_tab_is_shaped(ir_ktab(irtab));
+    } else if ((irtab->o == IR_FLOAD && irtab->op2 == IRFL_TAB_META) ||
+               irtab->o == IR_TDUP) {
+      sj_may_be_shaped = 0;
+    } else {
+      sj_may_be_shaped = 1;
+    }
+  }
 #endif
 
   if (!isk) {
@@ -1419,21 +1431,22 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   }
 #if defined(STARVEJIT) && LJ_GC64
   l_niltv = emit_label(as);
-  /* R33A-SJShape: Cold hash-miss fallthrough for shaped tables!
-  ** Placed AFTER the hash loop so hash hits and bloom misses execute ZERO extra
-  ** instructions (shaped tables have hmask==0 and node==&sh->nilnode whose key
-  ** is LJ_TNIL / next==NULL, so they fall through here cleanly in 1 step!). */
-  if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape) {
+  /* R33A-SJShape / R34A MCode Diet: Cold hash-miss fallthrough for shaped tables!
+  ** Emitted ONLY when sj_may_be_shaped != 0 (skips _G, const hash tabs, MTs, TDUP).
+  ** Reuses `tmp` (already holding tagged kstr) when isk && ra_hasreg(tmp) to drop
+  ** the 10B movabs, keeping the cold block compact! */
+  if (sj_may_be_shaped) {
     checkmclim(as);
     if (jmprel_ok((MCode *)(void *)lj_vm_href_str_shape_fast, as->mcp)) {
       int need_dest = (destused || merge == IR_HLOAD);
+      Reg kreg = (!isk) ? key : (ra_hasreg(tmp) ? tmp : RID_NONE);
       /* Forward: dispatch ZF (0=found with dest=&slots[slot], 1=absent -> fall through to l_niltv). */
       if (merge == IR_EQ) {
         asm_guardcc(as, CC_NZ);
       } else if (merge == IR_HLOAD) {
-        emit_jcc(as, CC_NZ, l_hit);
+        emit_sjcc(as, CC_NZ, l_hit);
       } else {
-        emit_jcc(as, CC_NZ, l_end);
+        emit_sjcc(as, CC_NZ, l_end);
       }
       /* Forward: move rcx -> dest (if needed), pop rdx/rcx (MOV/POP preserve ZF!). */
       if (!need_dest || dest != RID_ECX)
@@ -1442,28 +1455,28 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
         emit_i8(as, XI_POP + RID_EDX);
       if (need_dest && dest != RID_ECX)
         emit_rr(as, XO_MOV, dest|REX_64, RID_ECX|REX_64);
-      /* Forward: call lj_vm_href_str_shape_fast(rcx=tab, rdx=key) -> rcx, ZF. */
+      /* Forward: call lj_vm_href_str_shape_fast(rcx=tab, rdx=kstr_or_tagged) -> rcx, ZF. */
       emit_call(as, (void *)lj_vm_href_str_shape_fast);
       checkmclim(as);
-      /* Forward: load rcx = tab, rdx = key (dest, tab, key are pairwise distinct). */
-      if (isk) {
+      /* Forward: load rcx = tab, rdx = key (dest, tab, kreg are pairwise distinct). */
+      if (!ra_hasreg(kreg)) {
         emit_loadu64(as, RID_EDX, (uint64_t)(uintptr_t)ir_kstr(irkey));
         if (tab != RID_ECX)
           emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
-      } else if (tab == RID_EDX && key == RID_ECX) {
+      } else if (tab == RID_EDX && kreg == RID_ECX) {
         emit_i8(as, XI_POP + RID_EDX);
         emit_rr(as, XO_MOV, RID_ECX|REX_64, RID_EDX|REX_64);
         emit_i8(as, XI_PUSH + RID_ECX);
       } else if (tab == RID_EDX) {
-        if (key != RID_EDX)
-          emit_rr(as, XO_MOV, RID_EDX|REX_64, key|REX_64);
+        if (kreg != RID_EDX)
+          emit_rr(as, XO_MOV, RID_EDX|REX_64, kreg|REX_64);
         emit_rr(as, XO_MOV, RID_ECX|REX_64, RID_EDX|REX_64);
-      } else if (key == RID_ECX) {
+      } else if (kreg == RID_ECX) {
         emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
         emit_rr(as, XO_MOV, RID_EDX|REX_64, RID_ECX|REX_64);
       } else {
-        if (key != RID_EDX)
-          emit_rr(as, XO_MOV, RID_EDX|REX_64, key|REX_64);
+        if (kreg != RID_EDX)
+          emit_rr(as, XO_MOV, RID_EDX|REX_64, kreg|REX_64);
         if (tab != RID_ECX)
           emit_rr(as, XO_MOV, RID_ECX|REX_64, tab|REX_64);
       }
@@ -1472,7 +1485,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
       if (!need_dest || dest != RID_ECX)
         emit_i8(as, XI_PUSH + RID_ECX);
       /* Not shaped (ZF=1) -> jump directly to l_niltv (preserves ZF=1 for IR_NE!). */
-      emit_jcc(as, CC_Z, l_niltv);
+      emit_sjcc(as, CC_Z, l_niltv);
       emit_i8(as, (int32_t)0x80u);
       emit_rmro(as, XO_GROUP3b, XOg_TEST, tab,
                 (int32_t)(offsetof(GCtab, sj_freetop_ofs) + 3));
@@ -1497,7 +1510,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #ifdef STARVEJIT
   else if (merge == IR_HLOAD) {
 #if LJ_GC64
-    if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape)
+    if (sj_may_be_shaped)
       emit_jcc(as, CC_E, l_hit);
     else
 #endif
@@ -1506,7 +1519,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #endif
   else {
 #if defined(STARVEJIT) && LJ_GC64
-    if (irt_isstr(kt) && !J2G(as->J)->sj_no_shape)
+    if (sj_may_be_shaped)
       emit_jcc(as, CC_E, l_end);
     else
 #endif
@@ -1677,7 +1690,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   */
   {
     int sj_skip_bloom = (merge == IR_NE);
-    int sj_long_jmp = !J2G(as->J)->sj_no_shape;
+    int sj_long_jmp = sj_may_be_shaped;
     if (!sj_skip_bloom && merge == 0) {
       IRRef href_ref = (IRRef)(ir - as->ir);
       if (href_ref + 1 < as->T->nins) {
@@ -3568,6 +3581,43 @@ static void asm_tnew_fb_stub(ASMState *as, IRIns *ir, IRRef fnref, IRRef pcref)
   emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
   emit_call(as, lj_vm_tnew_fb_fast);
   emit_loada(as, RID_EDX, ir_kptr(IR(pcref)));
+  if (irref_isk(fnref)) {
+    emit_loada(as, RID_ECX, ir_kgc(irfn));
+  } else if (ra_hasreg(irfn->r)) {
+    ra_noweak(as, irfn->r);
+    emit_movrr(as, irfn, RID_ECX, irfn->r);
+  } else {
+    ra_allocref(as, fnref, RID2RSET(RID_ECX));
+  }
+}
+
+/* R34A-Track2B: Shared register-preserving DynASM slab stub for
+** IRCALL_sj_func_newL_imm (pt->sizeuv <= 2).
+** Clobbers ONLY RID_RET, RID_ECX, RID_EDX; preserves ALL XMMs & other GPRs.
+*/
+static void asm_fnew_imm_stub(ASMState *as, IRIns *ir, GCproto *pt, IRRef fnref)
+{
+  IRIns *irfn = IR(fnref);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  asm_snap_prep(as);
+  as->invmcp = as->flagmcp = NULL;
+  if (ra_hasreg(ir->r))
+    rset_clear(drop, ir->r);
+  ra_evictset(as, drop);
+  if (ra_used(ir))
+    ra_destreg(as, ir, RID_RET);
+  ra_modified(as, RID_RET);
+  ra_modified(as, RID_ECX);
+  ra_modified(as, RID_EDX);
+  lj_assertA(rset_test(as->freeset, RID_RET) &&
+             rset_test(as->freeset, RID_ECX) &&
+             rset_test(as->freeset, RID_EDX),
+             "stub FNEW_IMM scratch regs not free");
+  checkmclim(as);
+  asm_guardcc(as, CC_E);
+  emit_rr(as, XO_TEST, RID_RET|REX_64, RID_RET);
+  emit_call(as, lj_vm_fnew_imm_fast);
+  emit_loada(as, RID_EDX, pt);
   if (irref_isk(fnref)) {
     emit_loada(as, RID_ECX, ir_kgc(irfn));
   } else if (ra_hasreg(irfn->r)) {

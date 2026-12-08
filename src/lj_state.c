@@ -395,7 +395,17 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
     g->sj_tnew_presize_locked = (env && env[0] == '0' && env[1] == '\0') ? 1 : 0;
     {
       const char *nsenv = getenv("STARVEJIT_NO_SHAPE");
-      g->sj_no_shape = (nsenv && nsenv[0] == '1' && nsenv[1] == '\0') ? 1 : 0;
+      const char *senv = getenv("STARVEJIT_SHAPE");
+      if (nsenv && nsenv[0] == '1' && nsenv[1] == '\0')
+        g->sj_no_shape = 1;
+      else if (nsenv && nsenv[0] == '0' && nsenv[1] == '\0')
+        g->sj_no_shape = 0;
+      else if (senv && senv[0] == '1' && senv[1] == '\0')
+        g->sj_no_shape = 0;
+      else if (senv && senv[0] == '0' && senv[1] == '\0')
+        g->sj_no_shape = 1;
+      else
+        g->sj_no_shape = 1; /* R34A strict default gate: opt-in via STARVEJIT_SHAPE=1 */
     }
     g->sj_tnew_tpl_disabled = (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
   }

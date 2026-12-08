@@ -920,8 +920,8 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
     lim = sj_last_uv_barrier(J, lim);
   else
     lim = sj_last_ccall(J, lim);
-  if (fid == IRFL_STR_HASHALG || fid == IRFL_TAB_FBSLOT) {
-    /* Any C call or string-key IR_NEWREF may flip SJ_STR_IN_MT/SJ_TAB_UNMARKED_OOP!
+  if (fid == IRFL_STR_HASHALG || fid == IRFL_TAB_FBSLOT || fid == IRFL_TAB_SJFLAGS) {
+    /* Any C call or string-key IR_NEWREF may flip SJ_STR_IN_MT/SJ_TAB_UNMARKED_OOP/SJ_TAB_NO_WEAK_MT!
     ** Otherwise 100% CSE'd & LICM-hoisted. */
     if (J->chain[IR_CALLS] > lim) lim = J->chain[IR_CALLS];
     if (J->sj_last_callxs_mut_ref > lim) lim = J->sj_last_callxs_mut_ref;

@@ -2383,14 +2383,15 @@ static int trace_abort(jit_State *J)
   else if (J->parent != 0 && J->parent < J->sizetrace) {
     GCtrace *P = traceref(J, J->parent);
     if (P && J->exitno < P->nsnap) {
-      uint32_t lim = (uint32_t)(J->param[JIT_P_hotexit] + J->param[JIT_P_tryside]);
+      int32_t eff_he = sj_eff_hotexit(J, P, J->exitno);
+      uint32_t lim = (uint32_t)(eff_he + J->param[JIT_P_tryside]);
       if (P->snap[J->exitno].count >= lim) {
         /* Even the 0-instruction LJ_TRLINK_INTERP fallback aborted (e.g. NYICOAL
         ** on parent snapshot registers): blacklist exit to stop 60-225x retries! */
         P->snap[J->exitno].count = SNAPCOUNT_DONE;
       } else if (e == LJ_TRERR_TRACEOV ||
                  (e == LJ_TRERR_LUNROLL &&
-                  P->snap[J->exitno].count >= (uint32_t)J->param[JIT_P_hotexit] + 1u)) {
+                  P->snap[J->exitno].count >= (uint32_t)eff_he + 1u)) {
 #if LJ_TARGET_X64 && LJ_GC64
         SJPIC *pic = sj_pic_find(P, J->exitno);
         if (pic && pic->stub != NULL) {
@@ -2661,6 +2662,30 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
   ERRNO_RESTORE
 }
 
+#ifdef STARVEJIT
+int32_t sj_eff_hotexit(jit_State *J, GCtrace *P, SnapNo exitno)
+{
+  int32_t he = J->param[JIT_P_hotexit];
+  if (J2G(J)->sj_mjit_enabled) {
+#if LJ_TARGET_X64 && LJ_GC64
+    if (sj_pic_find(P, exitno) != NULL)
+      return he;
+#else
+    UNUSED(exitno);
+#endif
+    {
+      TraceNo rootno = P->root ? P->root : P->traceno;
+      GCtrace *root = traceref(J, rootno);
+      if (root) {
+        if (root->nchild >= 60 && he < 48) he = 48;
+        else if (root->nchild >= 24 && he < 24) he = 24;
+      }
+    }
+  }
+  return he;
+}
+#endif
+
 /* Check for a hot side exit. If yes, start recording a side trace. */
 static void trace_hotside(jit_State *J, const BCIns *pc)
 {
@@ -2740,12 +2765,12 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
         }
       }
 #endif
-      /* When Tier-1.5 Method JIT is enabled, throttle deep non-PIC side-trace
-      ** fanout: cap at 200 side traces/root and require 2x hotexit (48) once a
-      ** root already has >= 60 side traces, preventing cold Run-3 compile storms. */
+      /* R34A Adaptive hotexit (12/24/48): fast 12 for PIC & shallow roots (<24),
+      ** 24 for medium roots (24..59), 48 for deep roots (>=60), cap at 200/root. */
       if (!is_pic_exit && J2G(J)->sj_mjit_enabled) {
+        int32_t eff_he = sj_eff_hotexit(J, curP, J->exitno);
         if (side_lim > 200) side_lim = 200;
-        if (root && root->nchild >= 60 && snap->count < 48)
+        if (snap->count < eff_he)
           return;
       }
       if (root && (int32_t)root->nchild >= side_lim) {

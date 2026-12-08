@@ -139,6 +139,8 @@ typedef struct FuncScope {
 #ifdef STARVEJIT
 #define VSTACK_SELF_FN		0x10	/* local function f() being parsed. */
 #define VSTACK_UV_RW		0x20	/* Local is written via BC_USET* by a child. */
+#define VSTACK_UV_CAP1		0x40	/* Local captured by >= 1 child closure. */
+#define VSTACK_UV_CAPM		0x80	/* Local captured by >= 2 child closures. */
 #endif
 
 /* Per-function state. */
@@ -1439,6 +1441,10 @@ static MSize var_lookup(LexState *ls, ExpDesc *e, GCstr *name)
 	  lj_assertLS(fs != NULL, "variable hash chain broken");
 	  if (vidx >= fs->vbase) {  /* Local in that function. */
 	    *puvtmp = vidx;
+#ifdef STARVEJIT
+	    if ((v->info & VSTACK_UV_CAP1)) v->info |= VSTACK_UV_CAPM;
+	    else v->info |= VSTACK_UV_CAP1;
+#endif
 	    fscope_uvmark(fs, v->slot);
 	    return vidx;
 	  }
@@ -1682,12 +1688,56 @@ static void fs_fixup_bc(FuncState *fs, GCproto *pt, BCIns *bc, MSize n)
 
 /* Fixup upvalues for child prototype, step #2. */
 #ifdef STARVEJIT
+/* Verify local register `slot` is never read or written in parent bytecode
+** across [fnew_pc + 1, endpc) so a single-closure mutable upvalue can be
+** safely preclosed (handles deferred VLOCAL expressions and multi-reg ops). */
+static int sj_slot_unused_after(FuncState *fs, uint8_t slot,
+				BCPos fnew_pc, BCPos endpc)
+{
+  BCPos p, lim = (endpc > 0 && endpc < fs->pc) ? endpc : fs->pc;
+  for (p = fnew_pc + 1; p < lim; p++) {
+    BCIns ins = fs->bcbase[p].ins;
+    BCOp op = bc_op(ins);
+    uint32_t ra = bc_a(ins);
+    if (op == BC_UCLO || op == BC_JMP || op == BC_RET0)
+      continue;
+    if (op == BC_RET1) {
+      if (ra == slot) return 0;
+      continue;
+    }
+    if (op == BC_RET || op == BC_RETM ||
+	op == BC_CALL || op == BC_CALLM ||
+	op == BC_CALLT || op == BC_CALLMT ||
+	op == BC_ITERC || op == BC_ITERN ||
+	op == BC_FORI || op == BC_FORL || op == BC_ITERL ||
+	op == BC_TSETM) {
+      if (slot >= ra) return 0;
+      continue;
+    }
+    if (op == BC_CAT) {
+      if (slot >= bc_b(ins) && slot <= bc_c(ins)) return 0;
+      continue;
+    }
+    if (bcmode_a(op) != BCMnone && bcmode_a(op) != BCMdst &&
+	bcmode_a(op) != BCMuv && ra == slot)
+      return 0;
+    if (bcmode_b(op) == BCMvar && bc_b(ins) == slot)
+      return 0;
+    if (bcmode_c(op) == BCMvar && bc_c(ins) == slot)
+      return 0;
+    if (bcmode_d(op) == BCMvar && bc_d(ins) == slot)
+      return 0;
+  }
+  return 1;
+}
+
 static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
 {
   VarInfo *vstack = fs->ls->vstack;
   uint16_t *uv = proto_uv(pt);
   MSize i, n = pt->sizeuv;
   BCPos fnew_pc = 0, min_pc = 0;
+  int in_loop = 0;
   if (kidx >= 0) {
     BCPos p;
     for (p = 1; p < fs->pc; p++) {
@@ -1712,6 +1762,8 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
 	    if (j < 0) {
 	      ptrdiff_t tgt = (ptrdiff_t)p + 1 + j;
 	      BCPos ntgt = tgt > 0 ? (BCPos)tgt : 0;
+	      if (ntgt <= fnew_pc)
+		in_loop = 1;
 	      if (ntgt < min_pc) {
 		min_pc = ntgt;
 		changed = 1;
@@ -1729,10 +1781,18 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
     } else if ((vstack[vidx].info & VSTACK_VAR_RW)) {
       uint16_t pre = 0;
       if (fnew_pc != 0 &&
-	  !(vstack[vidx].info & (VSTACK_UV_RW | VSTACK_SELF_FN)) &&
+	  !(vstack[vidx].info & VSTACK_SELF_FN) &&
 	  fnew_pc >= vstack[vidx].startpc &&
-	  vstack[vidx].last_write_pc < min_pc)
-	pre = PROTO_UV_PRECLOSE;
+	  vstack[vidx].last_write_pc < min_pc) {
+	if (!(vstack[vidx].info & VSTACK_UV_RW)) {
+	  pre = PROTO_UV_PRECLOSE;
+	} else if (!(vstack[vidx].info & VSTACK_UV_CAPM) &&
+		   !in_loop &&
+		   sj_slot_unused_after(fs, vstack[vidx].slot,
+					fnew_pc, vstack[vidx].endpc)) {
+	  pre = PROTO_UV_PRECLOSE;
+	}
+      }
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | pre;
     } else {
       uint16_t pre = ((vstack[vidx].info & VSTACK_SELF_FN) ||
