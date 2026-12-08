@@ -229,6 +229,87 @@ GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
   fn->l.nupvalues = (uint8_t)nuv;
   return fn;
 }
+
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+#include "sj_profiler.h"
+/* Non-throwing slab-refill slow path for ->vm_fnew_imm_fast (nuv <= 2).
+** Returns NULL ONLY on OOM so Tier-2 never side-exits on normal slab refills
+** or when profiler alloc sampling is enabled. */
+GCfunc *sj_func_newL_imm_slab_slow(lua_State *L, GCproto *pt, GCfuncL *parent)
+{
+  global_State *g = G(L);
+  MSize i, nuv = pt->sizeuv;
+  GCSize fsz = sizeLfunc(nuv);
+  GCfunc *fn;
+  GCupval *loc_uv[2] = { NULL, NULL };
+  MSize nlocal = 0;
+  uint32_t count;
+  GCRef *puv = parent->uvptr;
+
+  lj_assertL(nuv <= 2u, "bad sj_func_newL_imm_slab_slow nuv");
+  fn = (GCfunc *)sj_slab_alloc_nothrow(g, fsz);
+  if (LJ_UNLIKELY(fn == NULL))
+    return NULL;
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    if ((v & PROTO_UV_LOCAL)) {
+      GCupval *uv = (GCupval *)sj_slab_alloc_nothrow(g, sizeof(GCupval));
+      if (LJ_UNLIKELY(uv == NULL)) {
+        MSize j;
+        for (j = 0; j < i; j++) {
+          if (loc_uv[j]) sj_slab_free_raw(g, loc_uv[j], sizeof(GCupval));
+        }
+        sj_slab_free_raw(g, fn, fsz);
+        return NULL;
+      }
+      loc_uv[i] = uv;
+      nlocal++;
+    }
+  }
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    GCupval *uv;
+    if ((v & PROTO_UV_LOCAL)) {
+      uv = loc_uv[i];
+      setgcrefr(uv->nextgc, g->gc.root);
+      setgcref(g->gc.root, obj2gco(uv));
+      uv->marked = curwhite(g);
+      uv->gct = ~LJ_TUPVAL;
+      uv->closed = 1;
+      uv->immutable = ((v / PROTO_UV_IMMUTABLE) & 1);
+      setnilV(&uv->tv);
+      setmref(uv->v, &uv->tv);
+      uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
+      g->gc.total += sizeof(GCupval);
+      g->gcgen.young_objs++;
+    } else {
+      uv = &gcref(puv[v])->uv;
+    }
+    setgcref(fn->l.uvptr[i], obj2gco(uv));
+  }
+  setgcrefr(fn->l.nextgc, g->gc.root);
+  setgcref(g->gc.root, obj2gco(fn));
+  fn->l.marked = curwhite(g);
+  fn->l.gct = ~LJ_TFUNC;
+  fn->l.ffid = FF_LUA;
+  fn->l.nupvalues = (uint8_t)nuv;
+  fn->l.sj_tnew_slot = 0;
+  fn->l.sj_tnew_pcoffs = 0;
+  setmref(fn->l.pc, proto_bc(pt));
+  setgcrefr(fn->l.env, parent->env);
+  count = (uint32_t)pt->flags + PROTO_CLCOUNT;
+  pt->flags = (uint8_t)(count - ((count >> PROTO_CLC_BITS) & PROTO_CLCOUNT));
+  g->gc.total += fsz;
+  g->gcgen.young_objs++;
+  if (LJ_UNLIKELY(g->sj_prof_alloc_on)) {
+    size_t tot = (size_t)fsz + (size_t)nlocal * sizeof(GCupval);
+    g->sj_prof_alloc_countdown -= (int64_t)tot;
+    if (g->sj_prof_alloc_countdown <= 0)
+      sj_prof_alloc_sample_slow(L, tot, SJ_PROF_ALLOC_FUNC);
+  }
+  return fn;
+}
+#endif
 #endif
 
 void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)

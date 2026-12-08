@@ -4693,8 +4693,6 @@ static void build_subroutines(BuildCtx *ctx)
   |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL 16 XMMs!
   |->vm_fnew_imm_fast:
   |  endbr
-  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
-  |  jne >8
   |  push r8
   |  push r9
   |  push r10
@@ -4858,13 +4856,67 @@ static void build_subroutines(BuildCtx *ctx)
   |  add edx, PROTO_CLCOUNT
   |  mov byte PROTO:r8->flags, dl
   |7:
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_prof_alloc_on)], 0
+  |  jne >1
   |  pop r11; pop r10; pop r9; pop r8
   |  ret
+  |1:
+  |  movzx ecx, byte PROTO:r8->sizeuv
+  |  lea rcx, [rcx*8+40]
+  |  sub qword [DISPATCH+DISPATCH_GL(sj_prof_alloc_countdown)], rcx
+  |  jle >2
+  |  pop r11; pop r10; pop r9; pop r8
+  |  ret
+  |2:
+  |  pop r11; pop r10; pop r9; pop r8
+  |  jmp ->vm_slab_prof_sample
   |9:
+  |  mov rdx, r8			// rdx = GCproto *pt
+  |  mov rcx, r9			// rcx = GCfuncL *parent
   |  pop r11; pop r10; pop r9; pop r8
-  |8:
-  |  xor eax, eax
+  |->vm_fnew_imm_slow:
+  |.if X64WIN
+  |  push r8; push r9; push r10; push r11
+  |  sub rsp, 32 + 6*8 + 8
+  |  movsd qword [rsp+32+0*8], xmm0; movsd qword [rsp+32+1*8], xmm1
+  |  movsd qword [rsp+32+2*8], xmm2; movsd qword [rsp+32+3*8], xmm3
+  |  movsd qword [rsp+32+4*8], xmm4; movsd qword [rsp+32+5*8], xmm5
+  |  mov CARG3, rcx			// r8 = parent (CARG2 = rdx = pt already!)
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern sj_func_newL_imm_slab_slow
+  |  movsd xmm0, qword [rsp+32+0*8]; movsd xmm1, qword [rsp+32+1*8]
+  |  movsd xmm2, qword [rsp+32+2*8]; movsd xmm3, qword [rsp+32+3*8]
+  |  movsd xmm4, qword [rsp+32+4*8]; movsd xmm5, qword [rsp+32+5*8]
+  |  add rsp, 32 + 6*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8
   |  ret
+  |.else
+  |  push rsi; push rdi; push r8; push r9; push r10; push r11
+  |  sub rsp, 16*8 + 8
+  |  movsd qword [rsp+0*8],  xmm0;  movsd qword [rsp+1*8],  xmm1
+  |  movsd qword [rsp+2*8],  xmm2;  movsd qword [rsp+3*8],  xmm3
+  |  movsd qword [rsp+4*8],  xmm4;  movsd qword [rsp+5*8],  xmm5
+  |  movsd qword [rsp+6*8],  xmm6;  movsd qword [rsp+7*8],  xmm7
+  |  movsd qword [rsp+8*8],  xmm8;  movsd qword [rsp+9*8],  xmm9
+  |  movsd qword [rsp+10*8], xmm10; movsd qword [rsp+11*8], xmm11
+  |  movsd qword [rsp+12*8], xmm12; movsd qword [rsp+13*8], xmm13
+  |  movsd qword [rsp+14*8], xmm14; movsd qword [rsp+15*8], xmm15
+  |  mov CARG2, rdx			// rsi = pt (before clobbering rdx!)
+  |  mov CARG3, rcx			// rdx = parent
+  |  mov CARG1, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  call extern sj_func_newL_imm_slab_slow
+  |  movsd xmm0,  qword [rsp+0*8];  movsd xmm1,  qword [rsp+1*8]
+  |  movsd xmm2,  qword [rsp+2*8];  movsd xmm3,  qword [rsp+3*8]
+  |  movsd xmm4,  qword [rsp+4*8];  movsd xmm5,  qword [rsp+5*8]
+  |  movsd xmm6,  qword [rsp+6*8];  movsd xmm7,  qword [rsp+7*8]
+  |  movsd xmm8,  qword [rsp+8*8];  movsd xmm9,  qword [rsp+9*8]
+  |  movsd xmm10, qword [rsp+10*8]; movsd xmm11, qword [rsp+11*8]
+  |  movsd xmm12, qword [rsp+12*8]; movsd xmm13, qword [rsp+13*8]
+  |  movsd xmm14, qword [rsp+14*8]; movsd xmm15, qword [rsp+15*8]
+  |  add rsp, 16*8 + 8
+  |  pop r11; pop r10; pop r9; pop r8; pop rdi; pop rsi
+  |  ret
+  |.endif
   |
   |// Shared register-preserving ERMS bulk skeleton table cloner (Tier-2 + Tier-1.5!).
   |// vm_tdup_skel_idx_fast: ecx = 1-based tpl_idx (realloc-safe lookup via g->sj_tpl_pool).

@@ -21,6 +21,9 @@ LJ_FUNC GCfunc *lj_func_newL_empty(lua_State *L, GCproto *pt, GCtab *env);
 LJ_FUNCA GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent);
 #ifdef STARVEJIT
 LJ_FUNC GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent);
+#if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64 && LJ_HASJIT
+LJ_FUNCA GCfunc *sj_func_newL_imm_slab_slow(lua_State *L, GCproto *pt, GCfuncL *parent);
+#endif
 #endif
 LJ_FUNC void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *c);
 
