@@ -1294,12 +1294,9 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   int isk = irref_isk(ir->op2);
   IRType1 kt = irkey->t;
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-  /* R28A-P4B: pairs()-to-HREF Node* forwarding!
-  ** When key is IR_VLOAD(trvk, 1) from lj_vm_next/lj_vm_next_hash_fast on the
-  ** same table and is non-numeric (guaranteed hash Node*), and no rehash/call
-  ** intervened since trvk, forward trvk directly as the Node* without hashing! */
-  if (merge == IR_NOP && !isk && irkey->o == IR_VLOAD && irkey->op2 == 1 &&
-      !irt_isnum(kt)) {
+  /* R28A-P4B: pairs()-to-HREF Node* forwarding! */
+  if (merge == 0 && !isk && irkey->o == IR_VLOAD && irkey->op2 == 1 &&
+      !irt_isnum(kt) && !irt_isinteger(kt) && !irt_isnil(kt)) {
     IRRef vkref = irkey->op1;
     IRRef cur_ref = (IRRef)(ir - as->ir);
     if (vkref > REF_BASE && vkref < cur_ref) {
@@ -1326,71 +1323,6 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
             ra_left(as, dest, vkref);
           return;
         }
-      }
-    }
-  }
-  /* R29A-P1: Zero-Guard Per-Site SJMtSiteCache v2 for polymorphic MT reads!
-  ** Eligible when: merge == IR_NOP, const string key, dynamic mt from
-  ** IRFL_TAB_META / IRFL_UDATA_META, and EVERY use of href_ref in the trace
-  ** is strictly IR_HLOAD (never HSTORE, never EQ/NE vs niltvg). */
-  if (merge == IR_NOP && isk && irt_isstr(kt) && !irref_isk(ir->op1) && destused) {
-    IRIns *irmt = IR(ir->op1);
-    if (irmt->o == IR_FLOAD &&
-        (irmt->op2 == IRFL_TAB_META || irmt->op2 == IRFL_UDATA_META)) {
-      IRRef href_ref = (IRRef)(ir - as->ir);
-      int readonly_hload = 1, has_hload = 0;
-      IRRef r;
-      for (r = href_ref + 1; r < as->T->nins; r++) {
-        IRIns *u = IR(r);
-        if (u->op1 == href_ref || u->op2 == href_ref) {
-          if (u->o == IR_HLOAD && u->op1 == href_ref) {
-            has_hload = 1;
-          } else {
-            readonly_hload = 0;
-            break;
-          }
-        }
-      }
-      if (readonly_hload && has_hload) {
-        Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
-        Reg tmp = ra_scratch(as, rset_exclude(rset_exclude(allow, dest), tab));
-        SJMtSiteCache *cache = sj_mtcache_alloc(as->J, as->T);
-        intptr_t gen_ofs = (intptr_t)offsetof(global_State, sj_mt_gen_shifted) + GG_DISP2G;
-        MCLabel l_end, l_miss;
-        as->flagmcp = NULL;
-        checkmclim(as);
-        l_end = emit_label(as);
-        /* Cold MISS path (emitted backwards; ZERO hot-path reg evictions!): */
-        if (dest != RID_EAX) sj_emit_popr(as, RID_EAX);
-        if (dest != RID_ECX) sj_emit_popr(as, RID_ECX);
-        if (dest != RID_EDX) sj_emit_popr(as, RID_EDX);
-        if (dest != RID_EAX) emit_rr(as, XO_MOV, dest|REX_64, RID_EAX);
-        emit_call(as, lj_vm_mtsite_miss);
-        emit_loada(as, RID_EDX, ir_kstr(irkey));
-        sj_emit_popr(as, RID_ECX);
-        sj_emit_popr(as, RID_EAX);
-        sj_emit_pushr(as, dest);
-        sj_emit_pushr(as, tab);
-        if (dest != RID_EDX) sj_emit_pushr(as, RID_EDX);
-        if (dest != RID_ECX) sj_emit_pushr(as, RID_ECX);
-        if (dest != RID_EAX) sj_emit_pushr(as, RID_EAX);
-        l_miss = emit_label(as);
-        /* Hot HIT path (emitted backwards): 1 single L1D cache line! */
-        checkmclim(as);
-        emit_sjmp(as, l_end);
-        emit_gri(as, XG_ARITHi(XOg_ADD), dest|REX_64, 8);
-        emit_sjcc(as, CC_NE, l_miss);
-        emit_rmro(as, XO_CMP, tmp|REX_64, dest, 0);
-        emit_rr(as, XO_OR, tmp|REX_64, tab);
-        emit_rmro(as, XO_MOV, tmp|REX_64, RID_DISPATCH, (int32_t)gen_ofs);
-        emit_rr(as, XO_ARITH(XOg_ADD), dest|REX_64, tmp);
-        emit_loada(as, tmp, cache->entries);
-        emit_gri(as, XG_ARITHi(XOg_AND), dest, 0x1f0);
-        emit_shifti(as, XOg_SHR|REX_64, dest, 2);
-        emit_rr(as, XO_ARITH(XOg_XOR), dest|REX_64, tab);
-        emit_shifti(as, XOg_SHR|REX_64, dest, 5);
-        emit_rr(as, XO_MOV, dest|REX_64, tab);
-        return;
       }
     }
   }
@@ -1651,7 +1583,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   */
   {
     int sj_skip_bloom = (merge == IR_NE);
-    if (!sj_skip_bloom && merge == IR_NOP) {
+    if (!sj_skip_bloom && merge == 0) {
       IRRef href_ref = (IRRef)(ir - as->ir);
       if (href_ref + 1 < as->T->nins) {
         IRIns *next = ir + 1;
@@ -2040,67 +1972,6 @@ static void asm_ahustore(ASMState *as, IRIns *ir)
 {
   if (ir->r == RID_SINK)
     return;
-#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
-  /* R29A-P1: Non-guarding EVER_MT generation bump on IR_HSTORE (executes AFTER store).
-  ** Skipped for IR_NEWREF (already bumped in vm_newref_str_fast / lj_tab_newkey)
-  ** and freshly allocated tables with no intervening FSTORE/CALLS/CALLXS. */
-  if (ir->o == IR_HSTORE) {
-    IRIns *xref = IR(ir->op1);
-    if (xref->o == IR_HREF || xref->o == IR_HREFK) {
-      IRRef tabref = 0;
-      if (xref->o == IR_HREF) {
-        tabref = xref->op1;
-      } else if (IR(xref->op1)->o == IR_FLOAD &&
-                 IR(xref->op1)->op2 == IRFL_TAB_NODE) {
-        tabref = IR(xref->op1)->op1;
-      }
-      if (tabref == 0) {
-        as->flagmcp = NULL;
-        checkmclim(as);
-        emit_call(as, lj_vm_mt_gen_bump);
-      } else if (tabref > REF_BIAS && tabref < (IRRef)(ir - as->ir)) {
-        IRIns *irtab = IR(tabref);
-        int skip_fresh = 0;
-        if (irtab->o == IR_TNEW || irtab->o == IR_TDUP ||
-            (irtab->o == IR_CALLA && irtab->op2 == IRCALL_lj_tab_new_fb_jit)) {
-          IRRef r;
-          skip_fresh = 1;
-          for (r = tabref + 1; r < (IRRef)(ir - as->ir); r++) {
-            IROp o = IR(r)->o;
-            if (o == IR_FSTORE || o == IR_CALLS || o == IR_CALLXS) {
-              skip_fresh = 0;
-              break;
-            }
-          }
-        }
-        if (!skip_fresh) {
-          Reg tab = ra_alloc1(as, tabref, RSET_GPR);
-          MCLabel l_skip;
-          as->flagmcp = NULL;
-          checkmclim(as);
-          l_skip = emit_label(as);
-          emit_call(as, lj_vm_mt_gen_bump);
-          emit_sjcc(as, CC_Z, l_skip);
-          emit_i8(as, (int32_t)SJ_TAB_EVER_MT);
-          emit_rmro(as, XO_GROUP3b, XOg_TEST, tab, (int32_t)offsetof(GCtab, sj_fb_voted));
-        }
-      } else if (irref_isk(tabref) && IR(tabref)->o == IR_KGC &&
-                 irt_istab(IR(tabref)->t)) {
-        GCtab *kt = ir_ktab(IR(tabref));
-        Reg tmp = ra_scratch(as, RSET_GPR);
-        MCLabel l_skip;
-        as->flagmcp = NULL;
-        checkmclim(as);
-        l_skip = emit_label(as);
-        emit_call(as, lj_vm_mt_gen_bump);
-        emit_sjcc(as, CC_Z, l_skip);
-        emit_i8(as, (int32_t)SJ_TAB_EVER_MT);
-        emit_rmro(as, XO_GROUP3b, XOg_TEST, tmp, (int32_t)offsetof(GCtab, sj_fb_voted));
-        emit_loada(as, tmp, kt);
-      }
-    }
-  }
-#endif
   if (irt_isnum(ir->t)) {
     Reg src = ra_alloc1(as, ir->op2, RSET_FPR);
     asm_fuseahuref(as, ir->op1, RSET_GPR);

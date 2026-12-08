@@ -1192,7 +1192,67 @@ static void build_subroutines(BuildCtx *ctx)
   |->vmeta_call_ra:
   |  lea RA, [BASE+RA*8+16]
   |->vmeta_call:			// Resolve and call __call metamethod.
-  |  // BASE = old base, RA = new base, RC = nargs+1, PC = return
+  |  // BASE = old base, RA = new base, RD = nargs+1, PC = return
+#if defined(STARVEJIT) && LJ_GC64
+  |  // R30A-P5.1: Pure-ASM LJ_TTAB.__call probe + arg shift (skips C lj_meta_call!).
+  |  mov r8, [RA-16]
+  |  mov ITYPE, r8
+  |  sar ITYPE, 47
+  |  cmp ITYPEd, LJ_TTAB
+  |  jne >9
+  |  cleartp TAB:r8
+  |  mov TAB:r9, TAB:r8->metatable
+  |  test TAB:r9, TAB:r9
+  |  jz >9
+  |  mov STR:TMPR, [DISPATCH+DISPATCH_GL(gcroot)+8*(GCROOT_MMNAME+MM_call)]
+  |  mov ITYPEd, STR:TMPR->sid
+  |  mov r8d, TAB:r9->sj_str_bloom
+  |  bt r8d, ITYPEd
+  |  jnc >9
+  |  and ITYPEd, TAB:r9->hmask
+  |  imul ITYPEd, #NODE
+  |  add NODE:ITYPE, TAB:r9->node
+  |  settp r9, STR:TMPR, LJ_TSTR
+  |1:
+  |  cmp NODE:ITYPE->key, r9
+  |  je >2
+  |  mov NODE:ITYPE, NODE:ITYPE->next
+  |  test NODE:ITYPE, NODE:ITYPE
+  |  jnz <1
+  |  jmp >9
+  |2:
+  |  mov r9, NODE:ITYPE->val
+  |  mov ITYPE, r9
+  |  sar ITYPE, 47
+  |  cmp ITYPEd, LJ_TFUNC
+  |  jne >9
+  |  // Stack headroom check: new top = RA + RD*8 must be < L->maxstack.
+  |  mov L:TMPR, SAVE_L
+  |  lea ITYPE, [RA+NARGS:RD*8]
+  |  cmp ITYPE, L:TMPR->maxstack
+  |  jae >9
+  |  // Shift args [RA .. RA+(RD-2)*8] up by 1 slot: for (p = top; p > RA; p--) p[0] = p[-1].
+  |  lea TMPR, [RA+NARGS:RD*8-8]
+  |3:
+  |  cmp TMPR, RA
+  |  jbe >4
+  |  mov ITYPE, [TMPR-8]
+  |  mov [TMPR], ITYPE
+  |  sub TMPR, 8
+  |  jmp <3
+  |4:
+  |  mov r8, [RA-16]
+  |  mov [RA], r8			// arg0 = original callable table
+  |  mov [RA-16], r9			// func = resolved __call function
+  |  mov LFUNC:RB, r9
+  |  add NARGS:RDd, 1
+  |  cmp KBASE, BASE			// Continue with CALLT if flag set.
+  |  je ->BC_CALLT_Z
+  |  cleartp LFUNC:RB
+  |  mov BASE, RA
+  |  ins_call
+  |9:
+#endif
   |  mov TMP1d, NARGS:RDd		// Save RA, RC for us.
   |  mov RB, RA
   |.if X64WIN
@@ -1378,8 +1438,8 @@ static void build_subroutines(BuildCtx *ctx)
 #if defined(STARVEJIT) && LJ_GC64
   |  test byte TAB:RA->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz ->fff_fallback
-  |  cmp dword TAB:RB->sj_str_bloom, 0
-  |  jne ->fff_fallback
+  |  test word TAB:RB->sj_fb_slot, (SJ_TAB_UNMARKED_OOP + SJ_TAB_CONST_WATCHED)
+  |  jnz ->fff_fallback
 #endif
   |  mov TAB:RB->metatable, TAB:RA
   |  mov PC, [BASE-8]
@@ -3966,16 +4026,26 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
-  |  call ->vm_mt_gen_bump
   |6:
+  |  test word TAB:rcx->sj_fb_slot, SJ_TAB_CONST_WATCHED
+  |  jz >6
+  |  and word TAB:rcx->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_NO_CONST
+  |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+  |6:
+  |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |  jnz >3
   |  mov r8, TAB:rcx->metatable
   |  test r8, r8
-  |  jz >3
+  |  jz >5
   |  movzx r8d, byte TAB:r8->sj_fb_voted
   |  and r8d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
   |  cmp r8d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
-  |  jne >3
+  |  jne >5
   |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |  jmp >3
+  |5:
+  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_UNMARKED_OOP
   |3:
   |  mov64 r8, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r8
@@ -4017,16 +4087,26 @@ static void build_subroutines(BuildCtx *ctx)
   |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
   |  jz >7
   |  or byte STR:rdx->hashalg, SJ_STR_IN_MT
-  |  call ->vm_mt_gen_bump
   |7:
+  |  test word TAB:rcx->sj_fb_slot, SJ_TAB_CONST_WATCHED
+  |  jz >7
+  |  and word TAB:rcx->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_NO_CONST
+  |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+  |7:
+  |  test byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |  jnz >4
   |  mov r9, TAB:rcx->metatable
   |  test r9, r9
-  |  jz >4
+  |  jz >6
   |  movzx r9d, byte TAB:r9->sj_fb_voted
   |  and r9d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
   |  cmp r9d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
-  |  jne >4
+  |  jne >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
+  |  jmp >4
+  |6:
+  |  or word TAB:rcx->sj_fb_slot, SJ_TAB_UNMARKED_OOP
   |4:
   |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
   |  or rdx, r9
@@ -4493,16 +4573,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  shl r11d, 24
   |  or r10d, r11d
   |  mov dword TAB:rax->marked, r10d
-  |  xor edx, edx
-  |  cmp byte [rcx+(int)offsetof(SJProtoTpl, hbits)], SJ_TNEW_FB_MAX_HBITS
-  |  jae >2
   |  movzx edx, word [rcx+(int)offsetof(SJProtoTpl, fb_slot)]
-  |  test edx, edx
-  |  jz >2
   |  movzx r10d, byte [rcx+(int)offsetof(SJProtoTpl, fb_gen)]
   |  shl r10d, 16
   |  or edx, r10d
-  |2:
   |  mov dword TAB:rax->sj_fb_slot, edx
   |  mov qword TAB:rax->array, 0
   |  mov qword TAB:rax->metatable, 0
@@ -4857,100 +4931,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  add edx, r8d
   |  lea rax, NEXT_FAST_RES_PTR
   |  mov qword [rax+qword*1], LJ_TNIL
-  |  pop r9
-  |  pop r8
-  |  ret
-  |
-  |// R29A-P1: All-register-preserving 17-bit MT generation bumper (clobbers flags ONLY!).
-  |->vm_mt_gen_bump:
-  |  endbr
-  |  add dword [DISPATCH+DISPATCH_GL(sj_mt_gen_shifted)+4], 0x8000
-  |  jz >1
-  |  ret
-  |1:
-  |  push rbp
-  |  mov rbp, rsp
-  |  and rsp, -16
-  |  push rax; push rcx; push rdx; push r8; push r9; push r10; push r11
-  |.if X64WIN
-  |  sub rsp, 32 + 6*16 + 8
-  |  movdqa [rsp+32+0*16], xmm0; movdqa [rsp+32+1*16], xmm1
-  |  movdqa [rsp+32+2*16], xmm2; movdqa [rsp+32+3*16], xmm3
-  |  movdqa [rsp+32+4*16], xmm4; movdqa [rsp+32+5*16], xmm5
-  |  lea CARG1, [DISPATCH+GG_DISP2G]
-  |  call extern sj_mt_gen_wrap
-  |  movdqa xmm0, [rsp+32+0*16]; movdqa xmm1, [rsp+32+1*16]
-  |  movdqa xmm2, [rsp+32+2*16]; movdqa xmm3, [rsp+32+3*16]
-  |  movdqa xmm4, [rsp+32+4*16]; movdqa xmm5, [rsp+32+5*16]
-  |  add rsp, 32 + 6*16 + 8
-  |.else
-  |  push rsi; push rdi
-  |  sub rsp, 16*16 + 8
-  |  movdqa [rsp+0*16], xmm0;   movdqa [rsp+1*16], xmm1
-  |  movdqa [rsp+2*16], xmm2;   movdqa [rsp+3*16], xmm3
-  |  movdqa [rsp+4*16], xmm4;   movdqa [rsp+5*16], xmm5
-  |  movdqa [rsp+6*16], xmm6;   movdqa [rsp+7*16], xmm7
-  |  movdqa [rsp+8*16], xmm8;   movdqa [rsp+9*16], xmm9
-  |  movdqa [rsp+10*16], xmm10; movdqa [rsp+11*16], xmm11
-  |  movdqa [rsp+12*16], xmm12; movdqa [rsp+13*16], xmm13
-  |  movdqa [rsp+14*16], xmm14; movdqa [rsp+15*16], xmm15
-  |  lea CARG1, [DISPATCH+GG_DISP2G]
-  |  call extern sj_mt_gen_wrap
-  |  movdqa xmm0, [rsp+0*16];   movdqa xmm1, [rsp+1*16]
-  |  movdqa xmm2, [rsp+2*16];   movdqa xmm3, [rsp+3*16]
-  |  movdqa xmm4, [rsp+4*16];   movdqa xmm5, [rsp+5*16]
-  |  movdqa xmm6, [rsp+6*16];   movdqa xmm7, [rsp+7*16]
-  |  movdqa xmm8, [rsp+8*16];   movdqa xmm9, [rsp+9*16]
-  |  movdqa xmm10, [rsp+10*16]; movdqa xmm11, [rsp+11*16]
-  |  movdqa xmm12, [rsp+12*16]; movdqa xmm13, [rsp+13*16]
-  |  movdqa xmm14, [rsp+14*16]; movdqa xmm15, [rsp+15*16]
-  |  add rsp, 16*16 + 8
-  |  pop rdi; pop rsi
-  |.endif
-  |  pop r11; pop r10; pop r9; pop r8; pop rdx; pop rcx; pop rax
-  |  mov rsp, rbp
-  |  pop rbp
-  |  ret
-  |
-  |// R29A-P1: Shared register-preserving miss handler for SJMtSiteCache v2.
-  |// Input: rax = SJMtSiteEntry *entry, rcx = GCtab *mt, rdx = GCstr *kstr, DISPATCH.
-  |// Output: rax = TValue * (&node->val on hit, or &g->nilnode.val on miss).
-  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs and ALL 16 XMMs!
-  |->vm_mtsite_miss:
-  |  endbr
-  |  push r8
-  |  push r9
-  |  push r10
-  |  mov r8, rax			// r8 = SJMtSiteEntry *entry
-  |  mov eax, TAB:rcx->hmask
-  |  and eax, STR:rdx->sid
-  |  lea rax, [rax+rax*2]
-  |  shl rax, 3
-  |  add rax, TAB:rcx->node		// rax = Node *n
-  |  mov64 r9, ((uint64_t)LJ_TSTR << 47)
-  |  or r9, rdx			// r9 = tagged kstr
-  |1:
-  |  cmp NODE:rax->key, r9
-  |  je >2
-  |  mov rax, NODE:rax->next
-  |  test rax, rax
-  |  jnz <1
-  |  lea rax, [DISPATCH+DISPATCH_GL(nilnode.val)]
-  |  mov r10, LJ_TNIL
-  |  jmp >3
-  |2:
-  |  mov r10, [rax]
-  |3:
-  |  test byte TAB:rcx->sj_fb_voted, SJ_TAB_EVER_MT
-  |  jz >4
-  |  test byte TAB:rcx->marked, LJ_GC_WEAK
-  |  jnz >4
-  |  mov r9, [DISPATCH+DISPATCH_GL(sj_mt_gen_shifted)]
-  |  or r9, rcx
-  |  mov [r8+8], r10
-  |  mov [r8], r9
-  |4:
-  |  pop r10
   |  pop r9
   |  pop r8
   |  ret
@@ -6484,9 +6464,50 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <1
     |
     |5:  // String key?
-    |  cmp ITYPEd, LJ_TSTR; jne ->vmeta_tgetv
+    |  cmp ITYPEd, LJ_TSTR
+    |  jne >6
     |  cleartp STR:RC
     |  jmp ->BC_TGETS_Z
+    |6:
+#if defined(STARVEJIT) && LJ_GC64
+    |  // R30A-P5.3: Inline hashgcref probe for GC-object keys (LJ_TTAB/LJ_TUDATA/LJ_TFUNC/LJ_TTHREAD)!
+    |  cmp ITYPEd, LJ_TUDATA
+    |  jl ->vmeta_tgetv
+    |  cmp ITYPEd, LJ_TSTR
+    |  jge ->vmeta_tgetv
+    |  mov r8d, TAB:RB->hmask
+    |  test r8d, r8d
+    |  jz >7
+    |  mov r9d, RCd
+    |  mov TMPR, RC
+    |  shr TMPR, 32
+    |  xor r9d, TMPRd
+    |  rol TMPRd, 14
+    |  sub r9d, TMPRd
+    |  rol TMPRd, 5
+    |  xor TMPRd, r9d
+    |  rol r9d, 13
+    |  sub TMPRd, r9d
+    |  and TMPRd, r8d
+    |  imul TMPRd, #NODE
+    |  add NODE:TMPR, TAB:RB->node
+    |8:
+    |  cmp NODE:TMPR->key, RC
+    |  je >9
+    |  mov NODE:TMPR, NODE:TMPR->next
+    |  test NODE:TMPR, NODE:TMPR
+    |  jnz <8
+    |7:
+    |  mov ITYPE, LJ_TNIL
+    |  jmp <2
+    |9:
+    |  mov ITYPE, NODE:TMPR->val
+    |  cmp ITYPE, LJ_TNIL
+    |  je <2
+    |  jmp <1
+#else
+    |  jmp ->vmeta_tgetv
+#endif
     break;
   case BC_TGETS:
     |  ins_ABC	// RA = dst, RB = table, RC = str const (~)
@@ -6533,9 +6554,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:TMPR->nomm, 1<<MM_index
     |  jnz >9
 #if defined(STARVEJIT) && LJ_GC64
-    |  // R29A-P3.1: Inline SELFIDX metatable probe (avoids C lj_meta_tget on OOP calls!).
+    |  // R29A-P3.1 + R30A-P5.2: Inline SELFIDX metatable probe + absent-mt2 fast-nil!
     |  test byte TAB:TMPR->nomm, SJ_TAB_SELFIDX_BIT
     |  jz ->vmeta_tgets
+    |  mov r8, TAB:TMPR			// Save mt for absent fast-nil check.
     |  mov ITYPEd, STR:RC->sid
     |  and ITYPEd, TAB:TMPR->hmask
     |  imul ITYPEd, #NODE
@@ -6549,12 +6571,22 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test NODE:TMPR, NODE:TMPR
     |  jnz <7
     |  mov ITYPE, LJ_TNIL		// Keep ITYPE != LJ_TUDATA before vmeta_tgets!
-    |  jmp ->vmeta_tgets		// Absent in mt -> check base class in C!
+    |  mov TAB:TMPR, TAB:r8->metatable
+    |  test TAB:TMPR, TAB:TMPR
+    |  jz <2				// mt has no metatable -> guaranteed nil!
+    |  test byte TAB:TMPR->nomm, 1<<MM_index
+    |  jnz <2				// mt2 has no __index -> guaranteed nil!
+    |  jmp ->vmeta_tgets		// Check base class in C.
     |8:
     |  mov ITYPE, NODE:TMPR->val
     |  cmp ITYPE, LJ_TNIL
-    |  je ->vmeta_tgets		// Nil in mt -> fallback to C!
-    |  jmp <2
+    |  jne <2
+    |  mov TAB:TMPR, TAB:r8->metatable
+    |  test TAB:TMPR, TAB:TMPR
+    |  jz <2
+    |  test byte TAB:TMPR->nomm, 1<<MM_index
+    |  jnz <2
+    |  jmp ->vmeta_tgets		// Nil in mt with mt2.__index -> fallback to C!
 #else
     |  jmp ->vmeta_tgets		// Caveat: preserve STR:RC.
 #endif
@@ -6651,6 +6683,14 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
     |1:
+#if defined(STARVEJIT) && LJ_GC64
+    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
+    |  jz >9
+    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
+    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+    |9:
+#endif
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:  // Set array slot.
@@ -6667,9 +6707,77 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <1
     |
     |5:  // String key?
-    |  cmp ITYPEd, LJ_TSTR; jne ->vmeta_tsetv
+    |  cmp ITYPEd, LJ_TSTR
+    |  jne >6
     |  cleartp STR:RC
     |  jmp ->BC_TSETS_Z
+    |6:
+#if defined(STARVEJIT) && LJ_GC64
+    |  // R30A-P5.3: Inline hashgcref overwrite + empty-mainpos insert for GC-object keys!
+    |  cmp ITYPEd, LJ_TUDATA
+    |  jl ->vmeta_tsetv
+    |  cmp ITYPEd, LJ_TSTR
+    |  jge ->vmeta_tsetv
+    |  mov r8d, TAB:RB->hmask
+    |  test r8d, r8d
+    |  jz ->vmeta_tsetv
+    |  mov r9d, RCd
+    |  mov TMPR, RC
+    |  shr TMPR, 32
+    |  xor r9d, TMPRd
+    |  rol TMPRd, 14
+    |  sub r9d, TMPRd
+    |  rol TMPRd, 5
+    |  xor TMPRd, r9d
+    |  rol r9d, 13
+    |  sub TMPRd, r9d
+    |  and TMPRd, r8d
+    |  imul TMPRd, #NODE
+    |  add NODE:TMPR, TAB:RB->node
+    |  mov r8, NODE:TMPR		// Save mainpos in r8.
+    |4:
+    |  cmp NODE:TMPR->key, RC
+    |  je >8
+    |  mov NODE:TMPR, NODE:TMPR->next
+    |  test NODE:TMPR, NODE:TMPR
+    |  jnz <4
+    |  // Key not found: empty-mainpos insert on non-black, non-registry, no-__newindex table!
+    |  cmp aword [BASE+RA*8], LJ_TNIL
+    |  je ->vmeta_tsetv
+    |  mov TAB:TMPR, TAB:RB->metatable
+    |  test TAB:TMPR, TAB:TMPR
+    |  jz >9
+    |  test byte TAB:TMPR->nomm, 1<<MM_newindex
+    |  jz ->vmeta_tsetv
+    |9:
+    |  test byte TAB:RB->marked, LJ_GC_BLACK
+    |  jnz ->vmeta_tsetv
+    |  mov TMPR, [DISPATCH+DISPATCH_GL(registrytv)]
+    |  cleartp TAB:TMPR
+    |  cmp TAB:TMPR, TAB:RB
+    |  je ->vmeta_tsetv
+    |  cmp aword NODE:r8->val, LJ_TNIL
+    |  jne ->vmeta_tsetv
+    |  cmp aword NODE:r8->key, LJ_TNIL
+    |  jne ->vmeta_tsetv
+    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
+    |  jz >9
+    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
+    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+    |9:
+    |  mov NODE:r8->key, RC
+    |  mov ITYPE, [BASE+RA*8]
+    |  mov NODE:r8->val, ITYPE
+    |  ins_next
+    |8:
+    |  cmp aword NODE:TMPR->val, LJ_TNIL
+    |  je ->vmeta_tsetv			// Tombstone -> C for __newindex / key barrier.
+    |  mov RC, NODE:TMPR		// offsetof(Node, val) == 0 -> reuse const/barrier/store at <1!
+    |  jmp <1
+#else
+    |  jmp ->vmeta_tsetv
+#endif
     |
     |7:  // Table is black. Only barrierback if stored value is collectable and white.
     |  mov TMPR, [BASE+RA*8]
@@ -6708,18 +6816,18 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jz >9
     |  mov byte [DISPATCH+DISPATCH_GL(sj_mt2_index_epoch)], 1
     |9:
+    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
+    |  jz >9
+    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
+    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+    |9:
 #endif
 #endif
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
     |  mov byte TAB:RB->nomm, 0		// Clear metamethod cache.
-#if defined(STARVEJIT) && LJ_GC64
-    |  test byte TAB:RB->sj_fb_voted, SJ_TAB_EVER_MT
-    |  jz >9
-    |  call ->vm_mt_gen_bump
-    |9:
-#endif
     |  add NODE:TMPR, TAB:RB->node
     |  settp ITYPE, STR:RC, LJ_TSTR
     |1:
@@ -6837,6 +6945,14 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
     |1:
+#if defined(STARVEJIT) && LJ_GC64
+    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
+    |  jz >9
+    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
+    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+    |9:
+#endif
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:	 // Set array slot.
@@ -6877,6 +6993,14 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:
+#if defined(STARVEJIT) && LJ_GC64
+    |  test word TAB:RB->sj_fb_slot, SJ_TAB_CONST_WATCHED
+    |  jz >9
+    |  and word TAB:RB->sj_fb_slot, (~SJ_TAB_CONST_WATCHED & 0xffff)
+    |  or word TAB:RB->sj_fb_slot, SJ_TAB_NO_CONST
+    |  add dword [DISPATCH+DISPATCH_GL(sj_const_epoch)], 1
+    |9:
+#endif
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetr
     |  shl RCd, 3

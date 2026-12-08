@@ -2369,6 +2369,7 @@ LJFOLDF(fload_tab_tdup_node)
 }
 
 LJFOLD(FLOAD TNEW IRFL_TAB_BLOOM)
+LJFOLD(FLOAD TNEW IRFL_TAB_FBSLOT)
 LJFOLDF(fload_tab_tnew_bloom)
 {
   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&

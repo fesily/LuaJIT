@@ -384,7 +384,7 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
   g->gc.pause = LUAI_GCPAUSE;
   g->gc.stepmul = LUAI_GCMUL;
 #if defined(STARVEJIT) && LJ_GC64
-  g->sj_mt_gen_shifted = (1ULL << 47);
+  g->sj_const_epoch = 1;
   {
     const char *env = getenv("STARVEJIT_TNEW_PRESIZE");
     const char *tenv = getenv("STARVEJIT_TNEW_TEMPLATE");

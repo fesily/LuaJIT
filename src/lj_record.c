@@ -36,6 +36,7 @@
 #include "lj_vm.h"
 #include "lj_prng.h"
 #ifdef STARVEJIT
+#include "lj_gc.h"
 #include "lj_mjit.h"
 #endif
 
@@ -2264,6 +2265,58 @@ static int nommstr(jit_State *J, TRef key)
 
 #ifdef STARVEJIT
 #if LJ_GC64
+/* R30A-P6.2: Emit FSTORE(IRFL_TAB_NOMM, 0) unless an identical zero-store
+** to the same table already dominates with no intervening CALLS/CALLXS/FLOAD(NOMM). */
+static void sj_rec_zero_nomm(jit_State *J, TRef tab)
+{
+  IRRef tref = tref_ref(tab);
+  IRRef lim = J->chain[IR_CALLS];
+  IRRef ref;
+  if (J->sj_last_callxs_mut_ref > lim) lim = J->sj_last_callxs_mut_ref;
+  if (J->chain[IR_LOOP] > lim) lim = J->chain[IR_LOOP];
+  for (ref = J->chain[IR_FLOAD]; ref > lim; ref = IR(ref)->prev) {
+    if (IR(ref)->op2 == IRFL_TAB_NOMM) { lim = ref; break; }
+  }
+  for (ref = J->chain[IR_FSTORE]; ref > lim; ref = IR(ref)->prev) {
+    IRIns *st = IR(ref);
+    IRIns *fr = IR(st->op1);
+    if (fr->o == IR_FREF && fr->op2 == IRFL_TAB_NOMM && fr->op1 == tref &&
+        irref_isk(st->op2) && IR(st->op2)->i == 0)
+      return;  /* Already zeroed! */
+  }
+  {
+    TRef fref = emitir(IRT(IR_FREF, IRT_PGC), tab, IRFL_TAB_NOMM);
+    emitir(IRT(IR_FSTORE, IRT_U8), fref, lj_ir_kint(J, 0));
+  }
+}
+
+void sj_rec_check_const_write(jit_State *J, TRef tab_tr, GCtab *tab)
+{
+  global_State *g = J2G(J);
+  if (tref_isk(tab_tr)) {
+    if (tab->sj_fb_slot & SJ_TAB_CONST_WATCHED)
+      sj_tab_check_const_write(g, tab);
+    else
+      tab->sj_fb_slot |= (uint16_t)SJ_TAB_NO_CONST;
+    return;
+  }
+  {
+    IRRef tref = tref_ref(tab_tr);
+    IRIns *tir = IR(tref);
+    if (tir->o == IR_TNEW || tir->o == IR_TDUP ||
+        (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit))
+      return;  /* Freshly allocated table in this trace is never CONST_WATCHED. */
+  }
+  if (LJ_UNLIKELY(tab->sj_fb_slot & SJ_TAB_CONST_WATCHED))
+    sj_tab_check_const_write(g, tab);
+  {
+    TRef fbs = emitir(IRT(IR_FLOAD, IRT_U16), tab_tr, IRFL_TAB_FBSLOT);
+    TRef cbit = emitir(IRTI(IR_BAND), fbs,
+                       lj_ir_kint(J, (int32_t)SJ_TAB_CONST_WATCHED));
+    emitir(IRTGI(IR_EQ), cbit, lj_ir_kint(J, 0));
+  }
+}
+
 /* Maintain 100% soundness of SJ_TAB_NOMETA_INDEX across Tier-2 table stores
 ** that may write "__index" into an SJ_TAB_IS_MT2 table. */
 static void rec_check_mt2_write(jit_State *J, const RecordIndex *ix)
@@ -2558,6 +2611,43 @@ retry_table_idx:
       return TREF_NIL;
     }
   }
+#if defined(STARVEJIT) && LJ_GC64
+  /* R30A-P2: Per-table watched constant-table folding (_G, table, math, DEPLOYMODE, etc.)!
+  ** Uses per-table SJ_TAB_CONST_WATCHED (ZERO global epoch blast radius!) and only folds
+  ** non-nil reads (never watches empty/sparse caches on nil miss; skips __index since rawget!=nil).
+  ** Covers both constant tables (tref_isk) AND BC_GGET (FLOAD func.env)! */
+  if (ix->val == 0 && tref_isk(ix->key) &&
+      (tref_isk(ix->tab) ||
+       (IR(tref_ref(ix->tab))->o == IR_FLOAD &&
+        IR(tref_ref(ix->tab))->op2 == IRFL_FUNC_ENV))) {
+    GCtab *ct = tabV(&ix->tabv);
+    if (!(ct->sj_fb_slot & SJ_TAB_NO_CONST) && !(ct->marked & LJ_GC_WEAK)) {
+      cTValue *cv = lj_tab_get(J->L, ct, &ix->keyv);
+      if (!tvisnil(cv)) {
+        TRef kres = 0;
+        if (tvispri(cv)) {
+          kres = TREF_PRI(itype2irt(cv));
+        } else if (tvisnum(cv)) {
+          kres = lj_ir_knum_u64(J, cv->u64);
+        } else if (tvisstr(cv) || tvistab(cv) || tvisfunc(cv) || tvisudata(cv)) {
+          kres = lj_ir_kgc(J, gcV(cv), itype2irt(cv));
+        }
+        if (kres != 0) {
+          TRef ktab = tref_isk(ix->tab) ? ix->tab : lj_ir_kgc(J, obj2gco(ct), IRT_TAB);
+          TRef fbs, cbit;
+          if (!tref_isk(ix->tab))
+            emitir(IRTG(IR_EQ, IRT_TAB), ix->tab, ktab);
+          ct->sj_fb_slot |= (uint16_t)SJ_TAB_CONST_WATCHED;
+          fbs = emitir(IRT(IR_FLOAD, IRT_U16), ktab, IRFL_TAB_FBSLOT);
+          cbit = emitir(IRTI(IR_BAND), fbs,
+                        lj_ir_kint(J, (int32_t)SJ_TAB_CONST_WATCHED));
+          emitir(IRTGI(IR_NE), cbit, lj_ir_kint(J, 0));
+          return kres;
+        }
+      }
+    }
+  }
+#endif
 
   /* Record the key lookup. */
   xref = rec_idx_key(J, ix, &rbref, &rbguard);
@@ -2600,6 +2690,9 @@ retry_table_idx:
       lj_ir_rollback(J, rbref);  /* Rollback to eliminate hmask guard. */
       J->guardemit = rbguard;
     }
+#if defined(STARVEJIT) && LJ_GC64
+    sj_rec_check_const_write(J, ix->tab, tabV(&ix->tabv));
+#endif
 #if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
     if (tref_isnil(ix->val) && xrefop == IR_HREF) {
       int hasmm = 0;
@@ -2620,8 +2713,7 @@ retry_table_idx:
           emitir(IRTG(IR_EQ, IRT_NUM), ix->key, ix->key);  /* Guard !NaN. */
         emitir(IRT(IR_HSTORE, IRT_NIL), xref, TREF_NIL);
         if (!nommstr(J, ix->key)) {
-          TRef fref = emitir(IRT(IR_FREF, IRT_PGC), ix->tab, IRFL_TAB_NOMM);
-          emitir(IRT(IR_FSTORE, IRT_U8), fref, lj_ir_kint(J, 0));
+          sj_rec_zero_nomm(J, ix->tab);
           rec_check_mt2_write(J, ix);
         }
         rec_invalidate_prop_env(J, ix);
@@ -2720,8 +2812,12 @@ retry_table_idx:
       emitir(IRT(IR_TBAR, IRT_NIL), ix->tab, ix->key);
     /* Invalidate neg. metamethod cache for stores with certain string keys. */
     if (!nommstr(J, ix->key)) {
+#if defined(STARVEJIT) && LJ_GC64
+      sj_rec_zero_nomm(J, ix->tab);
+#else
       TRef fref = emitir(IRT(IR_FREF, IRT_PGC), ix->tab, IRFL_TAB_NOMM);
       emitir(IRT(IR_FSTORE, IRT_U8), fref, lj_ir_kint(J, 0));
+#endif
 #ifdef STARVEJIT
       rec_check_mt2_write(J, ix);
 #endif

@@ -81,6 +81,7 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
   GCtab *t = lj_lib_checktab(L, 1);
   int32_t n, i = (int32_t)lj_tab_len(t) + 1;
   int nargs = (int)((char *)L->top - (char *)L->base);
+  sj_tab_check_const_write(G(L), t);
   if (nargs != 2*sizeof(TValue)) {
     if (nargs != 3*sizeof(TValue))
       lj_err_caller(L, LJ_ERR_TABINS);
@@ -112,6 +113,7 @@ LJLIB_CF(table_remove)		LJLIB_REC(.)
   int32_t pos = lj_lib_optint(L, 2, len);
   if (pos < 1 || pos > len)
     return 0;
+  sj_tab_check_const_write(G(L), t);
   if ((uint32_t)len < t->asize) {
     /* Fast array-part path: O(1) pop or single memmove shift.
     ** NOBARRIER: only moves existing references already in t->array.
@@ -285,6 +287,7 @@ LJLIB_CF(table_sort)
 {
   GCtab *t = lj_lib_checktab(L, 1);
   int32_t n = (int32_t)lj_tab_len(t);
+  sj_tab_check_const_write(G(L), t);
   lua_settop(L, 2);
   if (!tvisnil(L->base+1))
     lj_lib_checkfunc(L, 2);
@@ -324,12 +327,9 @@ LJLIB_NOREG LJLIB_CF(table_clear)	LJLIB_REC(.)
   GCtab *t = lj_lib_checktab(L, 1);
 #ifdef STARVEJIT
   if (LJ_UNLIKELY(t == G(L)->sj_prop_env)) G(L)->sj_prop_builtins_ok = 0;
+  sj_tab_check_const_write(G(L), t);
 #endif
   lj_tab_clear(t);
-#if defined(STARVEJIT) && LJ_GC64
-  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
-    sj_mt_gen_bump(G(L));
-#endif
   return 0;
 }
 

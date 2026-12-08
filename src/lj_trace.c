@@ -148,9 +148,6 @@ GCtrace * LJ_FASTCALL lj_trace_alloc(lua_State *L, GCtrace *T)
   T2->sj_mcode_alloc_sz = 0;
   T2->sj_mcode_kbot = NULL;
   T2->sj_mcode_kbot_sz = 0;
-#if LJ_GC64
-  T2->sj_mtcaches = NULL;
-#endif
 #endif
   memcpy(p, T->ir + T->nk, szins);
   return T2;
@@ -176,9 +173,6 @@ static void trace_save(jit_State *J, GCtrace *T)
   TRACE_APPENDVEC(snapmap, nsnapmap, SnapEntry)
   J->cur.traceno = 0;
   J->cur.sj_pic = NULL;
-#if defined(STARVEJIT) && LJ_GC64
-  J->cur.sj_mtcaches = NULL;
-#endif
   J->curfinal = NULL;
   setgcrefp(J->trace[T->traceno], T);
   lj_gc_barriertrace(J2G(J), T->traceno);
@@ -187,41 +181,6 @@ static void trace_save(jit_State *J, GCtrace *T)
   perftools_addtrace(T);
 #endif
 }
-
-#if defined(STARVEJIT) && LJ_GC64
-SJMtSiteCache *sj_mtcache_alloc(jit_State *J, GCtrace *T)
-{
-  global_State *g = J2G(J);
-  SJMtSiteCache *c = (SJMtSiteCache *)lj_mem_new(J->L, sizeof(SJMtSiteCache));
-  SJMtSiteCache *head = (SJMtSiteCache *)g->sj_mtcache_head;
-  memset(c->entries, 0, sizeof(c->entries));
-  c->next = T->sj_mtcaches;
-  T->sj_mtcaches = c;
-  c->gprev = NULL;
-  c->gnext = head;
-  if (head != NULL)
-    head->gprev = c;
-  g->sj_mtcache_head = c;
-  return c;
-}
-
-void sj_mtcache_free_list(global_State *g, GCtrace *T)
-{
-  SJMtSiteCache *c = T->sj_mtcaches;
-  T->sj_mtcaches = NULL;
-  while (c != NULL) {
-    SJMtSiteCache *next = c->next;
-    if (c->gprev != NULL)
-      c->gprev->gnext = c->gnext;
-    else
-      g->sj_mtcache_head = c->gnext;
-    if (c->gnext != NULL)
-      c->gnext->gprev = c->gprev;
-    lj_mem_free(g, c, sizeof(SJMtSiteCache));
-    c = next;
-  }
-}
-#endif
 
 static void sj_pic_free_one(SJPIC *pic)
 {
@@ -261,9 +220,6 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
       pic = next;
     }
   }
-#if defined(STARVEJIT) && LJ_GC64
-  sj_mtcache_free_list(g, T);
-#endif
   if (T->traceno) {
     lj_gdbjit_deltrace(J, T);
     if (T->traceno < J->freetrace)
@@ -2310,9 +2266,6 @@ static void trace_stop(jit_State *J)
     J->cur.szmcode = 0;
 #ifdef STARVEJIT
     J->cur.sj_mcode_alloc_sz = 0;
-#if LJ_GC64
-    sj_mtcache_free_list(J2G(J), &J->cur);
-#endif
 #endif
     return;
 #endif
@@ -2388,9 +2341,6 @@ static int trace_abort(jit_State *J)
     lj_trace_free(J2G(J), J->curfinal);
     J->curfinal = NULL;
   }
-#if defined(STARVEJIT) && LJ_GC64
-  sj_mtcache_free_list(J2G(J), &J->cur);
-#endif
   if (tvisnumber(L->top-1))
     e = (TraceError)numberVint(L->top-1);
   if (e == LJ_TRERR_MCODELM) {
@@ -2983,9 +2933,19 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
       }
     }
   }
-  exd.J = J;
-  exd.exptr = exptr;
-  errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
+#ifdef STARVEJIT
+  if (LJ_LIKELY(!exitcode &&
+                !(T->snap[J->exitno].sj_flags & SJ_SNAP_HAS_SINK) &&
+                L->base + T->snap[J->exitno].topslot < tvref(L->maxstack))) {
+    exd.pc = lj_snap_restore_ex(J, exptr, 1);
+    errcode = 0;
+  } else
+#endif
+  {
+    exd.J = J;
+    exd.exptr = exptr;
+    errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
+  }
   if (errcode) {
 #ifdef STARVEJIT
     J->sj_exit_pic_key = 0;

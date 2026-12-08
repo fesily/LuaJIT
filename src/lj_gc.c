@@ -909,6 +909,7 @@ static void gc_clearweak_presep(global_State *g, GCobj *o)
   while (o) {
     GCtab *t = gco2tab(o);
     lj_assertG((t->marked & LJ_GC_WEAK), "clear of non-weak table");
+    sj_tab_check_const_write(g, t);
     if ((t->marked & LJ_GC_WEAKVAL)) {
       MSize i, asize = t->asize;
       for (i = 0; i < asize; i++) {
@@ -952,6 +953,7 @@ static void gc_clearweak(global_State *g, GCobj *o)
   while (o) {
     GCtab *t = gco2tab(o);
     lj_assertG((t->marked & LJ_GC_WEAK), "clear of non-weak table");
+    sj_tab_check_const_write(g, t);
     if ((t->marked & LJ_GC_WEAKVAL)) {
       MSize i, asize = t->asize;
       for (i = 0; i < asize; i++) {

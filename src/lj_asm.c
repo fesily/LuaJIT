@@ -1019,11 +1019,18 @@ static void asm_snap_alloc(ASMState *as, int snapno)
   SnapEntry *map = &as->T->snapmap[snap->mapofs];
   MSize n, nent = snap->nent;
   as->snapfilt1 = as->snapfilt2 = 0;
+#ifdef STARVEJIT
+  snap->sj_flags &= (uint8_t)~SJ_SNAP_HAS_SINK;
+#endif
   for (n = 0; n < nent; n++) {
     SnapEntry sn = map[n];
     IRRef ref = snap_ref(sn);
     if (!irref_isk(ref)) {
       asm_snap_alloc1(as, ref);
+#ifdef STARVEJIT
+      if (!(sn & SNAP_NORESTORE) && IR(ref)->r == RID_SUNK)
+        snap->sj_flags |= (uint8_t)SJ_SNAP_HAS_SINK;
+#endif
       if (LJ_SOFTFP && (sn & SNAP_SOFTFPNUM)) {
 	lj_assertA(irt_type(IR(ref+1)->t) == IRT_SOFTFP,
 		   "snap %d[%d] points to bad SOFTFP IR %04d",
@@ -1523,11 +1530,6 @@ static void asm_call(ASMState *as, IRIns *ir)
   if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_vm_next) {
     asm_vm_next_stub(as, ir, args[0], args[1]);
     return;
-  }
-  if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_clear) {
-    /* R29A-P1: Invalidate SJMtSiteCache on JIT table.clear(t) (runs AFTER call). */
-    checkmclim(as);
-    emit_call(as, lj_vm_mt_gen_bump);
   }
 #endif
   asm_setupresult(as, ir, ci);
@@ -2702,9 +2704,6 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   **    number of RENAMEs.
   */
   for (;;) {
-#if defined(STARVEJIT) && LJ_GC64
-    sj_mtcache_free_list(J2G(J), T);
-#endif
     as->mcp = as->mctop;
 #if LJ_TARGET_X64 && LJ_GC64
     {

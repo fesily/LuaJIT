@@ -197,6 +197,7 @@ typedef enum SJDirectRetKind {
 
 #define SJ_DCALL_NOFPRCLOBBER 0x01u  /* Leaf uses GPRs only (zero XMM clobber). */
 #define SJ_DCALL_PURE_READ    0x02u  /* No visible C state mutation. */
+#define SJ_DCALL_NO_TAB_MUT   0x04u  /* Does not mutate/rehash any Lua table (e.g. net_* ctors). */
 
 #define SJ_DIRECT_MAX_NATIVE_ARGS 4
 

@@ -242,8 +242,13 @@ typedef struct SnapShot {
 #ifdef STARVEJIT
   uint8_t sj_tc_slot[2]; /* Relative baseslots with recorded tail calls. */
   uint8_t sj_tc_cnt[2];  /* Tail call count at each recorded baseslot. */
+  uint8_t sj_flags;      /* R30A-P6.1: SJ_SNAP_HAS_SINK etc. */
 #endif
 } SnapShot;
+
+#ifdef STARVEJIT
+#define SJ_SNAP_HAS_SINK	0x01u
+#endif
 
 #define SNAPCOUNT_DONE	255	/* Already compiled and linked a side trace. */
 
@@ -350,22 +355,6 @@ typedef struct SJPIC {
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
 } SJPIC;
 
-#if defined(STARVEJIT) && LJ_GC64
-#define SJ_MTSITE_SLOTS		32u
-#define SJ_MTSITE_MASK		(SJ_MTSITE_SLOTS - 1u)
-typedef struct SJMtSiteEntry {
-  uint64_t mt_and_gen;	/* (gen17 << 47) | (uintptr_t)mt; 0 = empty */
-  uint64_t val;		/* Cached TValue (Node.val or LJ_TNIL if absent) */
-} SJMtSiteEntry;
-
-typedef struct SJMtSiteCache {
-  struct SJMtSiteCache *next;	/* Singly-linked list owned by GCtrace. */
-  struct SJMtSiteCache *gnext;	/* Doubly-linked global list on global_State. */
-  struct SJMtSiteCache *gprev;
-  SJMtSiteEntry entries[SJ_MTSITE_SLOTS];
-} SJMtSiteCache;
-#endif
-
 /* Trace object. */
 typedef struct GCtrace {
   GCHeader;
@@ -414,9 +403,6 @@ typedef struct GCtrace {
   MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
   MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
   MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
-#if LJ_GC64
-  struct SJMtSiteCache *sj_mtcaches; /* R29A-P1: Per-site MT caches owned by trace. */
-#endif
 #endif
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */

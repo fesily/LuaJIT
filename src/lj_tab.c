@@ -339,15 +339,9 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
     t->gct = ~LJ_TTAB;
     t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
     t->colo = colo_hash ? (int8_t)(SJ_TAB_COLO_HASH | ptpl->hbits) : 0;
-    if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
-      t->sj_fb_slot = ptpl->fb_slot;
-      t->sj_fb_gen = ptpl->fb_gen;
-      t->sj_fb_voted = 0;
-    } else {
-      t->sj_fb_slot = 0;
-      t->sj_fb_gen = 0;
-      t->sj_fb_voted = 0;
-    }
+    t->sj_fb_slot = ptpl->fb_slot;
+    t->sj_fb_gen = ptpl->fb_gen;
+    t->sj_fb_voted = 0;
     setmref(t->array, NULL);
     setgcrefnull(t->metatable);
     t->asize = 0;
@@ -364,15 +358,9 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
       t->gct = ~LJ_TTAB;
       t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
       t->colo = (int8_t)(SJ_TAB_COLO_HASH | ptpl->hbits);
-      if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
-        t->sj_fb_slot = ptpl->fb_slot;
-        t->sj_fb_gen = ptpl->fb_gen;
-        t->sj_fb_voted = 0;
-      } else {
-        t->sj_fb_slot = 0;
-        t->sj_fb_gen = 0;
-        t->sj_fb_voted = 0;
-      }
+      t->sj_fb_slot = ptpl->fb_slot;
+      t->sj_fb_gen = ptpl->fb_gen;
+      t->sj_fb_voted = 0;
       setmref(t->array, NULL);
       setgcrefnull(t->metatable);
       t->asize = 0;
@@ -386,15 +374,9 @@ GCtab * LJ_FASTCALL lj_tab_dup_skel(lua_State *L, const SJProtoTpl *ptpl)
       t->gct = ~LJ_TTAB;
       t->nomm = ptpl->nomm_safe ? SJ_TAB_NOMM_INIT : 0;
       t->colo = 0;
-      if (ptpl->hbits < SJ_TNEW_FB_MAX_HBITS && ptpl->fb_slot != 0) {
-        t->sj_fb_slot = ptpl->fb_slot;
-        t->sj_fb_gen = ptpl->fb_gen;
-        t->sj_fb_voted = 0;
-      } else {
-        t->sj_fb_slot = 0;
-        t->sj_fb_gen = 0;
-        t->sj_fb_voted = 0;
-      }
+      t->sj_fb_slot = ptpl->fb_slot;
+      t->sj_fb_gen = ptpl->fb_gen;
+      t->sj_fb_voted = 0;
       setmref(t->array, NULL);
       setgcrefnull(t->metatable);
       t->asize = 0;
@@ -559,7 +541,17 @@ static void sj_tpl_build(lua_State *L, global_State *g, SJTNewFB *fb,
   ptpl->nomm_safe = nomm_safe;
   ptpl->fb_gen = fb->gen;
   ptpl->retired = 0;
-  ptpl->fb_slot = (hbits < SJ_TNEW_FB_MAX_HBITS) ? (uint16_t)(fb_slot_idx + 1u) : 0;
+  {
+    uint16_t fbs = (uint16_t)(fb_slot_idx + 1u);
+    for (i = 0; i < hsize; i++) {
+      if (tvisstr(&raw_nodes[i].key) &&
+          !(strV(&raw_nodes[i].key)->hashalg & SJ_STR_IN_OOP_INST)) {
+        fbs |= (uint16_t)SJ_TAB_UNMARKED_OOP;
+        break;
+      }
+    }
+    ptpl->fb_slot = fbs;
+  }
   if (nchains > 0) {
     memcpy(ptpl->chain_src, csrc, nchains);
     memcpy(ptpl->chain_dst, cdst, nchains);
@@ -1060,6 +1052,8 @@ GCtab * LJ_FASTCALL lj_tab_dup_slab_slow(lua_State *L, const GCtab *kt)
     d = (char *)node - (char *)knode;
     t->sj_freetop_ofs = kt->sj_freetop_ofs;
     t->sj_str_bloom = kt->sj_str_bloom;
+    if (kt->sj_fb_slot & SJ_TAB_UNMARKED_OOP)
+      t->sj_fb_slot |= (uint16_t)SJ_TAB_UNMARKED_OOP;
     for (i = 0; i <= hmask; i++) {
       Node *kn = &knode[i];
       Node *n = &node[i];
@@ -1149,6 +1143,8 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 #if defined(STARVEJIT) && LJ_GC64
     t->sj_freetop_ofs = kt->sj_freetop_ofs;
     t->sj_str_bloom = kt->sj_str_bloom;
+    if (kt->sj_fb_slot & SJ_TAB_UNMARKED_OOP)
+      t->sj_fb_slot |= (uint16_t)SJ_TAB_UNMARKED_OOP;
 #else
     setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
 #endif
@@ -1178,6 +1174,7 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
   t->nomm = SJ_TAB_NOMM_INIT;
 #if LJ_GC64
   t->sj_str_bloom = 0;
+  t->sj_fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
 #endif
 #endif
 }
@@ -1187,10 +1184,7 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
 #ifdef STARVEJIT
   g->sj_mjit_gc_epoch++;
-#if LJ_GC64
-  if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
-    sj_mt_gen_bump(g);
-#endif
+  sj_tab_check_const_write(g, t);
 #endif
 #if defined(STARVEJIT) && LJ_GC64
   if (t->colo & SJ_TAB_COLO_HASH) {
@@ -1485,30 +1479,34 @@ static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
 #if defined(STARVEJIT) && LJ_GC64
 static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 {
-  if (t->sj_fb_slot) {
+  uint16_t hi_flags = (uint16_t)(t->sj_fb_slot & ~SJ_TAB_FB_SLOT_MASK);
+  uint32_t fb_slot = (uint32_t)(t->sj_fb_slot & SJ_TAB_FB_SLOT_MASK);
+  if (fb_slot != 0 || (hi_flags & SJ_TAB_IS_TPL)) {
     global_State *g = G(L);
     if (g->sj_tnew_presize && g->sj_tnew_fb) {
-      uint32_t fb_slot = t->sj_fb_slot;
       uint8_t fb_gen = t->sj_fb_gen;
       SJTNewFB *fb;
-      if (LJ_UNLIKELY(fb_slot & 0x8000u)) {
-        uint32_t tidx = fb_slot & 0x7fffu;
+      if (LJ_UNLIKELY(hi_flags & SJ_TAB_IS_TPL)) {
+        uint32_t tidx = (uint32_t)(t->sj_fb_slot & 0x7fffu);
         if (tidx >= 1u && tidx <= g->sj_tpl_count && g->sj_tpl_pool != NULL) {
           SJProtoTpl *ptpl = &g->sj_tpl_pool[tidx - 1u];
-          if (ptpl->fb_slot >= 1u && ptpl->fb_slot <= SJ_TNEW_FB_SLOTS) {
-            fb_slot = ptpl->fb_slot;
+          uint32_t pslot = (uint32_t)(ptpl->fb_slot & SJ_TAB_FB_SLOT_MASK);
+          if (pslot >= 1u && pslot <= SJ_TNEW_FB_SLOTS) {
+            fb_slot = pslot;
             fb_gen = ptpl->fb_gen;
-            t->sj_fb_slot = (uint16_t)fb_slot;
+            t->sj_fb_slot = (uint16_t)((hi_flags & (uint16_t)~SJ_TAB_IS_TPL) | fb_slot);
             t->sj_fb_gen = fb_gen;
           } else {
-            t->sj_fb_slot = 0;
+            t->sj_fb_slot = (uint16_t)(hi_flags & (uint16_t)~SJ_TAB_IS_TPL);
             return;
           }
         } else {
-          t->sj_fb_slot = 0;
+          t->sj_fb_slot = (uint16_t)(hi_flags & (uint16_t)~SJ_TAB_IS_TPL);
           return;
         }
       }
+      if (fb_slot == 0 || fb_slot > SJ_TNEW_FB_SLOTS)
+        return;
       fb = &g->sj_tnew_fb[fb_slot - 1u];
       if (fb_gen == fb->gen) {
 	uint8_t flags = t->sj_fb_voted & (uint8_t)SJ_TAB_FB_VOTED_FLAGS;
@@ -1556,7 +1554,7 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 	}
 	t->sj_fb_voted = (uint8_t)(flags | ((voted_a & 0x03u) << 4) | (voted_h & 0x07u));
       } else {
-	t->sj_fb_slot = 0;
+	t->sj_fb_slot &= (uint16_t)~SJ_TAB_FB_SLOT_MASK;
       }
     }
   }
@@ -1564,15 +1562,15 @@ static void sj_tab_rehash_vote(lua_State *L, GCtab *t, uint32_t asize, uint32_t 
 #endif
 
 #if defined(STARVEJIT) && LJ_GC64
-static const SJProtoTpl *sj_tab_match_skel(global_State *g, GCtab *t)
+static SJProtoTpl *sj_tab_match_skel(global_State *g, GCtab *t)
 {
-  uint32_t fb_slot = t->sj_fb_slot;
+  uint32_t fb_slot = (uint32_t)(t->sj_fb_slot & SJ_TAB_FB_SLOT_MASK);
   if (fb_slot >= 1u && fb_slot <= SJ_TNEW_FB_SLOTS &&
       g->sj_tnew_fb != NULL && g->sj_tpl_pool != NULL) {
     SJTNewFB *fb = &g->sj_tnew_fb[fb_slot - 1u];
     if (fb->gen == t->sj_fb_gen && fb->tpl_state == 3u &&
         fb->tpl_id >= 1u && fb->tpl_id <= g->sj_tpl_count) {
-      const SJProtoTpl *ptpl = &g->sj_tpl_pool[fb->tpl_id - 1u];
+      SJProtoTpl *ptpl = &g->sj_tpl_pool[fb->tpl_id - 1u];
       if ((uint32_t)ptpl->hsize - 1u == t->hmask && ptpl->raw_nodes != NULL)
         return ptpl;
     }
@@ -1588,7 +1586,7 @@ void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t)
   if (t == NULL || (t->sj_fb_voted & SJ_TAB_EVER_MT))
     return;
   ptpl = sj_tab_match_skel(g, t);
-  t->sj_fb_slot = 0;  /* Metatables do not participate in TNEW(0,0) presize voting. */
+  t->sj_fb_slot &= (uint16_t)~SJ_TAB_FB_SLOT_MASK;  /* Metatables do not participate in TNEW(0,0) presize voting. */
   t->sj_fb_voted = (uint8_t)((t->sj_fb_voted & SJ_TAB_FB_VOTED_FLAGS) | SJ_TAB_EVER_MT);
   if (t->hmask > 0) {
     Node *node = noderef(t->node);
@@ -1637,8 +1635,8 @@ void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t)
 
 void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
 {
-  const SJProtoTpl *ptpl;
-  if (LJ_LIKELY(!t || !mt || t->sj_str_bloom == 0 || g->sj_oop_inst_disabled))
+  SJProtoTpl *ptpl;
+  if (LJ_LIKELY(!t || !mt || !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP) || g->sj_oop_inst_disabled))
     return;
   if ((mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) !=
       (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
@@ -1660,25 +1658,22 @@ void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
         }
       }
     }
+    if (ptpl != NULL && (ptpl->fb_slot & SJ_TAB_UNMARKED_OOP)) {
+      uint32_t j, hsize = ptpl->hsize;
+      for (j = 0; j < hsize; j++) {
+        if (tvisstr(&ptpl->raw_nodes[j].key))
+          strV(&ptpl->raw_nodes[j].key)->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
+      }
+      ptpl->fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
+    }
   }
+  t->sj_fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
 }
 
 void LJ_FASTCALL sj_tab_mark_oop_inst_jit(lua_State *L, GCtab *t)
 {
   if (t != NULL)
     sj_tab_mark_oop_inst(G(L), t, tabref(t->metatable));
-}
-
-void LJ_FASTCALL sj_mt_gen_wrap(global_State *g)
-{
-#if LJ_HASJIT
-  SJMtSiteCache *c = (SJMtSiteCache *)g->sj_mtcache_head;
-  while (c != NULL) {
-    memset(c->entries, 0, sizeof(c->entries));
-    c = c->gnext;
-  }
-#endif
-  g->sj_mt_gen_shifted = (1ULL << 47);
 }
 #endif
 
@@ -1803,12 +1798,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 #if LJ_GC64
     if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
       s->hashalg |= (uint8_t)SJ_STR_IN_MT;
-    {
-      GCtab *tmt = tabref(t->metatable);
-      if (tmt && (tmt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
-                 (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
-        s->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-    }
+    sj_tab_on_str_insert(t, s);
 #endif
     if (LJ_LIKELY(hmask != 0)) {
       Node *nodebase = noderef(t->node);
@@ -1967,12 +1957,7 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
   sj_tab_check_mt2_write(g, t);
   if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
     key->hashalg |= (uint8_t)SJ_STR_IN_MT;
-  {
-    GCtab *tmt = tabref(t->metatable);
-    if (tmt && (tmt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
-               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
-      key->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-  }
+  sj_tab_on_str_insert(t, key);
   if (LJ_LIKELY(hmask != 0)) {
     Node *nodebase = noderef(t->node);
     Node *n = &nodebase[key->sid & hmask];
@@ -2313,6 +2298,7 @@ TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
   Node *n;
+  sj_tab_check_const_write(G(L), t);
   k.n = (lua_Number)key;
   n = hashnum(t, &k);
   do {
@@ -2673,12 +2659,7 @@ LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
 #if LJ_GC64
     if (LJ_UNLIKELY(t->sj_fb_voted & SJ_TAB_EVER_MT))
       s->hashalg |= (uint8_t)SJ_STR_IN_MT;
-    {
-      GCtab *tmt = tabref(t->metatable);
-      if (tmt && (tmt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
-                 (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
-        s->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-    }
+    sj_tab_on_str_insert(t, s);
 #endif
     setudataV(L, tv, ud);
     lj_gc_anybarriert(L, t);
@@ -2746,7 +2727,7 @@ LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
   t->gct = ~LJ_TTAB;
   t->nomm = 0;
   t->colo = (int8_t)(SJ_TAB_COLO_HASH | 1u);
-  t->sj_fb_slot = 0;
+  t->sj_fb_slot = (s->hashalg & SJ_STR_IN_OOP_INST) ? 0 : (uint16_t)SJ_TAB_UNMARKED_OOP;
   t->sj_fb_gen = 0;
   t->sj_fb_voted = 0;
   setmref(t->array, NULL);

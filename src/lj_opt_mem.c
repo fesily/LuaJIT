@@ -902,16 +902,18 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
     lim = sj_last_uv_barrier(J, lim);
   else
     lim = sj_last_ccall(J, lim);
-  if (fid == IRFL_STR_HASHALG) {
-    /* Any C call or string-key IR_NEWREF may insert into an SJ_TAB_EVER_MT table
-    ** and flip SJ_STR_IN_MT from 0 to 1! Otherwise 100% CSE'd & LICM-hoisted. */
+  if (fid == IRFL_STR_HASHALG || fid == IRFL_TAB_FBSLOT) {
+    /* Any C call or string-key IR_NEWREF may flip SJ_STR_IN_MT/SJ_TAB_UNMARKED_OOP!
+    ** Otherwise 100% CSE'd & LICM-hoisted. */
     if (J->chain[IR_CALLS] > lim) lim = J->chain[IR_CALLS];
-    if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
+    if (J->sj_last_callxs_mut_ref > lim) lim = J->sj_last_callxs_mut_ref;
     if (J->chain[IR_NEWREF] > lim) {
       IRRef nref = J->chain[IR_NEWREF];
       while (nref > lim) {
         IRIns *nr = IR(nref);
-        if (irt_isstr(IR(nr->op2)->t)) {
+        if (irt_isstr(IR(nr->op2)->t) &&
+            (fid == IRFL_STR_HASHALG ||
+             oref == nr->op1 || aa_table(J, oref, nr->op1) != ALIAS_NO)) {
           lim = nref;
           break;
         }

@@ -1152,10 +1152,12 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 
   res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
   {
-    int mutates_lua = (de->ret_kind == SJ_DRET_UDATA);
+    int mutates_lua = (de->ret_kind == SJ_DRET_UDATA &&
+                       !(de->flags & SJ_DCALL_NO_TAB_MUT));
     for (i = 0; !mutates_lua && i < de->nnative_args; i++) {
       uint8_t ak = de->arg_kinds[i];
-      if (ak == SJ_DARG_LUA_STATE || ak == SJ_DARG_TAB_PTR)
+      if (ak == SJ_DARG_TAB_PTR ||
+          (ak == SJ_DARG_LUA_STATE && !(de->flags & SJ_DCALL_NO_TAB_MUT)))
         mutates_lua = 1;
     }
     if (mutates_lua)
@@ -1665,10 +1667,15 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
         }
       }
       if (!fresh_empty) {
-        if (tab->sj_str_bloom == 0) {
-          TRef bl = emitir(IRTI(IR_FLOAD), tr, IRFL_TAB_BLOOM);
-          emitir(IRTGI(IR_EQ), bl, lj_ir_kint(J, 0));
+        if (LJ_UNLIKELY(tab->sj_fb_slot & SJ_TAB_CONST_WATCHED))
+          sj_tab_check_const_write(J2G(J), tab);
+        if (!(tab->sj_fb_slot & SJ_TAB_UNMARKED_OOP)) {
+          TRef fbs = emitir(IRT(IR_FLOAD, IRT_U16), tr, IRFL_TAB_FBSLOT);
+          TRef ubit = emitir(IRTI(IR_BAND), fbs,
+                             lj_ir_kint(J, (int32_t)(SJ_TAB_UNMARKED_OOP | SJ_TAB_CONST_WATCHED)));
+          emitir(IRTGI(IR_EQ), ubit, lj_ir_kint(J, 0));
         } else {
+          sj_rec_check_const_write(J, tr, tab);
           sj_tab_mark_oop_inst(J2G(J), tab, mtab);
           sj_need_mark_oop = 1;
         }
@@ -3283,6 +3290,9 @@ static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
       } else {
         rd->nres = 0;
       }
+#if LJ_GC64
+      sj_rec_check_const_write(J, trtab, t);
+#endif
       lj_ir_call(J, IRCALL_lj_tab_remove_shift, trtab, trpos, trlen);
       J->needsnap = 1;
     }
@@ -3339,6 +3349,9 @@ static void LJ_FASTCALL recff_table_clear(jit_State *J, RecordFFData *rd)
       else
         emitir(IRTG(IR_NE, IRT_TAB), tr, lj_ir_ktab(J, J2G(J)->sj_prop_env));
     }
+#endif
+#if LJ_GC64
+    sj_rec_check_const_write(J, tr, tabV(&rd->argv[0]));
 #endif
     lj_ir_call(J, IRCALL_lj_tab_clear, tr);
     J->needsnap = 1;

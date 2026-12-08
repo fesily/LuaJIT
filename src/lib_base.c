@@ -136,6 +136,7 @@ LJLIB_ASM(setmetatable)		LJLIB_REC(.)
     lj_err_caller(L, LJ_ERR_PROTMT);
   setgcref(t->metatable, obj2gco(mt));
   sj_tab_clear_nometa_index(t);
+  sj_tab_check_const_write(G(L), t);
   if (mt) {
 #ifdef STARVEJIT
     sj_tab_mark_ever_mt(G(L), mt);

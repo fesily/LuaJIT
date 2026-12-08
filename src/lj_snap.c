@@ -182,6 +182,7 @@ static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
 #ifdef STARVEJIT
   snap->sj_tc_slot[0] = snap->sj_tc_slot[1] = 0;
   snap->sj_tc_cnt[0] = snap->sj_tc_cnt[1] = 0;
+  snap->sj_flags = 0;
   if (J->sj_tc_rec_len > 0) {
     int start = J->sj_tc_rec_len > 2 ? (int)J->sj_tc_rec_len - 2 : 0;
     int dst = 0, idx;
@@ -1039,7 +1040,11 @@ static void snap_unsink(jit_State *J, GCtrace *T, ExitState *ex,
 }
 
 /* Restore interpreter state from exit state with the help of a snapshot. */
+#ifdef STARVEJIT
+const BCIns *lj_snap_restore_ex(jit_State *J, void *exptr, int direct)
+#else
 const BCIns *lj_snap_restore(jit_State *J, void *exptr)
+#endif
 {
   ExitState *ex = (ExitState *)exptr;
   SnapNo snapno = J->exitno;  /* For now, snapno == exitno. */
@@ -1061,13 +1066,22 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   /* Set interpreter PC to the next PC to get correct error messages.
   ** But not for returns or tail calls, since pc+1 may be out-of-range.
   */
-  setcframe_pc(L->cframe, bc_isret_or_tail(bc_op(*pc)) ? pc : pc+1);
-  setcframe_pc(cframe_raw(cframe_prev(L->cframe)), pc);
-
-  /* Make sure the stack is big enough for the slots from the snapshot. */
-  if (LJ_UNLIKELY(L->base + snap->topslot >= tvref(L->maxstack))) {
-    L->top = curr_topL(L);
-    lj_state_growstack(L, snap->topslot - curr_proto(L)->framesize);
+#ifdef STARVEJIT
+  if (direct) {
+    /* R30A-P6.1: Direct no-cpcall exit — L->cframe IS the live trace cframe. */
+    setcframe_pc(cframe_raw(L->cframe), pc);
+    lj_assertJ(L->base + snap->topslot < tvref(L->maxstack),
+               "stack overflow in direct snap_restore");
+  } else
+#endif
+  {
+    setcframe_pc(L->cframe, bc_isret_or_tail(bc_op(*pc)) ? pc : pc+1);
+    setcframe_pc(cframe_raw(cframe_prev(L->cframe)), pc);
+    /* Make sure the stack is big enough for the slots from the snapshot. */
+    if (LJ_UNLIKELY(L->base + snap->topslot >= tvref(L->maxstack))) {
+      L->top = curr_topL(L);
+      lj_state_growstack(L, snap->topslot - curr_proto(L)->framesize);
+    }
   }
 
   /* Fill stack slots with data from the registers and spill slots. */
@@ -1083,6 +1097,9 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
       IRIns *ir = &T->ir[ref];
       if (ir->r == RID_SUNK) {
 	MSize j;
+#ifdef STARVEJIT
+	lj_assertJ(!direct, "sunk allocation in direct snap_restore");
+#endif
 	for (j = 0; j < n; j++)
 	  if (snap_ref(map[j]) == ref) {  /* De-duplicate sunk allocations. */
 	    copyTV(L, o, &frame[snap_slot(map[j])]);
@@ -1140,6 +1157,13 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   }
   return pc;
 }
+
+#ifdef STARVEJIT
+const BCIns *lj_snap_restore(jit_State *J, void *exptr)
+{
+  return lj_snap_restore_ex(J, exptr, 0);
+}
+#endif
 
 #undef emitir_raw
 #undef emitir
