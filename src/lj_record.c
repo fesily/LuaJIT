@@ -2777,14 +2777,19 @@ retry_table_idx:
     GCstr *ks = strV(&ix->keyv);
     if (mt && (mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT) &&
+        !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP) &&
         (ks->hashalg & SJ_STR_IN_OOP_INST) == 0) {
       TRef dis = emitir(IRT(IR_XLOAD, IRT_U8),
                         lj_ir_kptr(J, &J2G(J)->sj_oop_inst_disabled), 0);
+      TRef tfbs = emitir(IRT(IR_FLOAD, IRT_U16), ix->tab, IRFL_TAB_FBSLOT);
+      TRef ubit = emitir(IRTI(IR_BAND), tfbs,
+                         lj_ir_kint(J, (int32_t)SJ_TAB_UNMARKED_OOP));
       TRef mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), ix->tab, IRFL_TAB_META);
       TRef mfl, mbit, ha, hbit;
       lj_assertJ(lj_tab_getstr(t, ks) == NULL || tvisnil(lj_tab_getstr(t, ks)),
                  "SJ_STR_IN_OOP_INST false negative on key %s", strdata(ks));
       emitir(IRTGI(IR_EQ), dis, lj_ir_kint(J, 0));
+      emitir(IRTGI(IR_EQ), ubit, lj_ir_kint(J, 0));
       emitir(IRTG(IR_NE, IRT_TAB), mt_tr, lj_ir_knull(J, IRT_TAB));
       mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt_tr, IRFL_TAB_SJFLAGS);
       mbit = emitir(IRTI(IR_BAND), mfl,

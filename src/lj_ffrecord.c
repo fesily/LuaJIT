@@ -1701,22 +1701,25 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
           }
         }
       }
-      if ((mtab->sj_fb_voted & need_mt_flags) == need_mt_flags &&
-          (!tref_isk(mt) || (need_mt_flags & SJ_TAB_NO_WEAK_MT))) {
-        TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_SJFLAGS);
-        TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)need_mt_flags));
-        emitir(IRTGI(IR_EQ), mbit, lj_ir_kint(J, (int32_t)need_mt_flags));
+      if ((mtab->sj_fb_voted & need_mt_flags) == need_mt_flags) {
+        if (!tref_isk(mt) || (need_mt_flags & SJ_TAB_NO_WEAK_MT)) {
+          TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt, IRFL_TAB_SJFLAGS);
+          TRef mbit = emitir(IRTI(IR_BAND), mfl, lj_ir_kint(J, (int32_t)need_mt_flags));
+          emitir(IRTGI(IR_EQ), mbit, lj_ir_kint(J, (int32_t)need_mt_flags));
+        }
+      } else if (!tref_isk(mt)) {
+        /* Recorded metatable failed sj_tab_mark_ever_mt (e.g. had string tombstone);
+        ** never let a polymorphic dynamic mt bypass sj_tab_mark_ever_mt. */
+        lj_trace_err(J, LJ_TRERR_NYIFFU);
       }
       if (!tref_isk(tr)) {
         IRRef tref = tref_ref(tr);
         IRIns *tir = IR(tref);
-        if ((tir->o == IR_TNEW ||
-             (tir->o == IR_CALLA && tir->op2 == IRCALL_lj_tab_new_fb_jit &&
-              (!sj_tab_is_shaped(tab) || !(tab->sj_fb_slot & SJ_TAB_UNMARKED_OOP)))) &&
+        if (tir->o == IR_TNEW &&
             J->chain[IR_HSTORE] <= tref && J->chain[IR_ASTORE] <= tref &&
             J->chain[IR_NEWREF] <= tref && J->chain[IR_CALLS] <= tref &&
             J->chain[IR_CALLXS] <= tref) {
-          fresh_empty = 1;  /* Fresh TNEW / skeleton table has 0 non-nil keys. */
+          fresh_empty = 1;  /* Pure IR_TNEW table has 0 pre-populated keys. */
         }
       }
       if (!fresh_empty) {
