@@ -821,7 +821,7 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lua_pushliteral(L, LJ_ARCH_NAME);
   lua_pushinteger(L, LUAJIT_VERSION_NUM);  /* Deprecated. */
 #ifdef STARVEJIT
-  lua_pushliteral(L, "StarveJIT 1.0.0");
+  lua_pushliteral(L, "StarveJIT 1.1.0");
 #else
   lua_pushliteral(L, LUAJIT_VERSION);
 #endif

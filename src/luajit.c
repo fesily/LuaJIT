@@ -147,7 +147,7 @@ static int docall(lua_State *L, int narg, int clear)
 static void print_version(void)
 {
 #ifdef STARVEJIT
-  fputs("StarveJIT 1.0.0 (Lua 5.1 JIT for Don't Starve Together)\n", stdout);
+  fputs("StarveJIT 1.1.0 (Lua 5.1 JIT for Don't Starve Together)\n", stdout);
 #else
   fputs(LUAJIT_VERSION " -- " LUAJIT_COPYRIGHT ". " LUAJIT_URL "\n", stdout);
 #endif
