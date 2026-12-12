@@ -228,8 +228,7 @@ typedef struct SJDirectCFuncDesc {
 
 LUA_API int starvejit_register_direct_cfunc(lua_State *L, const SJDirectCFuncDesc *desc);
 
-/* StarveJIT DST VM Core Fast-Primitives Module (Track 13A). */
-#define STARVEJIT_HAS_DST_CORE_FAST 1
+/* Legacy ABI only. No Lua methods are replaced. Both calls return 0. */
 LUA_API int starvejit_install_dst_core_fast(lua_State *L);
 LUA_API int starvejit_is_dst_core_fast_fn(lua_State *L, int idx);
 

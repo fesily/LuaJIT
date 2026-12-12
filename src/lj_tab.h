@@ -60,6 +60,9 @@ static LJ_AINLINE Node *hashnum(const GCtab *t, cTValue *o)
 
 #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
 
+#ifdef STARVEJIT
+LJ_FUNC GCtab *lj_tab_new_reserved(lua_State *L, uint32_t hbits);
+#endif
 LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
 #ifdef STARVEJIT
 LJ_FUNCA void LJ_FASTCALL lj_tab_new_arg(lua_State *L);

@@ -7,6 +7,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "sj_page_policy.h"
 #if LJ_HASJIT
 #include "lj_gc.h"
 #include "lj_err.h"
@@ -570,6 +571,7 @@ static MCode *mcode_huge_alloc_slice(jit_State *J, size_t sz)
   if (GG->sj_mchuge_boot_done)
     return NULL;
   GG->sj_mchuge_boot_done = 1u;
+  if (!sj_eager_thp()) return NULL;
   {
     size_t maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
     size_t target = SJ_MCODE_HUGE_BOOT_SZ;
@@ -755,8 +757,12 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   if (area)
     from_huge = 1;
 #endif
-  if (!area)
+  if (!area) {
     area = (MCode *)mcode_alloc(J, sz);
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+    sj_base_pages(area, sz);
+#endif
+  }
 
   slab = (MCSlab *)malloc(sizeof(MCSlab));
   blk = (MCFreeBlock *)malloc(sizeof(MCFreeBlock));

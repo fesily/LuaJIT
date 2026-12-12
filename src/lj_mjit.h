@@ -57,6 +57,8 @@ typedef struct SJMjitCallIC {
   uint32_t (*str_hash_fn)(const char *s, size_t len); /* Cached de->str_hash_fn. */
   GCtab *exp_mt;		/* Expected self->metatable (valid iff epoch == sj_mjit_gc_epoch). */
   void *expected_tag;		/* Cached de->expected_tag (or NULL). */
+  uint64_t mt_key, mt_value; /* Tagged values. Recheck both in live node array. */
+  uint32_t mt_hmask, mt_offset;
   uint64_t expected_uv0_tv;	/* Expected fn->c.upvalue[0].u64 if match_uv0_lud, else 0. */
   uint64_t epoch;		/* Cached g->sj_mjit_gc_epoch. */
   uint32_t direct_count;	/* Cached g->sj_direct_count. */

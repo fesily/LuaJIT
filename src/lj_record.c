@@ -3695,10 +3695,16 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
     int is_poly_fn = (ah == 0) && (J->pt->flags >= PROTO_CLC_POLY) &&
                      (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
-    if (is_poly_fn || (hbits & 0x80000000u)) {
-      /* Proto-specialized polymorphic closure (e.g. class.lua:182/:184) OR
-      ** converged SJShape site: dispatch through feedback/shape fast stub!
-      */
+    /* In order-preserving mode a learned capacity is physical storage,
+    ** never a logical IR_TNEW size. Keep empty TNEW sinkable at varying
+    ** closure sites and where no hash capacity was learned. */
+    int use_feedback = is_poly_fn || (hbits & 0x80000000u);
+    if (J2G(J)->sj_no_shape) {
+      use_feedback = !is_poly_fn && hbits && hbits <= SJ_TAB_COLO_HASH_MAX;
+      asize = hbits = 0;
+      tpl = NULL;
+    }
+    if (use_feedback) {
       return lj_ir_call(J, IRCALL_lj_tab_new_fb_jit,
                         getcurrf(J), lj_ir_kptr(J, (void *)(J->pc + 1)));
     }

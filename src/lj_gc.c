@@ -10,6 +10,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "sj_page_policy.h"
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_buf.h"
@@ -780,7 +781,7 @@ static size_t sj_gc_obj_size(GCobj *o)
     GCproto *pt = gco2pt(o);
     size_t sz = pt->sizept;
     if (pt->kext) sz += (size_t)pt->sizekext * sizeof(TValue);
-    if (pt->sj_luac51) sz += (size_t)pt->sj_luac51_len;
+    if (pt->sj_luac51) sz += pt->sj_luac51->bytes / pt->sj_luac51->refs;
     return sz;
   }
 #if LJ_HASJIT
@@ -1801,7 +1802,12 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
       return -1;
     }
     g->gc.genflags &= (uint8_t)~LJ_GC_GEN_MINORPEND;
-    if (g->gc.genflags & LJ_GC_GEN_NEEDMAJOR) {
+    /* Tiny standalone heaps have a nursery as large as the live heap.
+       At the normal pause threshold, collect unreachable traces instead
+       of promoting them through multiple nursery cycles. */
+    if ((g->gc.genflags & LJ_GC_GEN_NEEDMAJOR) ||
+        (!g->gcgen.auto_gc_disabled && g->gcgen.old_bytes < GC_MINOR_MIN &&
+         g->gc.total >= (g->gcgen.old_bytes / 100) * g->gc.pause)) {
       g->gc.genflags &= (uint8_t)~LJ_GC_GEN_NEEDMAJOR;
       gc_enter_major(g);
     } else {
@@ -1986,7 +1992,8 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
 #if LJ_HASJIT
   /* Adaptive heavy-frame GC deferral: when frame-paced and the current frame
   ** has already exceeded the deferral threshold (default 10ms), defer GC to
-  ** the next idle frame (capped at 12 consecutive frames so GC never starves).
+  ** the next idle frame. Do not skip an active cycle or let deferred
+  ** allocation exceed 4 MiB between budget calls.
   */
   {
     jit_State *J = G2J(g);
@@ -1996,6 +2003,8 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
                               ? (now_ns - J->sj_frame_start_ns) : 0ULL;
       uint64_t thresh_ns = (uint64_t)g->sj_gc_defer_frame_us * 1000ULL;
       if (elapsed_ns > thresh_ns &&
+          g->gc.state == GCSpause && g->gcgen.last_budget_total &&
+          g->gc.total <= g->gcgen.last_budget_total + 4u * 1024u * 1024u &&
           g->sj_gc_defer_streak < 12u) {
         g->sj_gc_defer_streak++;
         return 0;
@@ -2323,7 +2332,7 @@ static uint32_t sj_slab_reserve_grow(global_State *g, size_t nbytes, int allow_t
   sz = (nbytes + (SJ_SLAB_RESERVE_BLK - 1u)) & ~(size_t)(SJ_SLAB_RESERVE_BLK - 1u);
   /* R34A: Boot-only 2 MB THP superblock backing for the initial slab reserve
   ** (eliminates millions of dTLB misses on Lua tables; NEVER used mid-run!). */
-  if (allow_thp && sz >= SJ_SLAB_HUGE_ALIGN && (sz & (SJ_SLAB_HUGE_ALIGN - 1u)) == 0) {
+  if (allow_thp && sj_eager_thp() && sz >= SJ_SLAB_HUGE_ALIGN && (sz & (SJ_SLAB_HUGE_ALIGN - 1u)) == 0) {
     size_t extra = sz + SJ_SLAB_HUGE_ALIGN;
     char *raw = (char *)mmap(NULL, extra, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2352,6 +2361,7 @@ static uint32_t sj_slab_reserve_grow(global_State *g, size_t nbytes, int allow_t
       munmap(p, sz);
       return 0;
     }
+    sj_base_pages(p, sz);
   }
   if (madvise(p, sz, MADV_POPULATE_WRITE) != 0) {
     volatile char *vp = (volatile char *)p;

@@ -1836,6 +1836,9 @@ LUA_API void starvejit_jit_frame_reset(lua_State *L)
   if (L) {
     jit_State *J = L2J(L);
     uint64_t now = sj_prof_wall_ns();
+    if (J->sj_frame_budget_ns && J->sj_frame_start_ns)
+      sj_prof_budget_interval(G(L), J->sj_frame_start_ns,
+                              J->sj_frame_compile_ns, J->sj_frame_budget_ns);
     J->sj_frame_start_ns = now ? now : 1ULL;
     J->sj_frame_compile_ns = 0;
     J->sj_frame_compiles = 0;
@@ -2881,7 +2884,9 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
         slot->match_uv0_lud == entry.match_uv0_lud &&
         (!entry.match_uv0_lud ||
          slot->expected_uv0_lud == entry.expected_uv0_lud)) {
+      entry.generation = slot->generation + 1;
       *slot = entry;
+      g->sj_mjit_gc_epoch++;  /* Retire old method call-site descriptors too. */
       return 0;
     }
   }

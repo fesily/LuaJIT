@@ -19,6 +19,7 @@ typedef struct SJDirectEntry {
   void *native_fn;
   void *expected_tag;
   uint32_t (*str_hash_fn)(const char *s, size_t len);
+  uint32_t generation;  /* Replacing a registration invalidates recorded calls. */
   uint32_t flags;
   uint32_t min_ud_len;
   uint16_t tag_ofs;

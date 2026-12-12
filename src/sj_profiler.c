@@ -311,6 +311,75 @@ static uint64_t sj_realtime_ns(void)
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+#if SJ_PROF_MCODE
+/* Diagnostic builds only. Emitted code contains process addresses, so
+** create a private, exclusive file chosen by the host, never by Lua.
+** Save bytes after relocation. Trace links may subsequently be patched. */
+#include <fcntl.h>
+static pthread_once_t sj_code_once = PTHREAD_ONCE_INIT;
+static FILE *sj_code_stream;
+static void sj_code_open(void)
+{
+  const char *path = getenv("STARVEJIT_MCODE_LOG");
+  int fd;
+  if (!path || !*path) return;
+  fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  sj_code_stream = fdopen(fd, "wb");
+  if (!sj_code_stream) { close(fd); return; }
+  fwrite("SJCODE\1\0", 1, 8, sj_code_stream);
+}
+
+void sj_prof_mcode(uint32_t kind, uint32_t id, const void *code, size_t size,
+                   GCproto *pt, const int32_t *offsets, BCPos startpc)
+{
+  FILE *f;
+  uint64_t prefix[2];
+  uint32_t head[6], i;
+  const char *name = pt ? proto_chunknamestr(pt) : "";
+  if (!code || !size || size > UINT32_MAX) return;
+  pthread_once(&sj_code_once, sj_code_open);
+  f = sj_code_stream;
+  if (!f) return;
+  if (pt) {
+    size_t len = strnlen(name, 513);
+    if (*name == '@') {
+      name++;
+    } else if (len > 12 && len <= 512 &&
+               !memcmp(name, "scripts/", 8) &&
+               !memcmp(name+len-4, ".lua", 4) &&
+               strspn(name, "abcdefghijklmnopqrstuvwxyz"
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-") == len) {
+      /* DST supplies script paths as chunk names without a leading '@'. */
+    } else {
+      name = "(dynamic)";
+    }
+  }
+  head[0] = kind;
+  head[1] = id;
+  head[2] = (uint32_t)size;
+  head[3] = offsets ? pt->sizebc : 0;
+  head[4] = (uint32_t)strnlen(name, 512);
+  head[5] = pt ? (uint32_t)(startpc ? lj_debug_line(pt, startpc) : pt->firstline) : 0;
+  flockfile(f);
+  prefix[0] = sj_realtime_ns();
+  prefix[1] = (uint64_t)(uintptr_t)code;
+  fwrite(prefix, 1, sizeof(prefix), f);
+  fwrite(head, 1, sizeof(head), f);
+  fwrite(name, 1, head[4], f);
+  for (i = 0; i < head[3]; ++i) {
+    uint32_t row[3];
+    row[0] = (uint32_t)offsets[i];
+    row[1] = proto_bc(pt)[i];
+    row[2] = i ? (uint32_t)lj_debug_line(pt, i) : head[5];
+    fwrite(row, 1, sizeof(row), f);
+  }
+  fwrite(code, 1, size, f);
+  fflush(f);
+  funlockfile(f);
+}
+#endif
+
 static inline uint64_t sj_get_tid(void)
 {
 #ifdef SYS_gettid
@@ -697,6 +766,12 @@ typedef struct SJProfState {
   char label[64];
   char frame_zone_name[64];
   uint32_t frame_zone_id;
+  uint32_t network_zone_id;
+  int network_observer;
+  uint8_t observing_network;
+  uint32_t observer_errors;
+  uint64_t budget_intervals, budget_overruns;
+  uint64_t budget_limit_ns, budget_max_ns, budget_total_ns;
   uint32_t lua_update_id;
   uint32_t lua_wall_update_id;
   uint32_t lua_post_phys_id;
@@ -1202,6 +1277,20 @@ static void sj_thread_record_zstat(SJProfThread *th, uint32_t name_id, uint8_t c
 
 /* ---- Frame Counter Snapshots -------------------------------------------- */
 
+/* Budget reset boundaries can differ from profiler zone boundaries.
+   Keep these separate from trace-only timings in the binary format. */
+void sj_prof_budget_interval(global_State *g, uint64_t start_ns,
+                             uint64_t charged_ns, uint64_t limit_ns)
+{
+  if (!sj_load_acq(&g_sjprof.active) || g != g_sjprof.g ||
+      start_ns < g_sjprof.start_wall_ns) return;
+  g_sjprof.budget_intervals++;
+  g_sjprof.budget_limit_ns = limit_ns;
+  g_sjprof.budget_total_ns += charged_ns;
+  if (charged_ns > g_sjprof.budget_max_ns) g_sjprof.budget_max_ns = charged_ns;
+  if (charged_ns > limit_ns) g_sjprof.budget_overruns++;
+}
+
 static void sj_record_frame_snapshot(uint64_t end_wall_ns, uint64_t frame_wall_ns,
                                      uint64_t frame_cpu_ns)
 {
@@ -1303,16 +1392,39 @@ LUA_API void starvejit_profiler_lua_leave(lua_State *L)
   if (d < 0) __atomic_store_n(&g_sjprof.lua_depth, 0, __ATOMIC_RELAXED);
 }
 
+/* Optional, diagnostic-only network phase observer. Only the engine's
+   main thread, outside Lua, can run it. Never enter Lua with in_hook held:
+   host calls from the observer can emit their own nested profiler zones. */
+static void sj_observe_network(int entering)
+{
+  lua_State *L;
+  if (g_sjprof.network_observer <= 0 || g_sjprof.observing_network ||
+      !sj_load_acq(&g_sjprof.active) || !g_sjprof.g) return;
+  L = mainthread(g_sjprof.g);
+  if (L->cframe || L->status || !lua_checkstack(L, 2)) {
+    g_sjprof.observer_errors++;
+    return;
+  }
+  g_sjprof.observing_network = 1;
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_sjprof.network_observer);
+  lua_pushboolean(L, entering);
+  if (lua_pcall(L, 1, 0, 0) != 0) {
+    lua_pop(L, 1);
+    g_sjprof.observer_errors++;
+  }
+  g_sjprof.observing_network = 0;
+}
+
 LUA_API void starvejit_profiler_zone_push(const char *name, const char *file,
                                           int line, uint8_t cat)
 {
   UNUSED(file);
   UNUSED(line);
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_active_flag))) return;
-  if (!g_sjprof.opt_zones) return;
-
+  /* Automatic frames use the engine's paired zone hooks even if the
+     caller disabled recording individual zones. */
   SJProfThread *th = sj_prof_get_thread();
-  if (LJ_UNLIKELY(!th)) return;
+  if (LJ_UNLIKELY(!th || (!g_sjprof.opt_zones && !th->is_main))) return;
 
   sj_inc_seq(&th->in_hook);
   if (LJ_UNLIKELY(!sj_load_acq(&g_sjprof.active))) {
@@ -1363,16 +1475,19 @@ LUA_API void starvejit_profiler_zone_push(const char *name, const char *file,
   th->depth++;
   sj_thread_update_snap(th);
 
+  int observe = th->is_main && th->depth == 2 && g_sjprof.network_zone_id &&
+                name_id == g_sjprof.network_zone_id;
   sj_dec_seq(&th->in_hook);
+  if (observe) sj_observe_network(1);
 }
 
 LUA_API void starvejit_profiler_zone_pop(void)
 {
   if (LJ_LIKELY(!sj_load_acq(&sj_prof_active_flag))) return;
-  if (!g_sjprof.opt_zones) return;
-
+  /* Automatic frames use the engine's paired zone hooks even if the
+     caller disabled recording individual zones. */
   SJProfThread *th = sj_prof_get_thread();
-  if (LJ_UNLIKELY(!th)) return;
+  if (LJ_UNLIKELY(!th || (!g_sjprof.opt_zones && !th->is_main))) return;
 
   sj_inc_seq(&th->in_hook);
   if (LJ_UNLIKELY(!sj_load_acq(&g_sjprof.active))) {
@@ -1425,9 +1540,10 @@ LUA_API void starvejit_profiler_zone_pop(void)
     }
   }
 
-  sj_thread_record_zstat(th, f.name_id, f.cat, dur_wall, self_wall, dur_cpu, self_cpu, is_rec);
+  if (g_sjprof.opt_zones)
+    sj_thread_record_zstat(th, f.name_id, f.cat, dur_wall, self_wall, dur_cpu, self_cpu, is_rec);
 
-  if (dur_wall >= g_sjprof.opt_min_zone_ns) {
+  if (g_sjprof.opt_zones && dur_wall >= g_sjprof.opt_min_zone_ns) {
     SJProfEvent ev;
     ev.ts_ns = (f.start_wall_ns >= g_sjprof.start_wall_ns)
                  ? (f.start_wall_ns - g_sjprof.start_wall_ns) : 0;
@@ -1450,7 +1566,10 @@ LUA_API void starvejit_profiler_zone_pop(void)
       sj_record_frame_snapshot(end_wall, dur_wall, dur_cpu);
   }
 
+  int observe = th->is_main && th->depth == 1 && g_sjprof.network_zone_id &&
+                f.name_id == g_sjprof.network_zone_id;
   sj_dec_seq(&th->in_hook);
+  if (observe) sj_observe_network(0);
 }
 
 /* ---- Helper: Format source location without Lua allocations ------------- */
@@ -3307,6 +3426,10 @@ static void sj_stop_internal(lua_State *L)
   sj_store_rel(&g_sjprof.active, 0);
   sj_drain_all_threads();
   sj_store_rel(&sj_prof_alloc_g, NULL);
+  if (g_sjprof.network_observer > 0 && g_sjprof.g)
+    luaL_unref(mainthread(g_sjprof.g), LUA_REGISTRYINDEX, g_sjprof.network_observer);
+  g_sjprof.network_observer = LUA_NOREF;
+  g_sjprof.network_zone_id = 0;
 
   if (g_sjprof.g) {
     g_sjprof.gc_end_bytes = (uint64_t)g_sjprof.g->gc.total;
@@ -3338,6 +3461,9 @@ static int sj_start_internal(lua_State *L, uint32_t sample_us, uint8_t sample_mo
 
   global_State *g = G(L);
   g_sjprof.g = g;
+  g_sjprof.observer_errors = 0;
+  g_sjprof.budget_intervals = g_sjprof.budget_overruns = 0;
+  g_sjprof.budget_limit_ns = g_sjprof.budget_max_ns = g_sjprof.budget_total_ns = 0;
   g_sjprof.main_tid = sj_get_tid();
   g_sjprof.session_gen++;
   if (g_sjprof.session_gen == 0) g_sjprof.session_gen = 1;
@@ -4902,6 +5028,7 @@ static void sj_push_summary_table(lua_State *L, int top_n, int is_active,
 
 static int l_prof_start(lua_State *L)
 {
+  if (g_sjprof.observing_network) return luaL_error(L, "profiler observer is active");
   uint32_t sample_us = SJ_PROF_DEFAULT_SAMPLE_US;
   uint8_t sample_mode = 'z';
   uint32_t max_events = SJ_PROF_DEFAULT_MAX_EVENTS;
@@ -4909,6 +5036,7 @@ static int l_prof_start(lua_State *L)
   uint8_t ring = 0, zones = 1, vm = 1, frames = 1;
   uint32_t alloc_bytes = SJ_PROF_DEFAULT_ALLOC_BYTES;
   int alloc_bytes_explicit = 0;
+  int observer = LUA_NOREF;
   char label_buf[64];
   char fz_buf[64];
   const char *label = NULL;
@@ -5018,17 +5146,30 @@ static int l_prof_start(lua_State *L)
     lua_pop(L, 1);
   }
 
+  if (lua_istable(L, 1)) {
+    lua_getfield(L, 1, "network_observer");
+    if (lua_isfunction(L, -1))
+      observer = luaL_ref(L, LUA_REGISTRYINDEX);
+    else
+      lua_pop(L, 1);
+  }
   if (!alloc_bytes_explicit && !vm)
     alloc_bytes = 0u;
 
   sj_start_internal(L, sample_us, sample_mode, max_events, min_zone_ns,
                     ring, zones, vm, frames, alloc_bytes, label, frame_zone);
+  if (observer > 0) {
+    SJProfThread *th = sj_prof_get_thread();
+    g_sjprof.network_observer = observer;
+    if (th) g_sjprof.network_zone_id = sj_str_intern_cstr(th, "cNetworkManager::Update");
+  }
   lua_pushboolean(L, 1);
   return 1;
 }
 
 static int l_prof_stop(lua_State *L)
 {
+  if (g_sjprof.observing_network) return luaL_error(L, "profiler observer is active");
   const char *out_path = luaL_optstring(L, 1, NULL);
   sj_stop_internal(L);
 
@@ -5043,11 +5184,28 @@ static int l_prof_stop(lua_State *L)
   }
   sj_push_summary_table(L, 15, 0, g_sjprof.stop_wall_ns, g_sjprof.stop_cpu_ns,
                         g_sjprof.gc_end_bytes);
+  lua_pushinteger(L, g_sjprof.observer_errors);
+  lua_setfield(L, -2, "observer_errors");
+  if (g_sjprof.budget_intervals) {
+    lua_createtable(L, 0, 5);
+    lua_pushnumber(L, (double)g_sjprof.budget_intervals);
+    lua_setfield(L, -2, "intervals");
+    lua_pushnumber(L, (double)g_sjprof.budget_overruns);
+    lua_setfield(L, -2, "overruns");
+    lua_pushnumber(L, (double)g_sjprof.budget_limit_ns);
+    lua_setfield(L, -2, "limit_ns");
+    lua_pushnumber(L, (double)g_sjprof.budget_max_ns);
+    lua_setfield(L, -2, "max_ns");
+    lua_pushnumber(L, (double)g_sjprof.budget_total_ns);
+    lua_setfield(L, -2, "total_ns");
+    lua_setfield(L, -2, "compile_budget");
+  }
   return 1;
 }
 
 static int l_prof_dump(lua_State *L)
 {
+  if (g_sjprof.observing_network) return luaL_error(L, "profiler observer is active");
   const char *out_path = luaL_checkstring(L, 1);
   char errbuf[256];
   int was_active = 0;
@@ -5358,6 +5516,7 @@ static int l_prof_frame(lua_State *L)
 
 static int l_prof_reset(lua_State *L)
 {
+  if (g_sjprof.observing_network) return luaL_error(L, "profiler observer is active");
   if (sj_load_acq(&g_sjprof.active))
     sj_stop_internal(L);
   sj_free_session_buffers();

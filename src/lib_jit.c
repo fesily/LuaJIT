@@ -428,7 +428,7 @@ LJLIB_CF(jit_util_ircalladdr)
 /* local t = jit.util.mjitstats() */
 LJLIB_CF(jit_util_mjitstats)
 {
-  GCtab *t = lj_tab_new(L, 0, 8);
+  GCtab *t = lj_tab_new(L, 0, 4);
   settabV(L, L->top++, t);
 #if SJ_HAS_MJIT
   {

@@ -379,6 +379,15 @@ typedef struct GCcdataVar {
 #define SCALE_NUM_GCO	((int32_t)sizeof(lua_Number)/sizeof(GCRef))
 #define round_nkgc(n)	(((n) + SCALE_NUM_GCO-1) & ~(SCALE_NUM_GCO-1))
 
+#ifdef STARVEJIT
+/* A native Lua 5.1 input chunk owns one immutable byte buffer. It has no
+** GC edges and can outlive the root prototype when a child escapes. */
+typedef struct SJChunk51 {
+  MSize refs, bytes;
+  uint8_t data[1];
+} SJChunk51;
+#endif
+
 typedef struct GCproto {
   GCHeader;
   uint8_t numparams;	/* Number of parameters. */
@@ -408,8 +417,8 @@ typedef struct GCproto {
 #ifdef STARVEJIT
   TValue *kext;		/* Extended constant pool (>65,535 constants). */
   MSize sizekext;	/* Number of extended constants. */
-  uint8_t *sj_luac51;	/* Optional original Lua 5.1 bytecode payload. */
-  MSize sj_luac51_len;	/* Byte length of sj_luac51. */
+  SJChunk51 *sj_luac51;
+  MSize sj_luac51_len, sj_luac51_offset;  /* Body range, excluding header. */
   void *sj_mjit_entry;	/* Tier-1 Method JIT entry point (NULL = not compiled). */
   void *sj_mjit_meta;	/* Tier-1 Method JIT per-proto metadata & ICs. */
   uint16_t sj_mjit_calls; /* Hot-call counter for Tier-1 compilation trigger. */

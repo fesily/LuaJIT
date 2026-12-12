@@ -144,7 +144,6 @@ static BCPos debug_framepc(lua_State *L, GCfunc *fn, cTValue *nextframe)
 {
   const BCIns *ins;
   GCproto *pt;
-  BCPos pos;
   lj_assertL(fn->c.gct == ~LJ_TFUNC || fn->c.gct == ~LJ_TTHREAD,
 	     "function or frame expected");
   if (!isluafunc(fn)) {  /* Cannot derive a PC for non-Lua functions. */
@@ -189,19 +188,37 @@ static BCPos debug_framepc(lua_State *L, GCfunc *fn, cTValue *nextframe)
     }
   }
   pt = funcproto(fn);
-  pos = proto_bcpos(pt, ins) - 1;
+  {
+    uintptr_t offset = (uintptr_t)ins - (uintptr_t)proto_bc(pt);
+    if (LJ_LIKELY(offset != 0 && offset <= pt->sizebc * sizeof(BCIns) &&
+                  (offset % sizeof(BCIns)) == 0))
+      return (BCPos)(offset / sizeof(BCIns) - 1);
 #if LJ_HASJIT
-  if (pos == NO_BCPOS) return 1;  /* Pretend it's the first bytecode. */
-  if (pos > pt->sizebc) {  /* Undo the effects of lj_trace_exit for JLOOP. */
-    if (bc_isret(bc_op(ins[-1]))) {
-      GCtrace *T = (GCtrace *)((char *)(ins-1) - offsetof(GCtrace, startins));
-      pos = proto_bcpos(pt, mref(T->startpc, const BCIns));
-    } else {
-      pos = NO_BCPOS;  /* Punt in case of stack overflow for stitched trace. */
+    if (offset == 0 && pt->sizebc > 1) return 1;  /* First instruction. */
+    /* A nested C frame may have a saved PC from a different Lua call.
+    ** A RET there does not imply a trace object surrounds it. Only undo
+    ** lj_trace_exit's JLOOP substitution for this prototype's live roots.
+    ** In particular, never read ins[-1] outside the caller's bytecode. */
+    {
+      jit_State *J = G2J(G(L));
+      TraceNo tr = pt->trace;
+      while (tr && tr < J->sizetrace) {
+        GCtrace *T = traceref(J, tr);
+        if (!T || gcref(T->startpt) != obj2gco(pt)) break;
+        if (ins == &T->startins + 1) {
+          offset = (uintptr_t)mref(T->startpc, const BCIns) -
+                   (uintptr_t)proto_bc(pt);
+          if (offset < pt->sizebc * sizeof(BCIns) &&
+              offset % sizeof(BCIns) == 0)
+            return (BCPos)(offset / sizeof(BCIns));
+          break;
+        }
+        tr = T->nextroot;
+      }
     }
-  }
 #endif
-  return pos;
+  }
+  return NO_BCPOS;
 }
 
 /* -- Line numbers -------------------------------------------------------- */
@@ -336,13 +353,6 @@ const char *lj_debug_uvname(GCproto *pt, uint32_t idx)
 /* Get name and value of upvalue. */
 const char *lj_debug_uvnamev(cTValue *o, uint32_t idx, TValue **tvp, GCobj **op)
 {
-#ifdef STARVEJIT
-  if (tvisfunc(o) && iscfunc(funcV(o))) {
-    extern cTValue *sj_core_fast_unwrap_orig(cTValue *o);
-    cTValue *orig = sj_core_fast_unwrap_orig(o);
-    if (orig) o = orig;
-  }
-#endif
   if (tvisfunc(o)) {
     GCfunc *fn = funcV(o);
     if (isluafunc(fn)) {

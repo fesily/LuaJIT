@@ -407,7 +407,9 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
       else
         g->sj_no_shape = 1; /* R34A strict default gate: opt-in via STARVEJIT_SHAPE=1 */
     }
-    g->sj_tnew_tpl_disabled = (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
+    /* Skeletons preinsert keys and bypass Lua 5.1's growth sequence.
+       Keep them confined to the experimental shape mode. */
+    g->sj_tnew_tpl_disabled = g->sj_no_shape || (tenv && tenv[0] == '0' && tenv[1] == '\0') ? 1 : 0;
   }
 #endif
 #ifdef STARVEJIT

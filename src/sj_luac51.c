@@ -156,6 +156,7 @@ typedef struct L51Reader {
   uint8_t sz_num;
   uint8_t raw_header[12];
   L51Proto *root;
+  SJChunk51 *shared;
   SBuf *full_buf;
   struct TrCtx *active_tr;
   /* Anchor table on Lua stack to prevent GC of parsed strings/protos. */
@@ -448,6 +449,7 @@ typedef struct TrCtx {
   GCobj **kgc;
   uint32_t nkgc;
   uint32_t capkgc;
+  uint32_t *global_slots;  /* Lua 5.1 Bx -> pinned slot + 1, per translation. */
   TValue *kn;
   uint32_t nkn;
   uint32_t capkn;
@@ -484,6 +486,7 @@ static void tr_free(TrCtx *T)
   free(T->bc);
   free(T->bcline);
   free(T->kgc);
+  free(T->global_slots);
   free(T->kn);
   free(T->kext);
   free(T->fixups);
@@ -572,6 +575,24 @@ static uint32_t tr_add_kgc_pinned(TrCtx *T, GCobj *o)
   }
   T->kgc[T->nkgc] = o;
   return T->nkgc++;
+}
+
+/* Reuse previously emitted global name slots beyond the small-pool scan.
+** The caller has already validated the index and constant type. */
+static uint32_t tr_global_slot(TrCtx *T, uint32_t bx)
+{
+  uint32_t slot;
+  if (T->nkgc < 256)
+    return tr_add_kgc_pinned(T, obj2gco(T->p->k[bx].sval));
+  if (!T->global_slots) {
+    T->global_slots = (uint32_t *)calloc(T->p->sizek, sizeof(uint32_t));
+    if (!T->global_slots) tr_error(T, "out of memory");
+  }
+  if (T->global_slots[bx])
+    return T->global_slots[bx] - 1u;
+  slot = tr_add_kgc_pinned(T, obj2gco(T->p->k[bx].sval));
+  T->global_slots[bx] = slot + 1u;
+  return slot;
 }
 
 static uint32_t tr_add_str(TrCtx *T, GCstr *s)
@@ -1038,7 +1059,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     case L51_OP_GETGLOBAL: {
       if (bx >= p->sizek || p->k[bx].type != L51_TSTRING)
         tr_error(&T, "bad GETGLOBAL constant in Lua 5.1 bytecode");
-      tr_emit(&T, BCINS_AD(BC_GGET, a, tr_add_kgc_pinned(&T, obj2gco(p->k[bx].sval))), line);
+      tr_emit(&T, BCINS_AD(BC_GGET, a, tr_global_slot(&T, bx)), line);
       break;
     }
 
@@ -1072,7 +1093,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     case L51_OP_SETGLOBAL: {
       if (bx >= p->sizek || p->k[bx].type != L51_TSTRING)
         tr_error(&T, "bad SETGLOBAL constant in Lua 5.1 bytecode");
-      tr_emit(&T, BCINS_AD(BC_GSET, a, tr_add_kgc_pinned(&T, obj2gco(p->k[bx].sval))), line);
+      tr_emit(&T, BCINS_AD(BC_GSET, a, tr_global_slot(&T, bx)), line);
       break;
     }
 
@@ -1798,31 +1819,33 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
         setmref(pt->varinfo, NULL);
       }
 
-      /* Save original Lua 5.1 proto payload (header + proto body) for PR-4 string.dump
-      ** when input matches the native host header format. If this is a child proto whose
-      ** raw source field was empty (0), splice in the inherited parent source so standalone
-      ** string.dump(child) preserves the chunk name identically to PUC-Rio Lua 5.1.
-      */
+      /* Children are translated first and anchored for the remainder of
+      ** translation. Attach storage directly to the first completed proto,
+      ** so a later error cannot strand a separate reader-owned reference. */
       if (R->native_hdr && p->raw_end > p->raw_start) {
-        size_t body_len = p->raw_end - p->raw_start;
-        if (p->raw_src_empty && p->source && body_len >= sizeof(size_t)) {
-          size_t slen = p->source->len + 1;
-          size_t total_len = 12 + sizeof(size_t) + slen + (body_len - sizeof(size_t));
-          pt->sj_luac51 = (uint8_t *)lj_mem_new_t(T.L, (MSize)total_len, SJ_PROF_ALLOC_PROTO);
-          pt->sj_luac51_len = (MSize)total_len;
-          memcpy(pt->sj_luac51, R->raw_header, 12);
-          memcpy(pt->sj_luac51 + 12, &slen, sizeof(size_t));
-          memcpy(pt->sj_luac51 + 12 + sizeof(size_t), strdata(p->source), p->source->len);
-          pt->sj_luac51[12 + sizeof(size_t) + p->source->len] = '\0';
-          memcpy(pt->sj_luac51 + 12 + sizeof(size_t) + slen,
-                 R->data + p->raw_start + sizeof(size_t), body_len - sizeof(size_t));
-        } else {
-          size_t total_len = 12 + body_len;
-          pt->sj_luac51 = (uint8_t *)lj_mem_new_t(T.L, (MSize)total_len, SJ_PROF_ALLOC_PROTO);
-          pt->sj_luac51_len = (MSize)total_len;
-          memcpy(pt->sj_luac51, R->raw_header, 12);
-          memcpy(pt->sj_luac51 + 12, R->data + p->raw_start, body_len);
+        size_t body = p->raw_end - p->raw_start;
+        size_t chunk = R->root->raw_end;
+        /* Avoid retaining a whole large chunk for a tiny escaping closure. */
+        int separate = body < 4096 && body < chunk / 16;
+        SJChunk51 *buf = separate ? NULL : R->shared;
+        if (!buf) {
+          size_t size = offsetof(SJChunk51, data) + (separate ? 12 + body : chunk);
+          if (size > LJ_MAX_MEM) tr_error(&T, "bytecode chunk too large");
+          buf = (SJChunk51 *)lj_mem_new_t(T.L, (MSize)size, SJ_PROF_ALLOC_PROTO);
+          buf->refs = 0;
+          buf->bytes = (MSize)size;
+          if (separate) {
+            memcpy(buf->data, R->raw_header, 12);
+            memcpy(buf->data + 12, R->data + p->raw_start, body);
+          } else {
+            memcpy(buf->data, R->data, chunk);
+            R->shared = buf;
+          }
         }
+        buf->refs++;
+        pt->sj_luac51 = buf;
+        pt->sj_luac51_len = (MSize)body;
+        pt->sj_luac51_offset = separate ? 12 : (MSize)p->raw_start;
       }
 
       lj_buf_free(G(T.L), &sb);
@@ -2251,10 +2274,21 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip);
 
 static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
 {
-  /* Fast path: if proto was loaded from .luac and not stripped, emit original! */
-  if (pt->sj_luac51 && pt->sj_luac51_len > 12 && !strip) {
-    /* Note: pt->sj_luac51 stores [12-byte hdr][proto body]. */
-    db_write(D, pt->sj_luac51 + 12, pt->sj_luac51_len - 12);
+  if (pt->sj_luac51 && !strip) {
+    const uint8_t *body = pt->sj_luac51->data + pt->sj_luac51_offset;
+    size_t len = pt->sj_luac51_len, slen;
+    memcpy(&slen, body, sizeof(slen));
+    if (!slen) {
+      /* The original parent supplied the source. Standalone dumps must
+      ** carry it explicitly even after that parent has been collected. */
+      GCstr *source = proto_chunkname(pt);
+      slen = source->len + 1;
+      db_write(D, &slen, sizeof(slen));
+      db_write(D, strdata(source), slen);
+      body += sizeof(slen);
+      len -= sizeof(slen);
+    }
+    db_write(D, body, len);
     return D->oom ? 1 : 0;
   }
 
@@ -3151,9 +3185,10 @@ int sj_luac51_dump(lua_State *L, GCproto *pt,
 
   if (!pt) return 1;
 
-  /* Fast exact path when proto came from .luac and isn't stripped. */
-  if (pt->sj_luac51 && pt->sj_luac51_len >= 12 && !strip) {
-    return writer(L, pt->sj_luac51, pt->sj_luac51_len, data);
+  if (pt->sj_luac51 && pt->sj_luac51_offset == 12 && !strip) {
+    size_t slen;
+    memcpy(&slen, pt->sj_luac51->data + 12, sizeof(slen));
+    if (slen) return writer(L, pt->sj_luac51->data, 12 + pt->sj_luac51_len, data);
   }
 
   memset(&D, 0, sizeof(D));

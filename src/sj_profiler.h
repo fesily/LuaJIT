@@ -29,6 +29,17 @@
 #include "lj_jit.h"
 #endif
 
+/* A build-time switch keeps code capture and its I/O out of timed builds. */
+#if defined(STARVEJIT_MCODE_DIAGNOSTICS) && STARVEJIT_MCODE_DIAGNOSTICS && \
+    LJ_TARGET_LINUX && LJ_TARGET_X64
+#define SJ_PROF_MCODE 1
+enum { SJ_CODE_METHOD = 1, SJ_CODE_TRACE, SJ_CODE_STUB };
+LJ_FUNC void sj_prof_mcode(uint32_t kind, uint32_t id, const void *code, size_t size,
+                          GCproto *pt, const int32_t *offsets, BCPos startpc);
+#else
+#define SJ_PROF_MCODE 0
+#endif
+
 /* Event kinds */
 enum {
   SJ_PROF_EV_ZONE    = 1,  /* Complete duration span (wall + thread CPU) */
@@ -173,6 +184,10 @@ LJ_DATA volatile uint32_t sj_prof_active_flag;
 LJ_DATA volatile uint32_t sj_prof_vm_flag;
 LJ_DATA volatile uint32_t sj_prof_alloc_flag;
 LJ_DATA global_State *sj_prof_alloc_g;
+
+/* Report a complete trace + method admission interval before host reset. */
+LJ_FUNC void sj_prof_budget_interval(global_State *g, uint64_t start_ns,
+                                     uint64_t charged_ns, uint64_t limit_ns);
 
 /* Lua module opener (exposed as starvejit.profiler, zero jit.* leakage). */
 LJ_FUNC int sj_profiler_open(lua_State *L);

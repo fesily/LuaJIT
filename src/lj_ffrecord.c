@@ -929,7 +929,18 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   uint32_t i;
 
   /* 1. Validate return values & registry MT BEFORE emitting any IR. */
-  if (J->sj_ccall_nwant < 0 || nwant > 3)
+  if (J->sj_ccall_nwant < 0) {
+    /* A unary predicate tail call uses the VM's multiple-result protocol.
+    ** Only specialize an observed single result returning to the exact
+    ** paired RETM. Other continuations keep the dynamic result count. */
+    if (J->L->top != J->L->base + cbase + 1 ||
+        bc_op(J->pc[-1]) != BC_CALLT || bc_op(*J->pc) != BC_RETM ||
+        bc_a(*J->pc) != cbase || bc_d(*J->pc) != 0 ||
+        de->ret_kind != SJ_DRET_BOOL || !(de->flags & SJ_DCALL_PURE_READ))
+      return 0;
+    nwant = 1;
+  }
+  if (nwant > 3)
     return 0;
   if (de->ud_mt_len > 0) {
     exp_mt = sj_registry_find_mt(tabV(&g->registrytv),
@@ -1020,6 +1031,26 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     break;
   default:
     return 0;
+  }
+
+  /* A userdata can retain its old metatable after a registry write.
+  ** Guard the current binding as well as the userdata before calling native
+  ** code. HREF handles relocation and the GC constants keep both keys live. */
+  {
+    TRef generation = emitir(IRT(IR_XLOAD, IRT_INT),
+        lj_ir_kptr(J, (void *)&de->generation), IRXLOAD_VOLATILE);
+    emitir(IRTGI(IR_EQ), generation, lj_ir_kint(J, (int32_t)de->generation));
+  }
+  if (exp_mt) {
+    GCstr *key = lj_str_new(J->L, de->ud_mt_name, de->ud_mt_len);
+    TRef reg = lj_ir_ktab(J, tabV(&g->registrytv));
+    TRef actual = emitir(IRT(IR_XLOAD, IRT_I64),
+        lj_ir_kptr(J, &g->registrytv), IRXLOAD_VOLATILE);
+    TRef href, mt;
+    emitir(IRTG(IR_EQ, IRT_I64), actual, lj_ir_kint64(J, g->registrytv.u64));
+    href = emitir(IRT(IR_HREF, IRT_PGC), reg, lj_ir_kstr(J, key));
+    mt = emitir(IRTG(IR_HLOAD, IRT_TAB), href, 0);
+    emitir(IRTG(IR_EQ, IRT_TAB), mt, lj_ir_ktab(J, exp_mt));
   }
 
   /* 2. Emit pre-call argument guards & unbox native arguments (pre-call snap active). */
@@ -1328,9 +1359,15 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   ** && J->cur.nsnap == 1): the parent already tried Direct-Bridge and deopted
   ** here, so emit in-trace sj_jit_ccall instead and continue in Tier-2! */
   de = sj_direct_lookup(g, J->fn);
-  if (de && !(J->parent != 0 && J->cur.nsnap == 1) &&
-      sj_direct_check_pre(J, rd, de, nargs, nwant))
-    J->sj_direct_match = de;
+  if (de && !(J->parent != 0 && J->cur.nsnap == 1)) {
+    int expected = nwant;
+    if (op == BC_CALLT && nargs == 1 && de->nlua_args == 1 &&
+        de->nnative_args == 1 && de->arg_kinds[0] == SJ_DARG_SELF_THIS &&
+        de->ret_kind == SJ_DRET_BOOL && (de->flags & SJ_DCALL_PURE_READ))
+      expected = 1;
+    if (sj_direct_check_pre(J, rd, de, nargs, expected))
+      J->sj_direct_match = de;
+  }
 
   /* Take pre-call snapshot at BC_FUNCC (re-executes cleanly if stack tight or throw). */
   J->mergesnap = 0;

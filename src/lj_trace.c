@@ -2308,6 +2308,14 @@ static void trace_stop(jit_State *J)
   }
   trace_save(J, T);
 #ifdef STARVEJIT
+#if SJ_PROF_MCODE
+  if (gcref(T->startpt)) {
+    GCproto *proto = &gcref(T->startpt)->pt;
+    BCPos pc = proto_bcpos(proto, mref(T->startpc, const BCIns));
+    if (pc < proto->sizebc)
+      sj_prof_mcode(SJ_CODE_TRACE, T->traceno, T->mcode, T->szmcode, proto, NULL, pc);
+  }
+#endif
   J->sj_frame_compiles++;
   if (LJ_UNLIKELY(sj_prof_vm_flag))
     sj_prof_trace_stop(J, T);

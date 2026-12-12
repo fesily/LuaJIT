@@ -289,6 +289,26 @@ GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
   return t;
 }
 
+#ifdef STARVEJIT
+/* An empty constructor starts at the nil node regardless of the backing
+** storage. tab_grow_reserved initializes slots upon their first logical use. */
+GCtab *lj_tab_new_reserved(lua_State *L, uint32_t hbits)
+{
+#if LJ_GC64
+  if (hbits != 0 && hbits <= SJ_TAB_COLO_HASH_MAX && G(L)->sj_no_shape) {
+    GCtab *t = newtab(L, 0, hbits);
+    t->hmask = 0;
+    setmref(t->node, &G(L)->nilnode);
+    t->sj_freetop_ofs = 0;
+    return t;
+  }
+#else
+  UNUSED(hbits);
+#endif
+  return lj_tab_new(L, 0, 0);
+}
+#endif
+
 #if defined(STARVEJIT) && LJ_GC64
 /* R33A-SJShape: 11 capacity classes mapping 1-to-1 onto existing sj_slab_cls2sz bins:
 ** capacities {2,4,6,8,12,16,24,32,40,48,56} -> colocated {80,96,112,128,160,192,256,320,384,448,512}B. */
@@ -1691,7 +1711,11 @@ GCtab *lj_tab_new_fb_jit(lua_State *L, GCfunc *fn, const BCIns *pc)
   }
   asize = sj_tnew_asizes[fb->asize_idx];
   hbits = fb->hbits;
-  t = lj_tab_new(L, asize, hbits);
+  if (g->sj_no_shape) {
+    t = lj_tab_new_reserved(L, hbits);
+  } else {
+    t = lj_tab_new(L, asize, hbits);
+  }
   if (hbits < SJ_TNEW_FB_MAX_HBITS || fb->asize_idx < SJ_TNEW_FB_MAX_AIDX) {
     t->sj_fb_slot = (uint16_t)(slot + 1u);
     t->sj_fb_gen = fb->gen;
@@ -2225,6 +2249,36 @@ static LJ_AINLINE int tab_rehash_insert_str(GCtab *t, cTValue *key, cTValue *val
 }
 #endif
 
+#if defined(STARVEJIT) && LJ_GC64
+/* Grow a string-only table inside its reserved hash storage. No allocation,
+   callbacks or GC while old keys are temporarily held on the C stack. */
+static LJ_NOINLINE int tab_grow_reserved(GCtab *t, uint32_t hbits)
+{
+  struct { TValue key, val; } old[1u << SJ_TAB_COLO_HASH_MAX];
+  Node *node = (Node *)((char *)t + sizeof(GCtab));
+  uint32_t i, live = 0, n = t->hmask ? t->hmask + 1u : 0;
+  /* Deletions can trigger a rehash at the same size or smaller. Only
+  ** preserve live pairs, in slot order, just like the allocating path. */
+  for (i = 0; i < n; i++) {
+    if (tvisnil(&node[i].val)) continue;
+    if (!tvisstr(&node[i].key) || live == (1u << hbits)) return 0;
+    old[live].key = node[i].key;
+    old[live++].val = node[i].val;
+  }
+  setmref(t->node, node);
+  t->hmask = (1u << hbits) - 1u;
+  setfreetop(t, node, &node[1u << hbits]);
+  t->sj_str_bloom = 0;
+  clearhpart(t);
+  for (i = live; i-- > 0; ) {
+    int inserted = tab_rehash_insert_str(t, &old[i].key, &old[i].val);
+    lj_assertX(inserted, "reserved hash overflow");
+    UNUSED(inserted);
+  }
+  return 1;
+}
+#endif
+
 /* Resize a table to fit the new array/hash part sizes. */
 void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 {
@@ -2242,6 +2296,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 #endif
 #ifdef STARVEJIT
   sj_check_invalidate_udmt(G(L), t);
+#endif
+#if defined(STARVEJIT) && LJ_GC64
+  if (old_colo_hash && oldasize == asize && hbits &&
+      hbits <= ((uint32_t)t->colo & 0x3fu) && tab_grow_reserved(t, hbits))
+    return;
 #endif
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
@@ -2662,18 +2721,40 @@ void LJ_FASTCALL sj_tab_mark_oop_inst_jit(lua_State *L, GCtab *t)
 }
 #endif
 
-static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+/* Component and prefab constructors grow many small hash-only tables.
+** Without numeric keys no entry can migrate into the array. Count only
+** live keys (not deleted ones), preserving Lua's normal size boundaries. */
+static LJ_AINLINE uint32_t tab_rehash_size(GCtab *t, cTValue *ek, uint32_t *asize)
 {
   uint32_t bins[LJ_MAX_ABITS];
-  uint32_t total, asize, na, i, hbits;
+  uint32_t total, na, i;
+#if defined(STARVEJIT) && LJ_GC64
+  if (t->asize == 0 && t->hmask < 64 && !tvisnum(ek)) {
+    Node *node = noderef(t->node);
+    total = 1;
+    *asize = 0;
+    if (!t->hmask) return 1;
+    for (i = 0; i <= t->hmask; i++) {
+      if (tvisnum(&node[i].key)) goto generic;
+      total += !tvisnil(&node[i].val);
+    }
+    return hsize2hbits(total);
+  }
+generic:
+#endif
   for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
-  asize = countarray(t, bins);
-  total = 1 + asize;
-  total += counthash(t, bins, &asize);
-  asize += countint(ek, bins);
-  na = bestasize(bins, &asize);
+  *asize = countarray(t, bins);
+  total = 1 + *asize;
+  total += counthash(t, bins, asize);
+  *asize += countint(ek, bins);
+  na = bestasize(bins, asize);
   total -= na;
-  hbits = hsize2hbits(total);
+  return hsize2hbits(total);
+}
+
+static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+{
+  uint32_t asize, hbits = tab_rehash_size(t, ek, &asize);
 #if defined(STARVEJIT) && LJ_GC64
   sj_tab_rehash_vote(L, t, asize, hbits);
 #endif
@@ -3042,20 +3123,22 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
   }
 need_rehash:
   {
-    uint32_t bins[LJ_MAX_ABITS];
-    uint32_t total, asize, na, i, hbits, hsize;
+    uint32_t asize, i, hbits, hsize;
     GCSize nsz;
     Node *newnode, *oldnode;
     uint32_t oldhmask;
-    for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
-    asize = countarray(t, bins);
-    total = 1 + asize;
-    total += counthash(t, bins, &asize);
-    na = bestasize(bins, &asize);
-    total -= na;
-    hbits = hsize2hbits(total);
+    hbits = tab_rehash_size(t, &ktv, &asize);
     if (asize != t->asize || hbits == 0 || hbits > SJ_SLAB_MAX_HBITS)
       return NULL;
+    /* A traced insertion must use the same reserved storage as the
+    ** interpreter. Otherwise the first write abandons the reservation. */
+    if (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH) &&
+        hbits <= ((uint32_t)t->colo & 0x3fu) && tab_grow_reserved(t, hbits)) {
+      sj_tab_rehash_vote(L, t, asize, hbits);
+      t->nomm = 0;
+      newnode = noderef(t->node);
+      goto insert;
+    }
     hsize = 1u << hbits;
     nsz = (GCSize)hsize * (GCSize)sizeof(Node);
     newnode = (Node *)sj_slab_alloc_nothrow(g, nsz);
@@ -3089,6 +3172,7 @@ need_rehash:
       }
     }
     sj_prof_on_alloc(L, (size_t)nsz, SJ_PROF_ALLOC_TAB_DATA);
+insert:
     /* Insert the new string key into the freshly grown hash part. */
     {
       Node *n = &newnode[key->sid & t->hmask];
@@ -3209,20 +3293,22 @@ TValue * LJ_FASTCALL lj_tab_newkey_gc_slow(lua_State *L, GCtab *t, GCobj *key)
   }
 need_rehash:
   {
-    uint32_t bins[LJ_MAX_ABITS];
-    uint32_t total, asize, na, i, hbits, hsize;
+    uint32_t asize, i, hbits, hsize;
     GCSize nsz;
     Node *newnode, *oldnode;
     uint32_t oldhmask;
-    for (i = 0; i < LJ_MAX_ABITS; i++) bins[i] = 0;
-    asize = countarray(t, bins);
-    total = 1 + asize;
-    total += counthash(t, bins, &asize);
-    na = bestasize(bins, &asize);
-    total -= na;
-    hbits = hsize2hbits(total);
+    hbits = tab_rehash_size(t, &ktv, &asize);
     if (asize != t->asize || hbits == 0 || hbits > SJ_SLAB_MAX_HBITS)
       return NULL;
+    /* A traced insertion must use the same reserved storage as the
+    ** interpreter. Otherwise the first write abandons the reservation. */
+    if (t->colo > 0 && (t->colo & SJ_TAB_COLO_HASH) &&
+        hbits <= ((uint32_t)t->colo & 0x3fu) && tab_grow_reserved(t, hbits)) {
+      sj_tab_rehash_vote(L, t, asize, hbits);
+      t->nomm = 0;
+      newnode = noderef(t->node);
+      goto insert;
+    }
     hsize = 1u << hbits;
     nsz = (GCSize)hsize * (GCSize)sizeof(Node);
     newnode = (Node *)sj_slab_alloc_nothrow(g, nsz);
@@ -3256,6 +3342,7 @@ need_rehash:
       }
     }
     sj_prof_on_alloc(L, (size_t)nsz, SJ_PROF_ALLOC_TAB_DATA);
+insert:
     {
       Node *n = hashgcref(t, ktv.gcr);
       if (!tvisnil(&n->val)) {
