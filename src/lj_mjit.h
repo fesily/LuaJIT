@@ -88,8 +88,10 @@ LJ_FUNC void lj_mjit_freestate(global_State *g);
 LJ_FUNCA void * LJ_FASTCALL lj_mjit_compile(lua_State *L, GCproto *pt);
 LJ_FUNC void lj_mjit_freeproto(global_State *g, GCproto *pt);
 LJ_FUNC void lj_mjit_flushproto(global_State *g, GCproto *pt, int disable);
+struct SJCodeRange;
 LJ_FUNC void lj_mjit_flushall(global_State *g);
 LJ_FUNC void lj_mjit_getstats(global_State *g, SJMjitStats *out);
+LJ_FUNC uint32_t lj_mjit_get_ranges(global_State *g, struct SJCodeRange *out, uint32_t max_ranges);
 
 #else
 

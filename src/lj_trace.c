@@ -34,6 +34,7 @@
 #ifdef STARVEJIT
 #include "lj_mjit.h"
 #include "sj_profiler.h"
+#include <stdio.h>
 #endif
 #include <stdlib.h>
 
@@ -1539,6 +1540,7 @@ int lj_trace_flushall(lua_State *L)
   memset(J->sj_hetero_pc, 0, sizeof(J->sj_hetero_pc));
   J->sj_hetero_slot = 0;
 #ifdef STARVEJIT
+  J2GG(J)->sj_diag_traces_flushed++;
   memset(J->sj_hrefk_seen, 0, sizeof(J->sj_hrefk_seen));
 #endif
   /* Free the whole machine code and invalidate all exit stub groups. */
@@ -2317,6 +2319,19 @@ static void trace_stop(jit_State *J)
   }
 #endif
   J->sj_frame_compiles++;
+  {
+    GG_State *GG = J2GG(J);
+    GG->sj_diag_traces_compiled++;
+    GG->sj_diag_last_trace_no = (uint32_t)T->traceno;
+    if (gcref(T->startpt)) {
+      GCproto *proto = &gcref(T->startpt)->pt;
+      BCPos pc = proto_bcpos(proto, mref(T->startpc, const BCIns));
+      BCLine line = (pc < proto->sizebc) ? lj_debug_line(proto, pc) : proto->firstline;
+      const char *name = proto_chunknamestr(proto);
+      snprintf(GG->sj_diag_last_trace_loc, sizeof(GG->sj_diag_last_trace_loc),
+               "%s:%d", name ? name : "?", (int)line);
+    }
+  }
   if (LJ_UNLIKELY(sj_prof_vm_flag))
     sj_prof_trace_stop(J, T);
 #endif
@@ -2445,6 +2460,11 @@ static int trace_abort(jit_State *J)
   traceno = J->cur.traceno;
   if (traceno) {
 #ifdef STARVEJIT
+    {
+      GG_State *GG = J2GG(J);
+      GG->sj_diag_traces_aborted++;
+      GG->sj_diag_last_abort_code = (uint32_t)e;
+    }
     if (LJ_UNLIKELY(sj_prof_vm_flag))
       sj_prof_trace_abort(J, e);
 #endif

@@ -810,6 +810,7 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   J->sj_mcslabs = slab;
   J->sj_mcfree_bytes += usz;
   mcode_bin_insert(J, blk);
+  lj_mcode_notify_range((uint64_t)(uintptr_t)area, (uint64_t)sz, 1u);
   return slab;
 }
 
@@ -822,6 +823,7 @@ MCode *lj_mcode_estub_begin(jit_State *J)
     J->sj_estub_cur = p;
     J->sj_estub_end = (MCode *)((char *)p + SJ_ESTUB_SLAB_SIZE);
     J->sj_estub_size = SJ_ESTUB_SLAB_SIZE;
+    lj_mcode_notify_range((uint64_t)(uintptr_t)p, (uint64_t)SJ_ESTUB_SLAB_SIZE, 3u);
   } else {
     mcode_setprot(J, J->sj_estub_area, J->sj_estub_size, MCPROT_GEN);
   }
@@ -976,6 +978,7 @@ void lj_mcode_free(jit_State *J)
     }
     lj_err_deregister_mcode(slab->area, slab->size,
                             (uint8_t *)slab->area + sizeof(MCLink));
+    lj_mcode_notify_range((uintptr_t)slab->area, 0, 1u);
     if (!slab->from_huge)
       mcode_free(slab->area, slab->size);
     free(slab);
@@ -985,6 +988,7 @@ void lj_mcode_free(jit_State *J)
   mcode_huge_reset_all(J);
 #endif
   if (J->sj_estub_area) {
+    lj_mcode_notify_range((uintptr_t)J->sj_estub_area, 0, 3u);
     mcode_free(J->sj_estub_area, J->sj_estub_size);
     J->sj_estub_area = NULL;
     J->sj_estub_cur = NULL;
@@ -1051,6 +1055,7 @@ static int mcode_reclaim_impl(jit_State *J, int keep_empty)
         free(blk);
         blk = bnext;
       }
+      lj_mcode_notify_range((uintptr_t)area, 0, 1u);
       lj_err_deregister_mcode(area, sz, (uint8_t *)area + sizeof(MCLink));
 #if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
       if (slab->from_huge)
@@ -1511,6 +1516,46 @@ void lj_mcode_limiterr(jit_State *J, size_t need)
   lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
 }
 
+#endif /* STARVEJIT */
+
+#ifdef STARVEJIT
+static SJCodeRangeHook g_sj_code_range_hook = NULL;
+
+void lj_mcode_set_range_hook(SJCodeRangeHook cb)
+{
+  g_sj_code_range_hook = cb;
+}
+
+void lj_mcode_notify_range(uint64_t base, uint64_t size, uint32_t kind)
+{
+  SJCodeRangeHook cb = g_sj_code_range_hook;
+  if (cb && base)
+    cb(base, size, kind);
+}
+
+uint32_t lj_mcode_get_ranges(jit_State *J, SJCodeRange *out, uint32_t max_ranges)
+{
+  uint32_t n = 0;
+  MCSlab *slab;
+  if (!J || !out || max_ranges == 0) return 0;
+  for (slab = J->sj_mcslabs; slab && n < max_ranges; slab = slab->next) {
+    if (slab->area && slab->size) {
+      out[n].base = (uint64_t)(uintptr_t)slab->area;
+      out[n].size = (uint64_t)slab->size;
+      out[n].kind = 1u;
+      out[n].pad = 0;
+      n++;
+    }
+  }
+  if (J->sj_estub_area && J->sj_estub_size && n < max_ranges) {
+    out[n].base = (uint64_t)(uintptr_t)J->sj_estub_area;
+    out[n].size = (uint64_t)J->sj_estub_size;
+    out[n].kind = 3u;
+    out[n].pad = 0;
+    n++;
+  }
+  return n;
+}
 #endif /* STARVEJIT */
 
 #endif

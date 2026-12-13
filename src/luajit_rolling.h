@@ -242,5 +242,43 @@ LUA_API void starvejit_profiler_zone_pop(void);
 LUA_API void starvejit_profiler_lua_enter(lua_State *L);
 LUA_API void starvejit_profiler_lua_leave(lua_State *L);
 
+/* StarveJIT crash-reporter runtime telemetry snapshot C API (cold-path only). */
+#define SJ_MAX_CODE_RANGES 64
+
+typedef struct SJCodeRange {
+  uint64_t base;
+  uint64_t size;
+  uint32_t kind;   /* 1=trace_mcode, 2=mjit_arena, 3=estub, 4=trampoline */
+  uint32_t pad;
+} SJCodeRange;
+
+typedef struct SJRuntimeSnapshot {
+  uint64_t gc_total_bytes;
+  uint64_t mcode_total_bytes;
+  uint64_t mcode_free_bytes;
+  uint64_t traces_compiled;
+  uint64_t traces_aborted;
+  uint64_t traces_flushed;
+  uint32_t live_traces;
+  uint32_t jit_flags;
+  uint32_t mjit_enabled;
+  uint32_t mjit_active;
+  uint64_t mjit_compiled_funcs;
+  uint64_t mjit_failed_funcs;
+  uint64_t mjit_mcode_bytes;
+  uint64_t mjit_arenas;
+  uint32_t last_trace_no;
+  uint32_t last_abort_code;
+  char     last_trace_loc[128];
+  uint32_t num_code_ranges;
+  uint32_t pad;
+  SJCodeRange code_ranges[SJ_MAX_CODE_RANGES];
+} SJRuntimeSnapshot;
+
+/* A zero size retires a previously announced range at this base. */
+typedef void (*SJCodeRangeHook)(uint64_t base, uint64_t size, uint32_t kind);
+LUA_API void starvejit_set_code_range_hook(SJCodeRangeHook cb);
+LUA_API int starvejit_get_runtime_snapshot(lua_State *L, SJRuntimeSnapshot *out);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

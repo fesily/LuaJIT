@@ -143,6 +143,13 @@ typedef struct GG_State {
   uint8_t sj_mchuge_boot_done;           /* 1 once boot-time 2MB THP pool attempted (never mid-tick). */
   struct MCHugeSuper *sj_mchuge;         /* 2 MB huge-page Tier-2 MCode superblocks. */
 #endif
+  /* Cold crash-reporter JIT counters (kept at end of GG_State, outside FOLD offsets). */
+  uint64_t sj_diag_traces_compiled;
+  uint64_t sj_diag_traces_aborted;
+  uint64_t sj_diag_traces_flushed;
+  uint32_t sj_diag_last_trace_no;
+  uint32_t sj_diag_last_abort_code;
+  char     sj_diag_last_trace_loc[128];
 #endif
 } GG_State;
 

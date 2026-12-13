@@ -667,6 +667,9 @@ $(MINILUA_T): $(MINILUA_O)
 	$(E) "HOSTLINK  $@"
 	$(Q)$(HOST_CC) $(HOST_ALDFLAGS) -o $@ $(MINILUA_O) $(MINILUA_LIBS) $(HOST_ALIBS)
 
+# The shared code-range declarations in lj_mcode.h use the generated API header.
+lj_mcode.o lj_asm.o lj_api.o lj_trace.o lj_ccallback.o lj_mjit.o: luajit.h
+
 luajit.h: $(MINILUA_DEP) $(GIT_DEP) luajit_rolling.h
 	$(E) "VERSION   $@"
 	$(Q)$(GIT_RELVER)
@@ -741,6 +744,14 @@ include Makefile.dep
 $(LUAJIT_A): $(LJVMCORE_O)
 	$(E) "AR        $@"
 	$(Q)$(TARGET_AR) $@ $(LJVMCORE_O)
+
+# Keep local function names in the Linux VM for Breakpad symbol export.
+# This only affects the shared object, not the standalone interpreter.
+ifeq ($(TARGET_SONAME),libstarvejit.so)
+ifeq (,$(CCDEBUG))
+$(LUAJIT_SO): TARGET_STRIP = $(CROSS)strip --strip-debug
+endif
+endif
 
 # The dependency on _O, but linking with _DYNO is intentional.
 $(LUAJIT_SO): $(LJVMCORE_O)

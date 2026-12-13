@@ -27,6 +27,8 @@
 #endif
 #if defined(STARVEJIT) && LJ_HASJIT
 #include "lj_dispatch.h"
+#include "lj_mcode.h"
+#include "lj_mjit.h"
 #include "sj_profiler.h"
 #endif
 #include "lj_vm.h"
@@ -1862,6 +1864,63 @@ LUA_API uint64_t starvejit_frame_elapsed_ns(lua_State *L)
   UNUSED(L);
 #endif
   return 0ULL;
+}
+
+LUA_API void starvejit_set_code_range_hook(SJCodeRangeHook cb)
+{
+#if defined(STARVEJIT) && LJ_HASJIT
+  lj_mcode_set_range_hook(cb);
+#else
+  UNUSED(cb);
+#endif
+}
+
+LUA_API int starvejit_get_runtime_snapshot(lua_State *L, SJRuntimeSnapshot *out)
+{
+  global_State *g;
+  if (!L || !out) return 0;
+  memset(out, 0, sizeof(*out));
+  g = G(L);
+  out->gc_total_bytes = (uint64_t)g->gc.total;
+#if defined(STARVEJIT) && LJ_HASJIT
+  {
+    GG_State *GG = L2GG(L);
+    jit_State *J = L2J(L);
+    uint32_t i, live = 0, nr = 0;
+    out->mcode_total_bytes = (uint64_t)J->szallmcarea;
+    out->mcode_free_bytes = (uint64_t)J->sj_mcfree_bytes;
+    out->traces_compiled = GG->sj_diag_traces_compiled;
+    out->traces_aborted = GG->sj_diag_traces_aborted;
+    out->traces_flushed = GG->sj_diag_traces_flushed;
+    out->jit_flags = J->flags;
+    out->last_trace_no = GG->sj_diag_last_trace_no;
+    out->last_abort_code = GG->sj_diag_last_abort_code;
+    memcpy(out->last_trace_loc, GG->sj_diag_last_trace_loc,
+           sizeof(out->last_trace_loc));
+    out->last_trace_loc[sizeof(out->last_trace_loc) - 1] = '\0';
+    for (i = 1; i < J->sizetrace; i++) {
+      if (gcref(J->trace[i])) live++;
+    }
+    out->live_traces = live;
+    nr += lj_mcode_get_ranges(J, out->code_ranges + nr, SJ_MAX_CODE_RANGES - nr);
+#if SJ_HAS_MJIT
+    out->mjit_enabled = g->sj_mjit_enabled;
+    out->mjit_active = g->sj_mjit_active;
+    {
+      SJMjitStats ms;
+      lj_mjit_getstats(g, &ms);
+      out->mjit_compiled_funcs = ms.compiled_funcs;
+      out->mjit_failed_funcs = ms.failed_funcs;
+      out->mjit_mcode_bytes = ms.mcode_bytes;
+      out->mjit_arenas = ms.arenas_alloc;
+    }
+    if (nr < SJ_MAX_CODE_RANGES)
+      nr += lj_mjit_get_ranges(g, out->code_ranges + nr, SJ_MAX_CODE_RANGES - nr);
+#endif
+    out->num_code_ranges = nr;
+  }
+#endif
+  return 1;
 }
 
 /* -- Generic table gather & child-field probe helpers -------------------- */

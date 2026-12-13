@@ -33,6 +33,7 @@
 #include "lj_err.h"
 #include "lj_gc.h"
 #include "lj_func.h"
+#include "lj_mcode.h"
 #include "lj_tab.h"
 #include "lj_str.h"
 #include "lj_buf.h"
@@ -325,6 +326,7 @@ static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
   ms->arenas = a;
   ms->arena_bytes += sz;
   ms->stats.arenas_alloc++;
+  lj_mcode_notify_range((uint64_t)(uintptr_t)mem, (uint64_t)sz, 2u);
   return a;
 }
 
@@ -411,6 +413,7 @@ void lj_mjit_freestate(global_State *g)
     if (a->eh_registered)
       __deregister_frame(a->base);
 #endif
+    lj_mcode_notify_range((uintptr_t)a->base, 0, 2u);
     munmap(a->base, a->size);
     free(a);
   }
@@ -483,6 +486,24 @@ void lj_mjit_getstats(global_State *g, SJMjitStats *out)
     return;
   }
   *out = ms->stats;
+}
+
+uint32_t lj_mjit_get_ranges(global_State *g, struct SJCodeRange *out, uint32_t max_ranges)
+{
+  SJMjitState *ms = g ? (SJMjitState *)g->sj_mjit_state : NULL;
+  SJMjitArena *a;
+  uint32_t n = 0;
+  if (!ms || !out || max_ranges == 0) return 0;
+  for (a = ms->arenas; a && n < max_ranges; a = a->next) {
+    if (a->base && a->size) {
+      out[n].base = (uint64_t)(uintptr_t)a->base;
+      out[n].size = (uint64_t)a->size;
+      out[n].kind = 2u;
+      out[n].pad = 0;
+      n++;
+    }
+  }
+  return n;
 }
 
 /* ======================================================================== */
