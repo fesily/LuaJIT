@@ -103,9 +103,12 @@ LJ_NOINLINE static void unwindstack(lua_State *L, TValue *top)
   lj_func_closeuv(L, top);
 #ifdef STARVEJIT
   if (L->sj_tc_len > 0) {
+    uint32_t old_len = L->sj_tc_len;
     int32_t slot = (int32_t)(top - tvref(L->stack));
     while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
       L->sj_tc_len--;
+    if (L->sj_tc_len != old_len)
+      sj_tc_sync_top(L);
   }
 #endif
   if (top < L->top-1) {
@@ -268,11 +271,12 @@ LJ_FUNCA int lj_err_unwind_win(EXCEPTION_RECORD *rec,
 #else
   void *cf = f;
 #endif
-  lua_State *L = cframe_L(cf);
-  int errcode = LJ_EXCODE_CHECK(rec->ExceptionCode) ?
-		LJ_EXCODE_ERRCODE(rec->ExceptionCode) : LUA_ERRRUN;
+  DWORD code = rec->ExceptionCode;
+  int is_lj = LJ_EXCODE_CHECK(code);
+  int is_cpp = (code == LJ_MSVC_EXCODE || code == LJ_GCC_EXCODE);
   if ((rec->ExceptionFlags & 6)) {  /* EH_UNWINDING|EH_EXIT_UNWIND */
-    if (rec->ExceptionCode == STATUS_LONGJUMP &&
+    int errcode = is_lj ? LJ_EXCODE_ERRCODE(code) : LUA_ERRRUN;
+    if (code == STATUS_LONGJUMP &&
 	rec->ExceptionRecord &&
 	LJ_EXCODE_CHECK(rec->ExceptionRecord->ExceptionCode)) {
       errcode = LJ_EXCODE_ERRCODE(rec->ExceptionRecord->ExceptionCode);
@@ -283,23 +287,37 @@ LJ_FUNCA int lj_err_unwind_win(EXCEPTION_RECORD *rec,
 	rec->ExceptionCode = 0;
       }
     }
+#ifdef STARVEJIT
+    /* Never walk potentially corrupted Lua frames when an outer __except
+    ** unwinds a hardware exception (AV, stack overflow, div0, etc.). */
+    if (!is_lj && !is_cpp && code != STATUS_LONGJUMP &&
+	code != (DWORD)0x80000029u /* STATUS_UNWIND_CONSOLIDATE */) {
+      return 1;  /* ExceptionContinueSearch */
+    }
+#endif
     /* Unwind internal frames. */
-    err_unwind(L, cf, errcode);
+    err_unwind(cframe_L(cf), cf, errcode);
   } else {
-    void *cf2 = err_unwind(L, cf, 0);
+    void *cf2;
+    lua_State *L;
+    int errcode;
+    if (!is_lj && !is_cpp) {
+      /* Don't catch hardware exceptions (access violations, stack overflow,
+      ** etc.), and never walk L->base/frame_pc during the search pass. */
+      return 1;  /* ExceptionContinueSearch */
+    }
+    L = cframe_L(cf);
+    errcode = is_lj ? LJ_EXCODE_ERRCODE(code) : LUA_ERRRUN;
+    cf2 = err_unwind(L, cf, 0);
     if (cf2) {  /* We catch it, so start unwinding the upper frames. */
 #if !LJ_TARGET_X86
       EXCEPTION_RECORD rec2;
 #endif
-      if (rec->ExceptionCode == LJ_MSVC_EXCODE ||
-	  rec->ExceptionCode == LJ_GCC_EXCODE) {
+      if (is_cpp) {
 #if !LJ_TARGET_CYGWIN
 	__DestructExceptionObject(rec, 1);
 #endif
 	setstrV(L, L->top++, lj_err_str(L, LJ_ERR_ERRCPP));
-      } else if (!LJ_EXCODE_CHECK(rec->ExceptionCode)) {
-	/* Don't catch access violations etc. */
-	return 1;  /* ExceptionContinueSearch */
       }
 #if LJ_TARGET_X86
       UNUSED(ctx);

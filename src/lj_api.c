@@ -1923,6 +1923,118 @@ LUA_API int starvejit_get_runtime_snapshot(lua_State *L, SJRuntimeSnapshot *out)
   return 1;
 }
 
+#if defined(STARVEJIT) && LJ_HASJIT
+static void sj_fmt_trace_loc_safe(GCtrace *T, char *buf, size_t sz)
+{
+  GCobj *pto;
+  GCproto *pt;
+  GCstr *cn;
+  const char *name = "?";
+  size_t nlen = 1u;
+  BCLine line = 0;
+  char num[16];
+  size_t npos = 0, outpos = 0;
+  uint32_t uval;
+  if (!buf || sz == 0) return;
+  buf[0] = '\0';
+  if (sz == 1) return;
+  pto = gcref(T->startpt);
+  if (!pto || pto->gch.gct != ~LJ_TPROTO) {
+    buf[0] = '?';
+    buf[1] = '\0';
+    return;
+  }
+  pt = &pto->pt;
+  line = pt->firstline;
+  {
+    const BCIns *startpc = mref(T->startpc, const BCIns);
+    const BCIns *bc = proto_bc(pt);
+    if (startpc >= bc) {
+      uintptr_t bcofs = (uintptr_t)(startpc - bc);
+      if (bcofs < (uintptr_t)pt->sizebc && proto_lineinfo(pt))
+        line = lj_debug_line(pt, (BCPos)bcofs);
+    }
+  }
+  cn = proto_chunkname(pt);
+  if (cn && cn->gct == ~LJ_TSTR) {
+    name = strdata(cn);
+    nlen = (size_t)cn->len;
+  }
+  if (line < 0) {
+    uval = (uint32_t)(-(int64_t)line);
+  } else {
+    uval = (uint32_t)line;
+  }
+  {
+    char rev[16];
+    size_t rlen = 0;
+    do {
+      rev[rlen++] = (char)('0' + (uval % 10u));
+      uval /= 10u;
+    } while (uval != 0 && rlen < sizeof(rev));
+    if (line < 0 && npos < sizeof(num))
+      num[npos++] = '-';
+    while (rlen > 0 && npos < sizeof(num))
+      num[npos++] = rev[--rlen];
+  }
+  if (sz > npos + 2u) {
+    size_t max_name = sz - npos - 2u;
+    size_t copy_n = nlen < max_name ? nlen : max_name;
+    size_t k;
+    for (k = 0; k < copy_n; k++)
+      buf[outpos++] = name[k];
+    buf[outpos++] = ':';
+    for (k = 0; k < npos; k++)
+      buf[outpos++] = num[k];
+    buf[outpos] = '\0';
+  } else {
+    size_t max_name = sz - 1u;
+    size_t copy_n = nlen < max_name ? nlen : max_name;
+    size_t k;
+    for (k = 0; k < copy_n; k++)
+      buf[outpos++] = name[k];
+    buf[outpos] = '\0';
+  }
+}
+#endif
+
+LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
+                                   uint32_t *traceno,
+                                   char *loc_buf, size_t loc_sz)
+{
+  if (traceno) *traceno = 0;
+  if (loc_buf && loc_sz > 0) loc_buf[0] = '\0';
+  if (!L || !pc) return 0;
+#if defined(STARVEJIT) && LJ_HASJIT
+  {
+    global_State *g = G(L);
+    jit_State *J;
+    MSize sizetrace, i;
+    GCRef *traces;
+    if (!g) return 0;
+    J = G2J(g);
+    sizetrace = J->sizetrace;
+    traces = J->trace;
+    if (!traces || sizetrace == 0 || sizetrace > 65536u) return 0;
+    for (i = 1; i < sizetrace; i++) {
+      GCtrace *T = (GCtrace *)gcref(traces[i]);
+      uintptr_t base;
+      MSize sz;
+      if (!T || T->gct != ~LJ_TTRACE) continue;
+      base = (uintptr_t)T->mcode;
+      sz = T->szmcode;
+      if (base != 0 && sz != 0 && pc >= base && (pc - base) < (uintptr_t)sz) {
+        if (traceno) *traceno = T->traceno ? (uint32_t)T->traceno : (uint32_t)i;
+        if (loc_buf && loc_sz > 0)
+          sj_fmt_trace_loc_safe(T, loc_buf, loc_sz);
+        return 1;
+      }
+    }
+  }
+#endif
+  return 0;
+}
+
 /* -- Generic table gather & child-field probe helpers -------------------- */
 
 static LJ_AINLINE cTValue *sj_tab_rawget_u32(lua_State *L, GCtab *t, uint32_t k)

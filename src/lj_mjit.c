@@ -543,14 +543,17 @@ static const BCIns *mjit_run_mm(lua_State *L, TValue *mm_base, int nargs, int nr
   return G(L)->sj_mjit_active ? NULL : pc_next;
 }
 
-/* Stack grow helper called from prologue if BASE + framesize > L->maxstack. */
+/* Stack grow helper called from prologue if BASE + framesize > L->maxstack or budget < 0. */
 static TValue *mjit_h_growstack(lua_State *L, TValue *base, uint32_t nargs1,
                                 uint32_t framesize, const BCIns *pc_first)
 {
   L->base = base;
   L->top = base + (nargs1 > 0 ? nargs1 - 1u : 0u);
   setcframe_pc(cframe_raw(L->cframe), pc_first);
-  lj_state_growstack(L, (int)framesize);
+  if (LJ_UNLIKELY(L->sj_call_budget < 0))
+    sj_refill_call_budget(L);
+  if (L->base + framesize > tvref(L->maxstack))
+    lj_state_growstack(L, (int)framesize);
   return L->base;
 }
 
@@ -609,9 +612,12 @@ static const BCIns *mjit_h_promote_t2(lua_State *L, TValue *base)
 
 static void mjit_h_prune_tc(lua_State *L, TValue *base)
 {
+  uint32_t old_len = L->sj_tc_len;
   int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
   while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot >= slot)
     L->sj_tc_len--;
+  if (L->sj_tc_len != old_len)
+    sj_tc_sync_top(L);
 }
 
 static void mjit_h_barrieruv(lua_State *L, TValue *tv)
@@ -1731,6 +1737,15 @@ static const BCIns *mjit_h_call(lua_State *L, TValue *base, uint32_t ra_nres1,
 
     /* Fast Path 1: Non-Lua functions (FF_* fast paths, Direct-Bridge, C/LJLIB_CF). */
     if (!isluafunc(fn)) {
+      if (LJ_UNLIKELY(L->sj_call_budget < 0)) {
+        setframe_pc(new_base - 1, pc_next);
+        L->base = new_base;
+        L->top = new_base + nargs;
+        setcframe_pc(cf, pc_next);
+        sj_refill_call_budget(L);
+        L->base = base;
+        L->top = curr_topL(L);
+      }
       /* Hot FF_* builtins (table.insert, pairs, ipairs, ipairs_aux, rawget/set,
       ** get/setmetatable, type, select, rawequal, assert, math.*) — zero C-frame! */
       if (fn->c.ffid != FF_C) {
@@ -1864,6 +1879,8 @@ enum {
 #define OFS_L_OPENUV	((int32_t)offsetof(lua_State, openupval))
 #define OFS_L_CFRAME	((int32_t)offsetof(lua_State, cframe))
 #define OFS_L_SJTC_LEN	((int32_t)offsetof(lua_State, sj_tc_len))
+#define OFS_L_STACKSIZE	((int32_t)offsetof(lua_State, stacksize))
+#define OFS_L_CALL_BUDGET ((int32_t)offsetof(lua_State, sj_call_budget))
 
 #define OFS_FN_FFID	((int32_t)offsetof(GCfuncL, ffid))
 #define OFS_FN_ENV	((int32_t)offsetof(GCfuncL, env))
@@ -2449,6 +2466,18 @@ static void e_sub16_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
 {
   m_u8(c, 0x66); m_rex(c, 0, 0, 0, base); m_u8(c, 0x83);
   m_modrm_disp(c, 5, base, disp); m_u8(c, imm);
+}
+
+static void e_sub32_mi(MjitCtx *c, int base, int32_t disp, int8_t imm)
+{
+  m_rex(c, 0, 0, 0, base); m_u8(c, 0x83);
+  m_modrm_disp(c, 5, base, disp); m_u8(c, (uint8_t)imm);
+}
+
+static void e_test32_mi(MjitCtx *c, int base, int32_t disp, int32_t imm)
+{
+  m_rex(c, 0, 0, 0, base); m_u8(c, 0xf7);
+  m_modrm_disp(c, 0, base, disp); m_u32(c, (uint32_t)imm);
 }
 
 static void e_sub16_mi_sib(MjitCtx *c, int base, int idx, int scale, int32_t disp, uint8_t imm)
@@ -4981,6 +5010,16 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     a->stubs[STUB_CALL_IC] = (uint32_t)(a->used + c->len);
     e_push(c, R_KBASE);
     e_mov_rr(c, R_KBASE, X_R8);			/* R_KBASE = SJMjitCallIC *ic (or NULL) */
+
+    /* Lua 5.1 call-frame budget check (read-only zero-write fast path when stacksize < 32768). */
+    {
+      uint32_t j_no_guard;
+      e_test32_mi(c, R_L, OFS_L_STACKSIZE, -32768);
+      j_no_guard = e_branch8(c, CC_E);
+      e_sub32_mi(c, R_L, OFS_L_CALL_BUDGET, 1);
+      j_slow[nslow++] = e_jcc_rel32(c, CC_S);
+      e_patch8_here(c, j_no_guard);
+    }
 
     /* r8d = ra, r9 = [BASE + ra*8] (callee TValue) */
     e_mov32_rr(c, X_R8, X_RDI);
@@ -8024,14 +8063,21 @@ static int mjit_compile_proto(MjitCtx *c)
   e_push(c, R_KBASE);
   e_mov_ri64(c, R_KBASE, (uint64_t)(uintptr_t)mref(pt->k, void));
 
-  /* Stack headroom check -> compact 10B STUB_GROWSTACK call on overflow! */
-  e_lea(c, X_R8, R_BASE, (int32_t)((uint32_t)pt->framesize * 8u));
-  e_cmp_rm(c, X_R8, R_L, OFS_L_MAXSTACK);
+  /* Call-frame budget (zero-write, 1-taken-branch when stacksize < 32768) + stack check! */
   {
-    uint32_t j_ok = e_branch8(c, CC_BE);
+    uint32_t j_grow, j_ok1, j_ok2;
+    e_lea(c, X_R8, R_BASE, (int32_t)((uint32_t)pt->framesize * 8u));
+    e_cmp_rm(c, X_R8, R_L, OFS_L_MAXSTACK);
+    j_grow = e_branch8(c, CC_A);
+    e_test32_mi(c, R_L, OFS_L_STACKSIZE, -32768);
+    j_ok1 = e_branch8(c, CC_E);
+    e_sub32_mi(c, R_L, OFS_L_CALL_BUDGET, 1);
+    j_ok2 = e_branch8(c, CC_NS);
+    e_patch8_here(c, j_grow);
     e_mov_ri32(c, X_RDI, (uint32_t)pt->framesize);
     e_call_stub(c, STUB_GROWSTACK);
-    e_patch8_here(c, j_ok);
+    e_patch8_here(c, j_ok1);
+    e_patch8_here(c, j_ok2);
   }
 
   /* Fill missing fixed parameters with LJ_TNIL if edx <= numparams. */

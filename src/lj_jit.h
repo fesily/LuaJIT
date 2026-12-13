@@ -388,7 +388,11 @@ typedef struct GCtrace {
   uint8_t sinktags;	/* Trace has SINK tags. */
   uint8_t topslot;	/* Top stack slot already checked to be allocated. */
   uint8_t linktype;	/* Type of link. */
+#ifdef STARVEJIT
+  uint8_t sj_max_fdepth; /* Max pushed frame depth inside trace. */
+#else
   uint8_t unused1;
+#endif
 #if !LJ_GC64
   uint32_t sj_epoch;	/* Last-active epoch for selective cold eviction. */
 #endif

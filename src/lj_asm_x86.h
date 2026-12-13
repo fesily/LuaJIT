@@ -851,6 +851,32 @@ static void asm_callx(ASMState *as, IRIns *ir)
 
 /* -- Returns ------------------------------------------------------------- */
 
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+/* Emit cold stub in [sj_cold_base..mctoporig) calling lj_vm_sj_tc_prune
+** and jumping back to ret_addr. Keeps IR_RETF hot path branch-not-taken. */
+static MCode *sj_emit_cold_retf(ASMState *as, MCode *ret_addr)
+{
+  MCode *p = as->sj_cold_cur;
+  MCode *start = p;
+  MCode *stub = (MCode *)(void *)lj_vm_sj_tc_prune;
+  if (jmprel_ok(stub, p + 5)) {
+    *p++ = XI_CALL; p += 4;
+    *(int32_t *)(p - 4) = jmprel(as->J, p, stub);
+    *p++ = XI_JMP; p += 4;
+    *(int32_t *)(p - 4) = jmprel(as->J, p, ret_addr);
+  } else {
+    /* call qword ptr [rip + 5]; jmp ret_addr; .quad stub (6 + 5 + 8 = 19B) */
+    *p++ = 0xff; *p++ = 0x15; *(int32_t *)p = 5; p += 4;
+    *p++ = XI_JMP; p += 4;
+    *(int32_t *)(p - 4) = jmprel(as->J, p, ret_addr);
+    *(uint64_t *)p = (uint64_t)(uintptr_t)stub; p += 8;
+  }
+  lj_assertA(p <= as->mctoporig, "cold retf stub overflow");
+  as->sj_cold_cur = p;
+  return start;
+}
+#endif
+
 /* Return to lower frame. Guard that it goes to the right spot. */
 static void asm_retf(ASMState *as, IRIns *ir)
 {
@@ -863,6 +889,22 @@ static void asm_retf(ASMState *as, IRIns *ir)
   as->topslot -= (BCReg)delta;
   if ((int32_t)as->topslot < 0) as->topslot = 0;
   irt_setmark(IR(REF_BASE)->t);  /* Children must not coalesce with BASE reg. */
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+  {
+    /* Prune stale L->sj_tc entries for frame_slot >= new_base - L->stack
+    ** after jit_base has been updated to new_base. L->sj_tc_top holds
+    ** &stack[top_slot] (or NULL when empty), so unsigned base <= L->sj_tc_top
+    ** is FALSE when empty AND when only outer frames have tail-call records. */
+    MCode *ret_addr = as->mcp;
+    MCode *cold = sj_emit_cold_retf(as, ret_addr);
+    LJ_STATIC_ASSERT(sizeof(SJTailCall) == 8 && offsetof(SJTailCall, frame_slot) == 0);
+    LJ_STATIC_ASSERT(offsetof(lua_State, sj_tc_top) < 128);
+    as->invmcp = as->flagmcp = NULL;
+    emit_jcc(as, CC_BE, cold);
+    emit_rmro(as, XO_CMP, base|REX_64, rpc, (int32_t)offsetof(lua_State, sj_tc_top));
+    emit_getgl(as, rpc, cur_L);
+  }
+#endif
   emit_setgl(as, base, jit_base);
   emit_addptr(as, base, -8*delta);
   asm_guardcc(as, CC_NE);
@@ -3306,6 +3348,141 @@ static void asm_stack_check(ASMState *as, BCReg topslot,
     emit_rmro(as, XO_MOVto, r|REX_64, RID_ESP, 0);
 }
 
+#ifdef STARVEJIT
+/* Check Lua 5.1 call-frame budget at trace entry (0 cost inside loops).
+** Note: For root traces (!as->parent), asm_patchexit_target recognizes the
+** cmp [r + offsetof(lua_State, sj_call_budget)] instruction and skips patching
+** its jl exitstub(0) so snap[0] PIC hubs and side-trace exits are never disturbed. */
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+static MCode *sj_emit_cold_calldepth_check(ASMState *as, uint32_t need,
+                                           ExitNo exitno, MCode *cont_addr)
+{
+  MCode *p = as->sj_cold_cur;
+  MCode *start = p;
+  MCode *exit_target = exitstub_addr(as->J, exitno);
+  int32_t cur_l_ofs = (int32_t)dispofs(as, &J2G(as->J)->cur_L);
+  int32_t budget_ofs = (int32_t)offsetof(lua_State, sj_call_budget);
+  LJ_STATIC_ASSERT(offsetof(lua_State, sj_call_budget) < 128);
+  LJ_STATIC_ASSERT((RID_DISPATCH & 7) != 4);
+  *p++ = (MCode)(XI_PUSH + RID_EAX);
+  *p++ = (MCode)(0x48 | ((RID_DISPATCH >> 3) & 1));
+  *p++ = 0x8b;
+  *p++ = (MCode)(0x80 | (RID_DISPATCH & 7));
+  *(int32_t *)p = cur_l_ofs; p += 4;
+  if (checki8((int32_t)need)) {
+    *p++ = 0x83; *p++ = 0x78; *p++ = (MCode)budget_ofs; *p++ = (MCode)(int8_t)need;
+  } else {
+    *p++ = 0x81; *p++ = 0x78; *p++ = (MCode)budget_ofs; *(int32_t *)p = (int32_t)need; p += 4;
+  }
+  *p++ = (MCode)(XI_POP + RID_EAX);  /* Preserves EFLAGS. */
+  *p++ = 0x0f; *p++ = (MCode)(XI_JCCn + (CC_L & 15)); p += 4;
+  *(int32_t *)(p - 4) = jmprel(as->J, p, exit_target);
+  *p++ = XI_JMP; p += 4;
+  *(int32_t *)(p - 4) = jmprel(as->J, p, cont_addr);
+  lj_assertA(p <= as->mctoporig, "cold calldepth_check stub overflow");
+  as->sj_cold_cur = p;
+  return start;
+}
+
+static MCode *sj_emit_cold_calldepth_sub(ASMState *as, uint32_t nframes,
+                                         MCode *cont_addr)
+{
+  MCode *p = as->sj_cold_cur;
+  MCode *start = p;
+  int32_t cur_l_ofs = (int32_t)dispofs(as, &J2G(as->J)->cur_L);
+  int32_t stacksize_ofs = (int32_t)offsetof(lua_State, stacksize);
+  int32_t budget_ofs = (int32_t)offsetof(lua_State, sj_call_budget);
+  int is_i8 = checki8((int32_t)nframes);
+  LJ_STATIC_ASSERT(offsetof(lua_State, stacksize) < 128);
+  LJ_STATIC_ASSERT(offsetof(lua_State, sj_call_budget) < 128);
+  LJ_STATIC_ASSERT((RID_DISPATCH & 7) != 4);
+  *p++ = (MCode)(XI_PUSH + RID_EAX);
+  *p++ = (MCode)(0x48 | ((RID_DISPATCH >> 3) & 1));
+  *p++ = 0x8b;
+  *p++ = (MCode)(0x80 | (RID_DISPATCH & 7));
+  *(int32_t *)p = cur_l_ofs; p += 4;
+  *p++ = 0xf7; *p++ = 0x40; *p++ = (MCode)stacksize_ofs;
+  *(int32_t *)p = -32768; p += 4;
+  *p++ = (MCode)(XI_JCCs + (CC_E & 15));
+  *p++ = (MCode)(is_i8 ? 4 : 7);
+  if (is_i8) {
+    *p++ = 0x83; *p++ = 0x68; *p++ = (MCode)budget_ofs; *p++ = (MCode)(int8_t)nframes;
+  } else {
+    *p++ = 0x81; *p++ = 0x68; *p++ = (MCode)budget_ofs; *(int32_t *)p = (int32_t)nframes; p += 4;
+  }
+  *p++ = (MCode)(XI_POP + RID_EAX);
+  *p++ = XI_JMP; p += 4;
+  *(int32_t *)(p - 4) = jmprel(as->J, p, cont_addr);
+  lj_assertA(p <= as->mctoporig, "cold calldepth_sub stub overflow");
+  as->sj_cold_cur = p;
+  return start;
+}
+#endif
+
+static void asm_calldepth_check(ASMState *as, uint32_t need,
+                                RegSet allow, ExitNo exitno)
+{
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+  UNUSED(allow);
+  if (as->sj_cold_base) {
+    MCode *cont_addr = as->mcp;
+    MCode *cold = sj_emit_cold_calldepth_check(as, need, exitno, cont_addr);
+    as->invmcp = as->flagmcp = NULL;
+    emit_jcc(as, CC_NE, cold);
+    emit_gmroi(as, XG_ARITHi(XOg_CMP), RID_DISPATCH,
+               (int32_t)dispofs(as, &J2G(as->J)->sj_deep_active), 0);
+    return;
+  }
+#endif
+  Reg r = allow ? rset_pickbot(allow) : RID_EAX;
+  LJ_STATIC_ASSERT(offsetof(lua_State, sj_call_budget) < 128);
+  emit_jcc(as, CC_L, exitstub_addr(as->J, exitno));
+  if (allow == RSET_EMPTY)
+    emit_rmro(as, XO_MOV, r|REX_64, RID_ESP, 0);
+  else
+    ra_modified(as, r);
+  emit_gmroi(as, XG_ARITHi(XOg_CMP), r,
+             (int32_t)offsetof(lua_State, sj_call_budget), (int32_t)need);
+  emit_getgl(as, r, cur_L);
+  if (allow == RSET_EMPTY)
+    emit_rmro(as, XO_MOVto, r|REX_64, RID_ESP, 0);
+}
+
+/* Subtract pushed frame count from L->sj_call_budget on non-loop tail link.
+** Zero memory writes and zero taken branches when G->sj_deep_active == 0. */
+static void asm_calldepth_sub(ASMState *as, uint32_t nframes, RegSet allow)
+{
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+  UNUSED(allow);
+  if (as->sj_cold_base) {
+    MCode *cont_addr = as->mcp;
+    MCode *cold = sj_emit_cold_calldepth_sub(as, nframes, cont_addr);
+    as->invmcp = as->flagmcp = NULL;
+    emit_jcc(as, CC_NE, cold);
+    emit_gmroi(as, XG_ARITHi(XOg_CMP), RID_DISPATCH,
+               (int32_t)dispofs(as, &J2G(as->J)->sj_deep_active), 0);
+    return;
+  }
+#endif
+  Reg r = allow ? rset_pickbot(allow) : RID_EAX;
+  MCLabel l_end;
+  if (allow == RSET_EMPTY)
+    emit_rmro(as, XO_MOV, r|REX_64, RID_ESP, 0);
+  else
+    ra_modified(as, r);
+  l_end = emit_label(as);
+  emit_gmroi(as, XG_ARITHi(XOg_SUB), r,
+             (int32_t)offsetof(lua_State, sj_call_budget), (int32_t)nframes);
+  emit_sjcc(as, CC_E, l_end);
+  emit_i32(as, -32768);
+  emit_rmro(as, XO_GROUP3, XOg_TEST, r,
+            (int32_t)offsetof(lua_State, stacksize));
+  emit_getgl(as, r, cur_L);
+  if (allow == RSET_EMPTY)
+    emit_rmro(as, XO_MOVto, r|REX_64, RID_ESP, 0);
+}
+#endif
+
 /* Restore Lua stack from on-trace state. */
 static void asm_stack_restore(ASMState *as, SnapShot *snap)
 {
@@ -4204,6 +4381,20 @@ static void asm_patchexit_target(jit_State *J, GCtrace *T, MCode *oldtarget,
 			 p[1] == MODRM(XM_REG, XOg_CALL, RID_RET) &&
 			 p[2] == XI_NOP) {
       pgc = p+5;  /* Do not patch GC check exit. */
+#ifdef STARVEJIT
+    } else if (p[0] == 0x83 && (p[1] & 0xf8) == 0x78 &&
+               p[2] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
+      pgc = p + 4;  /* Do not patch root call-depth check exit. */
+      if (LJ_64 && pgc + 4 <= pe &&
+          pgc[0] == 0x48 && pgc[1] == 0x8b && pgc[2] == 0x04 && pgc[3] == 0x24)
+        pgc += 4;
+    } else if (LJ_64 && p[0] == 0x41 && p[1] == 0x83 && (p[2] & 0xf8) == 0x78 &&
+               p[3] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
+      pgc = p + 5;
+    } else if (LJ_64 && p[0] == 0x41 && p[1] == 0x83 && p[2] == 0x7c && p[3] == 0x24 &&
+               p[4] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
+      pgc = p + 6;
+#endif
     }
   }
   lj_mcode_sync(T->mcode, T->mcode + T->szmcode);

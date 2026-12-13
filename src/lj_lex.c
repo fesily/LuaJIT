@@ -258,8 +258,14 @@ static void lex_string(LexState *ls, TValue *tv, LexChar delim)
       case '\\': case '\"': case '\'': break;
       case LEX_EOF: continue;
       default:
-	if (!lj_char_isdigit(c))
+	if (!lj_char_isdigit(c)) {
+#if defined(STARVEJIT) && !LJ_52
+	  /* Lua 5.1 parity: unknown \c evaluates to literal c (e.g. \Y, \/, \., UTF-8). */
+	  break;
+#else
 	  goto err_xesc;
+#endif
+	}
 	c -= '0';  /* Decimal escape '\ddd'. */
 	if (lj_char_isdigit(lex_next(ls))) {
 	  c = c*10 + (ls->c - '0');

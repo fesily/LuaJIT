@@ -25,6 +25,7 @@
 #include "lj_iropt.h"
 #include "lj_trace.h"
 #ifdef STARVEJIT
+#include "lj_debug.h"
 #include "lj_ffrecord.h"
 #endif
 #if LJ_HASFFI

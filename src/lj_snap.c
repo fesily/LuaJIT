@@ -645,6 +645,10 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
     /* Same as TREF_* flags. */
     J->slot[s] = tr | (sn&(SNAP_KEYINDEX|SNAP_CONT|SNAP_FRAME));
     J->framedepth += ((sn & (SNAP_CONT|SNAP_FRAME)) && (s != LJ_FR2));
+#ifdef STARVEJIT
+    if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+      J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
+#endif
     if ((sn & SNAP_FRAME))
       J->baseslot = s+1;
   }
@@ -1085,6 +1089,9 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   ptrdiff_t ftsz0;
 #endif
   TValue *frame;
+#ifdef STARVEJIT
+  TValue *orig_base;
+#endif
   BloomFilter rfilt = snap_renamefilter(T, snapno);
   const BCIns *pc = snap_pc(&map[nent]);
   lua_State *L = J->L;
@@ -1111,6 +1118,9 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   }
 
   /* Fill stack slots with data from the registers and spill slots. */
+#ifdef STARVEJIT
+  orig_base = L->base;
+#endif
   frame = L->base-1-LJ_FR2;
 #if !LJ_FR2
   ftsz0 = frame_ftsz(frame);  /* Preserve link to previous frame in slot #0. */
@@ -1157,6 +1167,17 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   L->base += (map[nent+LJ_BE] & 0xff);
 #endif
 #ifdef STARVEJIT
+  if (L->base > orig_base && L->stacksize >= 32768u) {
+    int32_t nf = 0;
+    cTValue *f = L->base - 1;
+    while (f > orig_base - 1) {
+      if (frame_gc(f) != obj2gco(L) && !frame_isvarg(f) &&
+          frame_typep(f) != FRAME_CP)
+        nf++;
+      f = frame_prev(f);
+    }
+    L->sj_call_budget -= nf;
+  }
   if (LJ_UNLIKELY(snap->sj_tc_cnt[0] != 0)) {
     int k;
     for (k = 0; k < 2 && snap->sj_tc_cnt[k] != 0; k++) {

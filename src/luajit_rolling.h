@@ -280,5 +280,11 @@ typedef void (*SJCodeRangeHook)(uint64_t base, uint64_t size, uint32_t kind);
 LUA_API void starvejit_set_code_range_hook(SJCodeRangeHook cb);
 LUA_API int starvejit_get_runtime_snapshot(lua_State *L, SJRuntimeSnapshot *out);
 
+/* Crash-safe, lock-free, read-only JIT trace lookup by mcode PC (zero alloc). */
+#define STARVEJIT_HAS_FIND_TRACE_BY_PC 1
+LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
+                                   uint32_t *traceno,
+                                   char *loc_buf, size_t loc_sz);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

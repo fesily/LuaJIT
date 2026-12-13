@@ -976,6 +976,7 @@ typedef struct global_State {
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
   GCGenState gcgen;	/* Generational GC state. */
 #ifdef STARVEJIT
+  uint32_t sj_deep_active;        /* Exact count of threads with L->stacksize >= 32768. */
   uint8_t sj_recording_ccall;     /* Currently recording C call via LJ_POST_CCALL. */
   uint8_t sj_ccall_reentered;     /* C call re-entered Lua/GC/hook during recording. */
   uint8_t sj_in_jit_ccall;        /* Currently inside C fn->c.f(L) in sj_jit_ccall(). */
@@ -1104,8 +1105,20 @@ struct lua_State {
   SJTailCall *sj_tc;	/* Active tail-call counters per stack frame. */
   uint32_t sj_tc_len;	/* Number of active tail-call entries. */
   uint32_t sj_tc_cap;	/* Capacity of sj_tc array. */
+  int32_t sj_call_budget;	/* Remaining conservative call-frame budget. */
+  uint32_t sj_call_limit;	/* Active call-frame cap (LUAI_MAXCALLS / +200 err). */
+  TValue *sj_tc_top;	/* &stack[sj_tc[sj_tc_len-1].frame_slot], or NULL if empty. */
 #endif
 };
+
+#ifdef STARVEJIT
+static LJ_AINLINE void sj_tc_sync_top(lua_State *L)
+{
+  L->sj_tc_top = (L->sj_tc_len > 0)
+    ? (tvref(L->stack) + L->sj_tc[L->sj_tc_len - 1].frame_slot)
+    : NULL;
+}
+#endif
 
 #define G(L)			(mref(L->glref, global_State))
 #define registry(L)		(&G(L)->registrytv)

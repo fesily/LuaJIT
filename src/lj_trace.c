@@ -3033,6 +3033,12 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
 #ifdef STARVEJIT
   {
     int sj_was_poly = 0;
+    if (LJ_UNLIKELY(!exitcode && L->sj_call_budget < 256)) {
+      int32_t old_b = L->sj_call_budget;
+      sj_sync_call_budget(L);
+      if (L->sj_call_budget != old_b || L->sj_call_budget < 256)
+        sj_was_poly = 1;
+    }
     if (LJ_UNLIKELY(G(L)->sj_ccall_grow_need)) {
       MSize need = (MSize)G(L)->sj_ccall_grow_need;
       G(L)->sj_ccall_grow_need = 0;

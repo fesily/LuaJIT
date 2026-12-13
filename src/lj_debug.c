@@ -31,13 +31,19 @@
 
 /* Get frame corresponding to a level. */
 #ifdef STARVEJIT
-void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
+void sj_tailcall_record_n(lua_State *L, TValue *base, uint32_t count)
 {
-  int32_t slot = (int32_t)((base - 1) - tvref(L->stack));
+  int32_t slot;
+  uint32_t old_len;
+  if (count == 0) return;
+  slot = (int32_t)((base - 1) - tvref(L->stack));
+  old_len = L->sj_tc_len;
   while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot > slot)
     L->sj_tc_len--;
+  if (L->sj_tc_len != old_len)
+    sj_tc_sync_top(L);
   if (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot == slot) {
-    L->sj_tc[L->sj_tc_len - 1].count++;
+    L->sj_tc[L->sj_tc_len - 1].count += (int32_t)count;
     return;
   }
   if (L->sj_tc_len >= L->sj_tc_cap) {
@@ -47,8 +53,14 @@ void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
     L->sj_tc_cap = ncap;
   }
   L->sj_tc[L->sj_tc_len].frame_slot = slot;
-  L->sj_tc[L->sj_tc_len].count = 1;
+  L->sj_tc[L->sj_tc_len].count = (int32_t)count;
   L->sj_tc_len++;
+  L->sj_tc_top = tvref(L->stack) + slot;
+}
+
+void LJ_FASTCALL sj_tailcall_record(lua_State *L, TValue *base)
+{
+  sj_tailcall_record_n(L, base, 1);
 }
 
 static int32_t sj_tailcall_count(lua_State *L, cTValue *frame)
@@ -71,8 +83,13 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
   int32_t cur_slot = (int32_t)((L->base - 1) - tvref(L->stack));
   if (is_tail) *is_tail = 0;
   /* Prune any stale tail-call entries left above current stack frame (e.g. error unwind). */
-  while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot > cur_slot)
-    L->sj_tc_len--;
+  if (L->sj_tc_len > 0) {
+    uint32_t old_len = L->sj_tc_len;
+    while (L->sj_tc_len > 0 && L->sj_tc[L->sj_tc_len - 1].frame_slot > cur_slot)
+      L->sj_tc_len--;
+    if (L->sj_tc_len != old_len)
+      sj_tc_sync_top(L);
+  }
   /* Traverse frames backwards, accounting for collapsed Lua 5.1 tail-call frames. */
   for (nextframe = frame = L->base-1; frame > bot; ) {
     int skip = (frame_gc(frame) == obj2gco(L));
@@ -298,17 +315,44 @@ static const char *debug_varname(const GCproto *pt, BCPos pc, BCReg slot)
   return NULL;
 }
 
+#ifdef STARVEJIT
+static void sj_debug_decode_ci(lua_State *L, int i_ci,
+                               TValue **frame_out, TValue **nextframe_out)
+{
+  uint32_t offset = (uint32_t)i_ci & SJ_CI_OFF_MASK;
+  uint32_t size = (uint32_t)i_ci >> SJ_CI_OFF_BITS;
+  TValue *frame = tvref(L->stack) + offset;
+  TValue *nextframe = NULL;
+  if (size == SJ_CI_SIZE_MAX) {
+    TValue *f = L->base - 1, *nf = NULL;
+    cTValue *bot = tvref(L->stack) + LJ_FR2;
+    while (f > bot) {
+      if (f == frame) { nextframe = nf; break; }
+      nf = f;
+      f = frame_prev(f);
+    }
+  } else if (size) {
+    nextframe = frame + size;
+  }
+  *frame_out = frame;
+  *nextframe_out = nextframe;
+}
+#endif
+
 /* Get name of local variable from 1-based slot number and function/frame. */
 static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
 			       const char **name, BCReg slot1)
 {
 #ifdef STARVEJIT
+  TValue *frame, *nextframe;
   if (ar->i_ci == SJ_TAILCALL_CI) return NULL;
-#endif
+  sj_debug_decode_ci(L, ar->i_ci, &frame, &nextframe);
+#else
   uint32_t offset = (uint32_t)ar->i_ci & 0xffff;
   uint32_t size = (uint32_t)ar->i_ci >> 16;
   TValue *frame = tvref(L->stack) + offset;
   TValue *nextframe = size ? frame + size : NULL;
+#endif
   GCfunc *fn = frame_func(frame);
   BCPos pc = debug_framepc(L, fn, nextframe);
   if (!nextframe) nextframe = L->top+LJ_FR2;
@@ -580,7 +624,7 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
     ** pre-closing assumptions on child protos capturing that slot.
     */
     if (ar->i_ci != SJ_TAILCALL_CI && n > 0) {
-      TValue *frame = tvref(L->stack) + ((uint32_t)ar->i_ci & 0xffff);
+      TValue *frame = tvref(L->stack) + ((uint32_t)ar->i_ci & SJ_CI_OFF_MASK);
       GCfunc *fn = frame_func(frame);
       if (isluafunc(fn)) {
 	GCproto *pt = funcproto(fn);
@@ -680,11 +724,16 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
     return 1;
 #endif
   } else {
+#ifdef STARVEJIT
+    lj_assertL(((uint32_t)ar->i_ci & SJ_CI_OFF_MASK) != 0, "bad frame offset");
+    sj_debug_decode_ci(L, ar->i_ci, &frame, &nextframe);
+#else
     uint32_t offset = (uint32_t)ar->i_ci & 0xffff;
     uint32_t size = (uint32_t)ar->i_ci >> 16;
     lj_assertL(offset != 0, "bad frame offset");
     frame = tvref(L->stack) + offset;
     if (size) nextframe = frame + size;
+#endif
     lj_assertL(frame <= tvref(L->maxstack) &&
 	       (!nextframe || nextframe <= tvref(L->maxstack)),
 	       "broken frame chain");
@@ -815,7 +864,13 @@ LUA_API int lua_getstack(lua_State *L, int level, lua_Debug *ar)
   cTValue *frame = lj_debug_frame(L, level, &size);
 #endif
   if (frame) {
+#ifdef STARVEJIT
+    uint32_t off = (uint32_t)(frame - tvref(L->stack));
+    uint32_t sz = (size >= (int)SJ_CI_SIZE_MAX) ? SJ_CI_SIZE_MAX : (uint32_t)size;
+    ar->i_ci = (int)((sz << SJ_CI_OFF_BITS) | (off & SJ_CI_OFF_MASK));
+#else
     ar->i_ci = (size << 16) + (int)(frame - tvref(L->stack));
+#endif
     return 1;
   } else {
     ar->i_ci = level - size;

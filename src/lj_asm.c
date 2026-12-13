@@ -95,6 +95,10 @@ typedef struct ASMState {
   MCode *flagmcp;	/* Pending opportunity to merge flag setting ins. */
   MCode *realign;	/* Realign loop if not NULL. */
   MCode *mctail;	/* Tail of trace before stack adjust + jmp. */
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+  MCode *sj_cold_base;	/* Start of trace cold-stub section [base..mctoporig). */
+  MCode *sj_cold_cur;	/* Current write cursor inside cold-stub section. */
+#endif
 #if LJ_TARGET_PPC || LJ_TARGET_ARM64
   MCode *mcexit;	/* Pointer to exit stubs. */
 #endif
@@ -141,7 +145,7 @@ typedef struct ASMState {
 
 static LJ_NORET LJ_NOINLINE void asm_mclimit(ASMState *as)
 {
-  lj_mcode_limiterr(as->J, (size_t)(as->mctop - as->mcp + 4*MCLIM_REDZONE));
+  lj_mcode_limiterr(as->J, (size_t)(as->mctoporig - as->mcp + 4*MCLIM_REDZONE));
 }
 
 static LJ_AINLINE void checkmclim(ASMState *as)
@@ -2065,7 +2069,11 @@ static void asm_head_side(ASMState *as)
   int pass3 = 0;
   IRRef i;
 
-  if (as->snapno && as->topslot > as->parent->topslot) {
+  if (as->snapno && (as->topslot > as->parent->topslot
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+                     || as->T->sj_max_fdepth > as->parent->sj_max_fdepth
+#endif
+  )) {
     /* Force snap #0 alloc to prevent register overwrite in stack check. */
     asm_snap_alloc(as, 0);
   }
@@ -2222,7 +2230,34 @@ static void asm_head_side(ASMState *as)
     as->T->topslot = (uint8_t)as->topslot;  /* Remember for child traces. */
     asm_stack_check(as, as->topslot, irp, pallow, exitno);
   }
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+  if (as->T->sj_max_fdepth > as->parent->sj_max_fdepth) {
+#ifdef EXITSTATE_CHECKEXIT
+    ExitNo exitno = as->T->nsnap;
+#else
+    ExitNo exitno = as->J->exitno;
+#endif
+    asm_calldepth_check(as, as->T->sj_max_fdepth, pallow, exitno);
+  } else {
+    as->T->sj_max_fdepth = as->parent->sj_max_fdepth;
+  }
+#endif
 }
+
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+static uint32_t asm_count_snap_frames(GCtrace *T, SnapShot *snap)
+{
+  SnapEntry *map = &T->snapmap[snap->mapofs];
+  MSize n;
+  uint32_t nf = 0;
+  for (n = 0; n < snap->nent; n++) {
+    SnapEntry sn = map[n];
+    if ((sn & SNAP_FRAME) && snap_slot(sn) > LJ_FR2)
+      nf++;
+  }
+  return nf;
+}
+#endif
 
 /* -- Tail of trace ------------------------------------------------------- */
 
@@ -2287,6 +2322,14 @@ static void asm_tail_link(ASMState *as)
     setgcref(IR(as->J->ktrace)[LJ_GC64].gcr, obj2gco(as->J->curfinal));
     IR(as->J->ktrace)->o = IR_KGC;
   }
+
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+  if (gotframe) {
+    uint32_t tail_frames = asm_count_snap_frames(as->T, snap);
+    if (tail_frames > 0)
+      asm_calldepth_sub(as, tail_frames, as->freeset & RSET_GPR);
+  }
+#endif
 
   /* Sync the interpreter state with the on-trace state. */
   asm_stack_restore(as, snap);
@@ -2672,6 +2715,13 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   /* Setup initial state. Copy some fields to reduce indirections. */
   as->J = J;
   as->T = T;
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+  if (!J->loopref && T->nsnap > 0) {
+    uint32_t tf = asm_count_snap_frames(T, &T->snap[T->nsnap - 1]);
+    if (tf > (uint32_t)T->sj_max_fdepth)
+      T->sj_max_fdepth = (tf > 255u) ? 255u : (uint8_t)tf;
+  }
+#endif
   J->curfinal = lj_trace_alloc(J->L, T);  /* This copies the IR, too. */
   as->flags = J->flags;
   as->loopref = J->loopref;
@@ -2688,6 +2738,34 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   as->mcp = as->mctop;
   as->mclim = as->mcbot + MCLIM_REDZONE;
   asm_setup_target(as);
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+  {
+    /* Reserve a per-trace cold section [sj_cold_base .. mctoporig) ONLY when
+    ** the trace contains IR_RETF or calldepth checks/subs (0B for hot loops). */
+    MSize cold_res = 0;
+    IRRef r;
+    for (r = REF_FIRST; r < T->nins; r++) {
+      if (T->ir[r].o == IR_RETF)
+        cold_res += 20;
+    }
+    if ((!as->parent && T->sj_max_fdepth > 0) ||
+        (as->parent && T->sj_max_fdepth > as->parent->sj_max_fdepth))
+      cold_res += 32;
+    if (!as->loopref && T->nsnap > 0 &&
+        asm_count_snap_frames(T, &T->snap[T->nsnap - 1]) > 0)
+      cold_res += 32;
+    if (cold_res > 0) {
+      if (as->mctop - cold_res <= as->mclim)
+        lj_mcode_limiterr(J, (size_t)cold_res + 4*MCLIM_REDZONE);
+      as->sj_cold_base = as->mctop - cold_res;
+      as->mctop = as->sj_cold_base;
+      memset(as->sj_cold_base, XI_INT3, cold_res);
+    } else {
+      as->sj_cold_base = NULL;
+    }
+    as->sj_cold_cur = as->sj_cold_base;
+  }
+#endif
 
   /*
   ** This is a loop, because the MCode may have to be (re-)assembled
@@ -2717,6 +2795,11 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   **    number of RENAMEs.
   */
   for (;;) {
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
+    if (!as->realign && as->sj_cold_base)
+      as->mctop = as->sj_cold_base;
+    as->sj_cold_cur = as->sj_cold_base;
+#endif
     as->mcp = as->mctop;
 #if LJ_TARGET_X64 && LJ_GC64
     {
@@ -2779,6 +2862,15 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
       asm_gc_check(as);
       as->curins = as->stopins;
     }
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+    if (!as->parent && as->T->sj_max_fdepth > 0) {
+      as->curins = as->T->snap[0].ref;
+      asm_snap_prev(as);
+      asm_snap_prep(as);
+      asm_calldepth_check(as, as->T->sj_max_fdepth, as->freeset & RSET_GPR, 0);
+      as->curins = as->stopins;
+    }
+#endif
     ra_evictk(as);
     if (as->parent)
       asm_head_side(as);

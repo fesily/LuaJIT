@@ -48,6 +48,9 @@
 #endif
 #define LJ_STACK_MAXEX	(LJ_STACK_MAX + 1 + LJ_STACK_EXTRA)
 #define LJ_STACK_ERREX	(1 + 2*LJ_STACK_MIN)	/* Extra for error handling. */
+#ifdef STARVEJIT
+#define SJ_MAXCALLS_ERREX	200		/* Extra call frames for error handler (Lua 5.1 parity). */
+#endif
 
 /* Explanation for LJ_STACK_EXTRA:
 **
@@ -98,6 +101,15 @@ static void resizestack(lua_State *L, MSize n)
   for (up = gcref(L->openupval); up != NULL; up = gcnext(up))
     setmref(gco2uv(up)->v, (TValue *)((char *)uvval(gco2uv(up)) + delta));
 #ifdef STARVEJIT
+  if (L->sj_tc_top)
+    L->sj_tc_top = (TValue *)((char *)L->sj_tc_top + delta);
+  if (origsize < 32768u && realsize >= 32768u) {
+    L->sj_call_budget = 0;
+    G(L)->sj_deep_active++;
+  } else if (origsize >= 32768u && realsize < 32768u) {
+    L->sj_call_budget = LUAI_MAXCALLS;
+    G(L)->sj_deep_active--;
+  }
   if (realsize > origsize)
     sj_prof_on_alloc(L, (size_t)(realsize - origsize) * sizeof(TValue),
                      SJ_PROF_ALLOC_THREAD);
@@ -105,8 +117,83 @@ static void resizestack(lua_State *L, MSize n)
 }
 
 /* Relimit stack after error, in case the limit was overdrawn. */
+#ifdef STARVEJIT
+static uint32_t sj_count_call_frames(lua_State *L)
+{
+  cTValue *frame, *bot = tvref(L->stack) + LJ_FR2;
+  uint32_t depth = 0;
+  for (frame = L->base - 1; frame > bot; ) {
+    if (frame_gc(frame) != obj2gco(L) &&
+        !frame_isvarg(frame) &&
+        frame_typep(frame) != FRAME_CP)
+      depth++;
+    frame = frame_prev(frame);
+  }
+  return depth;
+}
+
+void LJ_FASTCALL sj_sync_call_budget(lua_State *L)
+{
+  uint32_t depth = sj_count_call_frames(L);
+  uint32_t lim = L->sj_call_limit ? L->sj_call_limit : LUAI_MAXCALLS;
+  L->sj_call_budget = (depth < lim) ? (int32_t)(lim - depth) : 0;
+}
+
+void LJ_FASTCALL sj_refill_call_budget(lua_State *L)
+{
+  uint32_t depth = sj_count_call_frames(L);
+  uint32_t lim = L->sj_call_limit ? L->sj_call_limit : LUAI_MAXCALLS;
+  if (LJ_LIKELY(depth <= lim)) {
+    L->sj_call_budget = (int32_t)(lim - depth);
+    return;
+  }
+  /* Call-frame overflow (> LUAI_MAXCALLS): unwind un-entered callee frame back
+  ** to its Lua caller so error location & traceback match Lua 5.1 & stackov.lua.
+  */
+  if (L->base - 1 > tvref(L->stack) + LJ_FR2) {
+    TValue *frame = L->base - 1;
+    if (frame_islua(frame)) {
+      const BCIns *caller_pc = frame_pc(frame);
+      TValue *pframe = frame_prevl(frame);
+      if (pframe > tvref(L->stack) + LJ_FR2) {
+        L->base = pframe + 1;
+        L->top = curr_topL(L);
+        if (L->top > tvref(L->maxstack))
+          L->top = L->base;
+        if (L->cframe)
+          setcframe_pc(cframe_raw(L->cframe), caller_pc);
+      }
+    } else if (curr_funcisL(L)) {
+      L->top = L->base;
+      setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+    }
+  }
+  if (L->sj_call_limit <= LUAI_MAXCALLS) {
+    L->sj_call_limit = LUAI_MAXCALLS + SJ_MAXCALLS_ERREX;
+    L->sj_call_budget = SJ_MAXCALLS_ERREX;
+    lj_err_stkov(L);  /* May invoke an error handler (e.g. xpcall debug.traceback). */
+  } else {
+    /* Error handler itself exceeded LUAI_MAXCALLS + SJ_MAXCALLS_ERREX. */
+    GCstr *em = lj_err_str(L, LJ_ERR_STKOV);
+    if (L->top >= tvref(L->maxstack) && L->stacksize <= LJ_STACK_MAXEX)
+      resizestack(L, L->stacksize + LJ_STACK_ERREX);
+    setstrV(L, L->top++, em);
+    lj_err_throw(L, LUA_ERRERR);
+  }
+}
+#endif
+
 void lj_state_relimitstack(lua_State *L)
 {
+#ifdef STARVEJIT
+  if (L->sj_call_limit > LUAI_MAXCALLS) {
+    uint32_t depth = sj_count_call_frames(L);
+    if (depth <= LUAI_MAXCALLS) {
+      L->sj_call_limit = LUAI_MAXCALLS;
+      L->sj_call_budget = (int32_t)(LUAI_MAXCALLS - depth);
+    }
+  }
+#endif
   if (L->stacksize > LJ_STACK_MAXEX &&
       L->top-tvref(L->stack) < LJ_STACK_MAX - 1 - LJ_STACK_ERREX)
     resizestack(L, LJ_STACK_MAX);
@@ -256,9 +343,12 @@ static void close_state(lua_State *L)
   lj_buf_free(g, &g->tmpbuf);
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #ifdef STARVEJIT
+  if (L->stacksize >= 32768u)
+    g->sj_deep_active--;
   if (L->sj_tc) {
     lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
     L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
+    L->sj_tc_top = NULL;
   }
   if (g->sj_ccall_poly_ext) {
     lj_mem_freevec(g, g->sj_ccall_poly_ext, g->sj_ccall_poly_ext_cap, TValue);
@@ -354,6 +444,10 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
   L->gct = ~LJ_TTHREAD;
   L->marked = LJ_GC_WHITE0 | LJ_GC_FIXED | LJ_GC_SFIXED;  /* Prevent free. */
   L->dummy_ffid = FF_C;
+#ifdef STARVEJIT
+  L->sj_call_budget = LUAI_MAXCALLS;
+  L->sj_call_limit = LUAI_MAXCALLS;
+#endif
   setmref(L->glref, g);
   g->gc.currentwhite = LJ_GC_WHITE0 | LJ_GC_FIXED;
   g->strempty.marked = LJ_GC_WHITE0;
@@ -497,6 +591,9 @@ lua_State *lj_state_new(lua_State *L)
   L1->sj_tc = NULL;
   L1->sj_tc_len = 0;
   L1->sj_tc_cap = 0;
+  L1->sj_call_budget = LUAI_MAXCALLS;
+  L1->sj_call_limit = LUAI_MAXCALLS;
+  L1->sj_tc_top = NULL;
 #endif
   /* NOBARRIER: The lua_State is new (marked white). */
   setgcrefnull(L1->openupval);
@@ -523,9 +620,12 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
   }
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #ifdef STARVEJIT
+  if (L->stacksize >= 32768u)
+    g->sj_deep_active--;
   if (L->sj_tc) {
     lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
     L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
+    L->sj_tc_top = NULL;
   }
   if (g->sj_ccall_poly_ext) {
     lj_mem_freevec(g, g->sj_ccall_poly_ext, g->sj_ccall_poly_ext_cap, TValue);

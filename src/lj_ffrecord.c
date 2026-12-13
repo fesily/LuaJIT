@@ -137,6 +137,14 @@ static void recff_stitch(jit_State *J)
   J->base += 2 + LJ_FR2;
   J->baseslot += 2 + LJ_FR2;
   J->framedepth++;
+#ifdef STARVEJIT
+  if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+    J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
+  if (J->sj_tc_rec_len > 0 &&
+      J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] == (uint8_t)(J->baseslot - (2 + LJ_FR2)) &&
+      J->baseslot <= 255)
+    J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] = (uint8_t)J->baseslot;
+#endif
 
   /* Ditto for the Lua stack. */
   memmove(&base[1], &base[-1-LJ_FR2], sizeof(TValue)*nslot);

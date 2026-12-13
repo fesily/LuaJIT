@@ -250,6 +250,10 @@
 |.macro ins_call
 |  // BASE = new base, RB = LFUNC, RD = nargs+1
 |  mov [BASE-8], PC
+#ifdef STARVEJIT
+|  cmp dword [DISPATCH+DISPATCH_GL(sj_deep_active)], 0
+|  jnz ->vm_calldepth_dec
+#endif
 |  ins_callt
 |.endmacro
 |
@@ -429,6 +433,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  jnz <9
   |7:
   |  mov L:TMPR->sj_tc_len, ITYPEd
+  |  xor KBASEd, KBASEd
+  |  test ITYPEd, ITYPEd
+  |  jz >6
+  |  mov KBASEd, dword [RB+ITYPE*8-8]
+  |  shl KBASE, 3
+  |  add KBASE, L:TMPR->stack
+  |6:
+  |  mov L:TMPR->sj_tc_top, KBASE
   |8:
 #endif
   |  test PC, FRAME_TYPE
@@ -587,6 +599,75 @@ static void build_subroutines(BuildCtx *ctx)
   |  add NARGS:RDd, 1
   |  // BASE = new base, RB = LFUNC, RD = nargs+1
   |  ins_callt				// Just retry the call.
+#ifdef STARVEJIT
+  |
+  |->vm_calldepth_dec:			// Deep stack (>=32K slots): enforce LUAI_MAXCALLS.
+  |  mov L:TMPR, SAVE_L
+  |  test dword L:TMPR->stacksize, -32768
+  |  jz >1
+  |  sub dword L:TMPR->sj_call_budget, 1
+  |  js ->vm_calldepth_check
+  |1:
+  |  ins_callt
+  |
+  |->vm_calldepth_check:		// Refill call-frame budget or raise stack overflow.
+  |  // BASE = new base, RB = LFUNC, RD = nargs+1, PC = [BASE-8], TMPR = L
+  |  lea RA, [BASE+NARGS:RD*8-8]
+  |  mov L:TMPR->base, BASE
+  |  mov L:TMPR->top, RA
+  |  mov CARG1, L:TMPR			// Caveat: CARG1 may be RA (after RA stored).
+  |  mov L:RB, L:TMPR			// Preserve L in callee-saved RB.
+  |  call extern sj_refill_call_budget	// (lua_State *L)
+  |  mov BASE, L:RB->base
+  |  mov RD, L:RB->top
+  |  mov LFUNC:RB, [BASE-16]
+  |  cleartp LFUNC:RB
+  |  sub RD, BASE
+  |  shr RDd, 3
+  |  add NARGS:RDd, 1
+  |  // BASE = new base, RB = LFUNC, RD = nargs+1, PC & KBASE preserved across call.
+  |  ins_callt
+  |
+  |->vm_sj_tc_prune:			// Prune L->sj_tc for frame_slot >= jit_base - stack.
+  |  // Input: DISPATCH (r14 on SysV / rbx on Win64) valid, [DISPATCH+jit_base] = new_base.
+  |  // Clobbers: FLAGS ONLY! Preserves ALL 16 GPRs and ALL 16 XMMs!
+  |  endbr
+  |  push rax
+  |  push rcx
+  |  push rdx
+  |  mov L:rax, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  mov ecx, L:rax->sj_tc_len
+  |  test ecx, ecx
+  |  jz >2
+  |  mov rdx, [DISPATCH+DISPATCH_GL(jit_base)]
+  |  sub rdx, L:rax->stack
+  |  shr rdx, 3
+  |  mov rax, L:rax->sj_tc
+  |1:
+  |  cmp dword [rax+rcx*8-8], edx
+  |  jl >3
+  |  sub ecx, 1
+  |  jnz <1
+  |3:
+  |  xor edx, edx
+  |  test ecx, ecx
+  |  jz >4
+  |  mov edx, dword [rax+rcx*8-8]
+  |  shl rdx, 3
+  |  mov L:rax, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  add rdx, L:rax->stack
+  |  jmp >5
+  |4:
+  |  mov L:rax, [DISPATCH+DISPATCH_GL(cur_L)]
+  |5:
+  |  mov L:rax->sj_tc_len, ecx
+  |  mov L:rax->sj_tc_top, rdx
+  |2:
+  |  pop rdx
+  |  pop rcx
+  |  pop rax
+  |  ret
+#endif
   |
   |//-----------------------------------------------------------------------
   |//-- Entry points into the assembler VM ---------------------------------
@@ -8273,6 +8354,14 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jnz <4
     |9:
     |  mov L:TMPR->sj_tc_len, ITYPEd
+    |  xor KBASEd, KBASEd
+    |  test ITYPEd, ITYPEd
+    |  jz >4
+    |  mov KBASEd, dword [RB+ITYPE*8-8]
+    |  shl KBASE, 3
+    |  add KBASE, L:TMPR->stack
+    |4:
+    |  mov L:TMPR->sj_tc_top, KBASE
     |  jmp <8
 #endif
     break;

@@ -322,6 +322,25 @@ void lj_record_stop(jit_State *J, TraceLink linktype, TraceNo lnk)
   }
   canonicalize_slots(J);
 nocanon:
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(J->sj_tc_rec_len > 0) &&
+      (linktype == LJ_TRLINK_ROOT || linktype == LJ_TRLINK_STITCH ||
+       linktype == LJ_TRLINK_INTERP || linktype == LJ_TRLINK_RETURN ||
+       linktype == LJ_TRLINK_UPREC ||
+       (linktype == LJ_TRLINK_TAILREC && !(J->flags & JIT_F_OPT_LOOP)))) {
+    uint32_t k;
+    for (k = 0; k < (uint32_t)J->sj_tc_rec_len; k++) {
+      int32_t ofs = ((int32_t)J->sj_tc_rec_slot[k] - (1 + LJ_FR2)) * 8;
+      TRef tc_base = ofs ? emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+                                  lj_ir_kintpgc(J, ofs))
+                         : REF_BASE;
+      lj_ir_call(J, IRCALL_sj_tailcall_record_n, tc_base,
+                 lj_ir_kint(J, (int32_t)J->sj_tc_rec_cnt[k]));
+    }
+    J->sj_tc_rec_len = 0;
+    J->mergesnap = 0;
+  }
+#endif
   /* Note: all loop ops must set J->pc to the following instruction! */
   lj_snap_add(J);  /* Add loop snapshot. */
   J->needsnap = 0;
@@ -1061,6 +1080,10 @@ void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
   (void)rec_call_setup(J, func, nargs, &pic_call);
   /* Bump frame. */
   J->framedepth++;
+#ifdef STARVEJIT
+  if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+    J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
+#endif
   J->base += func+1+LJ_FR2;
   J->baseslot += func+1+LJ_FR2;
   if (J->baseslot + J->maxslot >= LJ_MAX_JSLOTS)
@@ -1279,6 +1302,8 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
     ** frame and returns to the paired BC_RETM immediately after BC_CALLT.
     */
     J->framedepth++;
+    if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+      J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
     J->base += func+1+LJ_FR2;
     J->baseslot += func+1+LJ_FR2;
     if (J->baseslot + J->maxslot >= LJ_MAX_JSLOTS)
@@ -1515,6 +1540,11 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     BCReg cbase = (BCReg)frame_delta(frame);
     if ((J->framedepth -= 2) < 0)
       lj_trace_err(J, LJ_TRERR_NYIRETL);
+#ifdef STARVEJIT
+    sj_clear_preclosed_from(J, J->baseslot);
+    while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] >= J->baseslot)
+      J->sj_tc_rec_len--;
+#endif
     J->baseslot -= (BCReg)cbase;
     J->base -= cbase;
     J->maxslot = cbase-(2<<LJ_FR2);
@@ -1585,6 +1615,10 @@ static BCReg rec_mm_prep(jit_State *J, ASMFunction cont)
   J->base[top] = lj_ir_kptr(J, contptr(cont)) | TREF_CONT;
 #endif
   J->framedepth++;
+#ifdef STARVEJIT
+  if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+    J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
+#endif
   for (s = J->maxslot; s < top; s++)
     J->base[s] = 0;  /* Clear frame gap to avoid resurrecting previous refs. */
   return top+1+LJ_FR2;
@@ -3496,6 +3530,10 @@ static void rec_func_vararg(jit_State *J)
   }
   J->maxslot = fixargs;
   J->framedepth++;
+#ifdef STARVEJIT
+  if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
+    J->cur.sj_max_fdepth = (J->framedepth > 255) ? 255 : (uint8_t)J->framedepth;
+#endif
   J->base += vframe;
   J->baseslot += vframe;
 #ifdef STARVEJIT
