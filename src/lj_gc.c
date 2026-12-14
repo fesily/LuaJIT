@@ -1986,8 +1986,13 @@ LUA_API int starvejit_gc_step_budget(lua_State *L, float budget_sec)
   GCSize old, frame_net_growth;
   int burst_frame = 0;
 
+#ifdef STARVEJIT
+  if (tvref(g->jit_base) || g->sj_ccall_depth > 0)
+    return 0;
+#else
   if (tvref(g->jit_base))
     return 0;
+#endif
 
 #if LJ_HASJIT
   /* Adaptive heavy-frame GC deferral: when frame-paced and the current frame

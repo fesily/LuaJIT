@@ -312,7 +312,7 @@ unpatch:
 void lj_trace_flush(jit_State *J, TraceNo traceno)
 {
 #ifdef STARVEJIT
-  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0)) {
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || tvref(J2G(J)->jit_base) != NULL)) {
     J2G(J)->sj_ccall_force_exit = 1;
     J2G(J)->sj_ccall_need_flush = 1;
     return;
@@ -495,7 +495,7 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
     return 0;
   }
 #ifdef STARVEJIT
-  if (J2G(J)->sj_ccall_depth > 0) {
+  if (J2G(J)->sj_ccall_depth > 0 || tvref(J2G(J)->jit_base) != NULL) {
     if (LJ_UNLIKELY(sj_t0)) {
       sj_diag.fail_stage = SJ_PROF_EVICT_FAIL_CCALL;
       sj_diag.mcode_after = sj_mcode_used_bytes(J);
@@ -1499,7 +1499,7 @@ int lj_trace_flushall(lua_State *L)
     return 1;
   }
 #ifdef STARVEJIT
-  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0)) {
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || tvref(J2G(J)->jit_base) != NULL)) {
     J2G(J)->sj_ccall_force_exit = 1;
     J2G(J)->sj_ccall_need_flush = 1;
     return 0;
@@ -2798,7 +2798,7 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
   if (J->state == LJ_TRACE_IDLE &&
       !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
 #ifdef STARVEJIT
-    if (LJ_UNLIKELY(sj_jit_frame_budget_exceeded(J)))
+    if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || sj_jit_frame_budget_exceeded(J)))
       return;
 #endif
     if (J->exitno > 0 && J->exitno < J->sizetrace) {
@@ -2820,6 +2820,39 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
   }
 }
 
+
+#ifdef STARVEJIT
+/* Execute deferred lj_trace_flushall once safely back in the interpreter.
+** vm_exit_interp does not maintain L->top, so raise L->top safely above the
+** caller frame and any live multres values before lj_trace_flushall (which
+** may invoke a TRACE vmevent listener via lj_vmevent_prepare/lj_vm_pcall).
+*/
+void LJ_FASTCALL sj_trace_flush_deferred(lua_State *L, int32_t multres)
+{
+  global_State *g = G(L);
+  if (g->sj_ccall_need_flush && g->sj_ccall_depth == 0 &&
+      tvref(g->jit_base) == NULL) {
+    ptrdiff_t old_top = savestack(L, L->top);
+    MSize cur_top_ofs = (L->top > L->base) ? (MSize)(L->top - L->base) : 0;
+    MSize frame_slots = curr_funcisL(L) ? (MSize)curr_proto(L)->framesize : 0;
+    MSize res_slots = (multres > 0) ? (MSize)multres : 0;
+    MSize safe_slots = frame_slots + res_slots;
+    if (cur_top_ofs > safe_slots)
+      safe_slots = cur_top_ofs;
+    if (L->base + safe_slots + LUA_MINSTACK >= tvref(L->maxstack)) {
+      if (L->top < L->base)
+        L->top = L->base;
+      lj_state_growstack(L, safe_slots + LUA_MINSTACK);
+    }
+    L->top = L->base + safe_slots;
+    g->sj_ccall_need_flush = 0;
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_set_flush_reason_default(G2J(g), SJ_PROF_FLUSH_CCALL_DEFER);
+    lj_trace_flushall(L);
+    L->top = restorestack(L, old_top);
+  }
+}
+#endif
 
 /* Tiny struct to pass data to protected call. */
 typedef struct ExitDataCP {

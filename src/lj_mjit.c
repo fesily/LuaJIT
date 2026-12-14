@@ -7929,7 +7929,7 @@ static void e_emit_call(MjitCtx *c, uint32_t pc_idx, uint32_t ra,
 
 static void e_emit_callt(MjitCtx *c, uint32_t pc_idx, uint32_t ra, uint32_t nargs1)
 {
-  uint32_t j_s1, j_s2, j_s3, j_s4, j_s5, j_s6;
+  uint32_t j_s1, j_s2, j_s3, j_s4, j_s5, j_s6, j_s7;
 
   if (c->pt->flags & PROTO_VARARG) {
     e_osr_exit(c, pc_idx);
@@ -7956,6 +7956,15 @@ static void e_emit_callt(MjitCtx *c, uint32_t pc_idx, uint32_t ra, uint32_t narg
   e_mov_rm(c, X_R8, X_RCX, OFS_PC2PT_ENTRY);
   e_test_rr(c, X_R8, X_R8);
   j_s6 = e_jcc_rel32(c, CC_E);
+  /* Lua 5.1 tail-call depth parity: OSR-exit to BC_CALLT_Z when deep stack is
+  ** at budget <= 0 so sj_check_tailcall_depth enforces exact depth before collapse. */
+  e_test32_mi(c, R_L, OFS_L_STACKSIZE, -32768);
+  {
+    uint32_t j_shallow = e_branch8(c, CC_E);
+    e_cmp32_mi(c, R_L, OFS_L_CALL_BUDGET, 0);
+    j_s7 = e_jcc_rel32(c, CC_LE);
+    e_patch8_here(c, j_shallow);
+  }
 
   e_mov_rm(c, X_RAX, R_L, OFS_L_OPENUV);
   e_test_rr(c, X_RAX, X_RAX);
@@ -8010,6 +8019,7 @@ static void e_emit_callt(MjitCtx *c, uint32_t pc_idx, uint32_t ra, uint32_t narg
   e_patch_here(c, j_s4);
   e_patch_here(c, j_s5);
   e_patch_here(c, j_s6);
+  e_patch_here(c, j_s7);
   e_osr_exit(c, pc_idx);
 }
 

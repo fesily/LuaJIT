@@ -1310,6 +1310,12 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
       lj_trace_err(J, LJ_TRERR_STACKOV);
     return;
   }
+  {
+    /* Lua 5.1 parity: PUC-Rio checks depth+1 before collapsing the Lua tail-call frame. */
+    int32_t peak = J->framedepth + 1;
+    if (peak > (int32_t)J->cur.sj_max_fdepth)
+      J->cur.sj_max_fdepth = (peak > 255) ? 255 : (uint8_t)peak;
+  }
   if (J->pt && (J->pt->flags & PROTO_CHILD)) {
     rec_guard_no_openuv(J, 0, 0);
   }

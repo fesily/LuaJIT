@@ -4366,8 +4366,14 @@ static void asm_patchexit_target(jit_State *J, GCtrace *T, MCode *oldtarget,
   MCode *pgc = NULL;
 #if LJ_GC64
   uint32_t statei = (uint32_t)(GG_OFS(g.vmstate) - GG_OFS(dispatch));
+#ifdef STARVEJIT
+  uint32_t curli = (uint32_t)(GG_OFS(g.cur_L) - GG_OFS(dispatch));
+#endif
 #else
   uint32_t statei = u32ptr(&J2G(J)->vmstate);
+#ifdef STARVEJIT
+  uint32_t curli = u32ptr(&J2G(J)->cur_L);
+#endif
 #endif
   if (len > 5 && p[len-5] == XI_JMP && p+len-6 + *(int32_t *)(p+len-4) == px)
     *(int32_t *)(p+len-4) = jmprel(J, p+len, target);
@@ -4390,18 +4396,21 @@ static void asm_patchexit_target(jit_State *J, GCtrace *T, MCode *oldtarget,
 			 p[2] == XI_NOP) {
       pgc = p+5;  /* Do not patch GC check exit. */
 #ifdef STARVEJIT
-    } else if (p[0] == 0x83 && (p[1] & 0xf8) == 0x78 &&
-               p[2] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
-      pgc = p + 4;  /* Do not patch root call-depth check exit. */
-      if (LJ_64 && pgc + 4 <= pe &&
-          pgc[0] == 0x48 && pgc[1] == 0x8b && pgc[2] == 0x04 && pgc[3] == 0x24)
-        pgc += 4;
-    } else if (LJ_64 && p[0] == 0x41 && p[1] == 0x83 && (p[2] & 0xf8) == 0x78 &&
-               p[3] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
-      pgc = p + 5;
-    } else if (LJ_64 && p[0] == 0x41 && p[1] == 0x83 && p[2] == 0x7c && p[3] == 0x24 &&
-               p[4] == (uint8_t)offsetof(lua_State, sj_call_budget)) {
-      pgc = p + 6;
+    } else if (T->root == 0 && T->sj_max_fdepth > 0 &&
+               p >= T->mcode + 4 && *(uint32_t *)(p - 4) == curli &&
+               ((p[0] == 0x83 && (p[1] & 0xf8) == 0x78 &&
+                 p[2] == (uint8_t)offsetof(lua_State, sj_call_budget)) ||
+                (LJ_64 && p[0] == 0x41 && p[1] == 0x83 &&
+                 (((p[2] & 0xf8) == 0x78 &&
+                   p[3] == (uint8_t)offsetof(lua_State, sj_call_budget)) ||
+                  (p[2] == 0x7c && p[3] == 0x24 &&
+                   p[4] == (uint8_t)offsetof(lua_State, sj_call_budget)))))) {
+      MCode *cand = p + (p[0] == 0x83 ? 4 : (p[2] == 0x7c ? 6 : 5));
+      if (LJ_64 && cand + 4 <= pe &&
+          cand[0] == 0x48 && cand[1] == 0x8b && cand[2] == 0x04 && cand[3] == 0x24)
+        cand += 4;
+      if (cand <= pe && cand[0] == 0x0f && cand[1] == (MCode)(XI_JCCn + (CC_L & 15)))
+        pgc = cand;  /* Do not patch root call-depth check exit. */
 #endif
     }
   }

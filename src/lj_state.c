@@ -181,6 +181,37 @@ void LJ_FASTCALL sj_refill_call_budget(lua_State *L)
     lj_err_throw(L, LUA_ERRERR);
   }
 }
+
+/* Lua 5.1 tail-call depth parity: PUC-Rio checks depth+1 <= LUAI_MAXCALLS
+** before collapsing the Lua caller frame. Called only when stacksize >= 32768
+** and sj_call_budget <= 0; refills budget without decrementing so O(1) tail
+** recursion at any depth < lim stays fast.
+*/
+void LJ_FASTCALL sj_check_tailcall_depth(lua_State *L)
+{
+  uint32_t depth = sj_count_call_frames(L);
+  uint32_t lim = L->sj_call_limit ? L->sj_call_limit : LUAI_MAXCALLS;
+  if (LJ_LIKELY(depth < lim)) {
+    L->sj_call_budget = (int32_t)(lim - depth);
+    return;
+  }
+  if (curr_funcisL(L)) {
+    L->top = curr_topL(L);
+    if (L->top > tvref(L->maxstack))
+      L->top = L->base;
+  }
+  if (L->sj_call_limit <= LUAI_MAXCALLS) {
+    L->sj_call_limit = LUAI_MAXCALLS + SJ_MAXCALLS_ERREX;
+    L->sj_call_budget = SJ_MAXCALLS_ERREX;
+    lj_err_stkov(L);
+  } else {
+    GCstr *em = lj_err_str(L, LJ_ERR_STKOV);
+    if (L->top >= tvref(L->maxstack) && L->stacksize <= LJ_STACK_MAXEX)
+      resizestack(L, L->stacksize + LJ_STACK_ERREX);
+    setstrV(L, L->top++, em);
+    lj_err_throw(L, LUA_ERRERR);
+  }
+}
 #endif
 
 void lj_state_relimitstack(lua_State *L)
@@ -206,7 +237,10 @@ void lj_state_shrinkstack(lua_State *L, MSize used)
     return;  /* Avoid stack shrinking while handling stack overflow. */
   if (4*used < L->stacksize &&
       2*(LJ_STACK_START+LJ_STACK_EXTRA) < L->stacksize &&
-      /* Don't shrink stack of live trace. */
+      /* Don't shrink stack of live trace or during active JIT C-call re-entry. */
+#ifdef STARVEJIT
+      G(L)->sj_ccall_depth == 0 &&
+#endif
       (tvref(G(L)->jit_base) == NULL || obj2gco(L) != gcref(G(L)->cur_L)))
     resizestack(L, L->stacksize >> 1);
 }

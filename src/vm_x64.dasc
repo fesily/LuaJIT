@@ -628,6 +628,29 @@ static void build_subroutines(BuildCtx *ctx)
   |  // BASE = new base, RB = LFUNC, RD = nargs+1, PC & KBASE preserved across call.
   |  ins_callt
   |
+  |->vm_callt_depth:			// Deep stack (>=32K slots): Lua tail-call depth parity.
+  |  mov L:TMPR, SAVE_L
+  |  test dword L:TMPR->stacksize, -32768
+  |  jz ->vm_callt_depth_ok
+  |  cmp dword L:TMPR->sj_call_budget, 0
+  |  jg ->vm_callt_depth_ok
+  |  lea ITYPE, [RA+NARGS:RD*8-8]
+  |  mov MULTRES, NARGS:RDd
+  |  sub RA, BASE
+  |  mov TMP1hi, RAd
+  |  mov L:TMPR->base, BASE
+  |  mov L:TMPR->top, ITYPE
+  |  mov SAVE_PC, PC
+  |  mov CARG1, L:TMPR			// Caveat: CARG1 may be RA (after RA offset saved).
+  |  call extern sj_check_tailcall_depth	// (lua_State *L)
+  |  mov L:TMPR, SAVE_L
+  |  mov BASE, L:TMPR->base
+  |  mov KBASE, BASE
+  |  mov RAd, TMP1hi
+  |  add RA, BASE
+  |  mov NARGS:RDd, MULTRES
+  |  jmp ->vm_callt_depth_ok
+  |
   |->vm_sj_tc_prune:			// Prune L->sj_tc for frame_slot >= jit_base - stack.
   |  // Input: DISPATCH (r14 on SysV / rbx on Win64) valid, [DISPATCH+jit_base] = new_base.
   |  // Clobbers: FLAGS ONLY! Preserves ALL 16 GPRs and ALL 16 XMMs!
@@ -2759,6 +2782,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov L:RB->base, BASE
   |  mov qword [DISPATCH+DISPATCH_GL(jit_base)], 0
   |  set_vmstate INTERP
+#ifdef STARVEJIT
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_ccall_need_flush)], 0
+  |  jnz >8
+  |7:
+#endif
   |  // Modified copy of ins_next which handles function header dispatch, too.
   |  mov RCd, [PC]
   |  movzx RAd, RCH
@@ -2803,6 +2831,17 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov CARG1, L:RB
   |  neg CARG2d
   |  call extern lj_err_trace		// (lua_State *L, int errcode)
+#ifdef STARVEJIT
+  |8:  // Execute deferred lj_trace_flushall once safely back in interpreter.
+  |  cmp byte [DISPATCH+DISPATCH_GL(sj_ccall_depth)], 0
+  |  jnz <7
+  |  mov SAVE_PC, PC
+  |  mov CARG2d, MULTRES
+  |  mov CARG1, L:RB
+  |  call extern sj_trace_flush_deferred	// (lua_State *L, int32_t multres)
+  |  mov BASE, L:RB->base
+  |  jmp <7
+#endif
   |.endif
   |
 #ifdef STARVEJIT
@@ -7941,6 +7980,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cleartp TMPR
     |  cmp byte LFUNC:TMPR->ffid, 0	// Not a Lua function (C or fast func)?
     |  jne >9
+    |  cmp dword [DISPATCH+DISPATCH_GL(sj_deep_active)], 0
+    |  jnz ->vm_callt_depth
+    |->vm_callt_depth_ok:
     |  mov L:TMPR, SAVE_L
     |  mov UPVAL:ITYPE, L:TMPR->openupval
     |  test UPVAL:ITYPE, UPVAL:ITYPE

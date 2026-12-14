@@ -286,5 +286,9 @@ LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
                                    uint32_t *traceno,
                                    char *loc_buf, size_t loc_sz);
 
+/* Lock-free check: returns 1 if a JIT trace is active (jit_base != NULL). */
+#define STARVEJIT_HAS_IN_JIT 1
+LUA_API int luaSJ_in_jit(lua_State *L);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

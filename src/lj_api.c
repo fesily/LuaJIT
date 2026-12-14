@@ -49,9 +49,12 @@ typedef struct SJCCallReenterState {
   uint32_t jit_flags;
   uint8_t prev_in_ccall;
   uint8_t was_direct;
+  uint8_t bumped_depth;
+  uint8_t saved_force_exit;
   lua_State *saved_L;
   TValue *saved_stack;
   GCSize saved_gc_threshold;
+  GCfunc *saved_active_fn;
 } SJCCallReenterState;
 
 static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
@@ -69,6 +72,9 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
     st->jit_base = g->jit_base;
     st->jit_flags = J->flags;
     st->prev_in_ccall = g->sj_in_jit_ccall;
+    st->bumped_depth = 0;
+    st->saved_force_exit = 0;
+    st->saved_active_fn = NULL;
     if (g->sj_in_jit_ccall) {
       st->was_direct = 0;
       st->saved_L = gcref(g->sj_active_ccall_L)
@@ -82,13 +88,27 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
     } else {
       /* Defensive guard: unexpected Lua C-API re-entry from a direct leaf C call
       ** while a Tier-2 trace is live (jit_base != NULL, sj_in_jit_ccall == 0).
-      ** Suppress GC and save/clear/restore jit_base & vmstate across re-entry.
+      ** Bump sj_ccall_depth so trace flush/eviction/stitch/GC defer safely until
+      ** the outer trace exits, clear sj_active_ccall_fn so nested API calls cannot
+      ** blacklist a stale GCfunc*, and suppress GC across re-entry.
       */
       st->was_direct = 1;
       st->saved_L = gco2th(gcref(g->cur_L));
       st->saved_stack = tvref(st->saved_L->stack);
-      st->saved_gc_threshold = g->gc.threshold;
+      st->saved_active_fn = g->sj_active_ccall_fn;
+      st->saved_force_exit = g->sj_ccall_force_exit;
+      g->sj_active_ccall_fn = NULL;
+      if (g->sj_ccall_depth == 0) {
+        st->saved_gc_threshold = g->sj_saved_gc_threshold;
+        g->sj_saved_gc_threshold = g->gc.threshold;
+      } else {
+        st->saved_gc_threshold = g->gc.threshold;
+      }
       g->gc.threshold = LJ_MAX_MEM;
+      if (g->sj_ccall_depth < 255u) {
+        g->sj_ccall_depth++;
+        st->bumped_depth = 1;
+      }
     }
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
@@ -113,7 +133,21 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
         setmref(g->jit_base,
                 (TValue *)((char *)tvref(st->jit_base) +
                            ((char *)cur_st - (char *)st->saved_stack)));
-        g->gc.threshold = st->saved_gc_threshold;
+        if (st->bumped_depth && g->sj_ccall_depth > 0)
+          g->sj_ccall_depth--;
+        g->sj_active_ccall_fn = st->saved_active_fn;
+        if (g->sj_ccall_depth == 0) {
+          g->gc.threshold = g->sj_saved_gc_threshold;
+          g->sj_saved_gc_threshold = st->saved_gc_threshold;
+          g->sj_ccall_force_exit = 0;
+        } else {
+          g->gc.threshold = st->saved_gc_threshold;
+          g->sj_ccall_force_exit |= st->saved_force_exit;
+        }
+        /* Keep any deferred g->sj_ccall_need_flush armed because g->jit_base is
+        ** restored non-NULL (outer trace is still on the C stack); lj_trace_exit
+        ** or vm_exit_interp will flush safely as soon as the trace exits.
+        */
       } else {
         setmref(g->jit_base,
                 (TValue *)((char *)g->sj_saved_jit_base +
@@ -2033,6 +2067,16 @@ LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
   }
 #endif
   return 0;
+}
+
+LUA_API int luaSJ_in_jit(lua_State *L)
+{
+#if LJ_HASJIT
+  return (L && tvref(G(L)->jit_base) != NULL) ? 1 : 0;
+#else
+  UNUSED(L);
+  return 0;
+#endif
 }
 
 /* -- Generic table gather & child-field probe helpers -------------------- */

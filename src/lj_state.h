@@ -21,6 +21,7 @@ LJ_FUNC void LJ_FASTCALL lj_state_growstack1(lua_State *L);
 LJ_FUNC int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need);
 #ifdef STARVEJIT
 LJ_FUNCA void LJ_FASTCALL sj_refill_call_budget(lua_State *L);
+LJ_FUNCA void LJ_FASTCALL sj_check_tailcall_depth(lua_State *L);
 LJ_FUNC void LJ_FASTCALL sj_sync_call_budget(lua_State *L);
 #endif
 
