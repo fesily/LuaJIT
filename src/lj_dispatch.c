@@ -597,10 +597,23 @@ out:
 #endif
   op = bc_op(pc[-1]);  /* Get FUNC* op. */
 #if LJ_HASJIT
-  /* Use the non-hotcounting variants if JIT is off or while recording. */
+  /* Use the non-hotcounting variants if JIT is off, while recording, or while
+  ** any debug hook is active (prevents hotcall under LUA_MASKCALL from
+  ** decrementing hotcount and compiling/entering BC_JFUNCF mid-hook). */
+#ifdef STARVEJIT
+  if (!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE ||
+      (g->hookmask & HOOK_EVENTMASK)) {
+    if (op == BC_FUNCF || op == BC_FUNCV)
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+    else if ((g->hookmask & HOOK_EVENTMASK) &&
+             (op == BC_JFUNCF || op == BC_JFUNCV))
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_JFUNCF);
+  }
+#else
   if ((!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE) &&
       (op == BC_FUNCF || op == BC_FUNCV))
     op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+#endif
 #endif
   ERRNO_RESTORE
   return makeasmfunc(lj_bc_ofs[op]);  /* Return static dispatch target. */

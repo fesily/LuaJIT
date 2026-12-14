@@ -26,6 +26,9 @@
 #include "lj_char.h"
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
+#ifdef STARVEJIT
+#include "sj_luac51.h"
+#endif
 
 /* Lua lexer token names. */
 static const char *const tokennames[] = {
@@ -507,6 +510,10 @@ int lj_lex_setup(lua_State *L, LexState *ls)
   ls->lastline = 1;
   ls->endmark = 0;
   ls->fr2 = LJ_FR2;  /* Generate native bytecode by default. */
+#ifdef STARVEJIT
+  ls->sj_l51_root = NULL;
+  ls->sj_l51_tr = NULL;
+#endif
   lex_next(ls);  /* Read-ahead first char. */
   if (ls->c == 0xef && ls->p + 2 <= ls->pe && (uint8_t)ls->p[0] == 0xbb &&
       (uint8_t)ls->p[1] == 0xbf) {  /* Skip UTF-8 BOM (if buffered). */
@@ -542,6 +549,15 @@ int lj_lex_setup(lua_State *L, LexState *ls)
     }
     return 1;
   }
+#if defined(STARVEJIT) && !LJ_52
+  /* PUC-Rio Lua 5.1 parity (STARVEJIT-3J): f_parser() peeks the first byte
+  ** via luaZ_lookahead(); when the reader returns NULL/empty (EOZ), ZIO does
+  ** not latch EOF, so luaY_parser() -> luaX_setinput() -> next(ls) calls the
+  ** reader a second time in text mode (without re-checking BOM/#! or \x1b).
+  ** Skip if a BOM/#! header was already consumed from an earlier non-empty chunk. */
+  if (!header && ls->c == LEX_EOF)
+    lex_next(ls);
+#endif
   return 0;
 }
 
@@ -549,6 +565,10 @@ int lj_lex_setup(lua_State *L, LexState *ls)
 void lj_lex_cleanup(lua_State *L, LexState *ls)
 {
   global_State *g = G(L);
+#ifdef STARVEJIT
+  if (ls->sj_l51_tr || ls->sj_l51_root)
+    sj_luac51_cleanup(ls);
+#endif
   lj_mem_freevec(g, ls->bcstack, ls->sizebcstack, BCInsLine);
   lj_mem_freevec(g, ls->vstack, ls->sizevstack, VarInfo);
   lj_buf_free(g, &ls->sb);

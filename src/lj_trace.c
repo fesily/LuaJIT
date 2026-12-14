@@ -2708,9 +2708,13 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
   ERRNO_SAVE
   /* Reset hotcount. */
   hotcount_set(J2GG(J), pc, J->param[JIT_P_hotloop]*HOTCOUNT_LOOP);
-  /* Only start a new trace if not recording or inside __gc call or vmevent. */
+  /* Only start a new trace if not recording or inside __gc call, vmevent, or debug hook. */
   if (J->state == LJ_TRACE_IDLE &&
+#ifdef STARVEJIT
+      !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT|HOOK_EVENTMASK))) {
+#else
       !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
+#endif
 #ifdef STARVEJIT
     if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || sj_jit_frame_budget_exceeded(J))) {
       ERRNO_RESTORE
@@ -2735,12 +2739,13 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
   SnapShot *snap = &P->snap[J->exitno];
   if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
     return;
-  if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
 #ifdef STARVEJIT
+  if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT|HOOK_EVENTMASK)) &&
       (isluafunc(curr_func(J->L)) ||
        (bc_op(*pc) == BC_FUNCC && J->L->base > tvref(J->L->stack) + 1 &&
         frame_islua(J->L->base - 1))) &&
 #else
+  if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
       isluafunc(curr_func(J->L)) &&
 #endif
       snap->count != SNAPCOUNT_DONE &&
@@ -2838,9 +2843,13 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
 /* Stitch a new trace to the previous trace. */
 void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
 {
-  /* Only start a new trace if not recording or inside __gc call or vmevent. */
+  /* Only start a new trace if not recording or inside __gc call, vmevent, or debug hook. */
   if (J->state == LJ_TRACE_IDLE &&
+#ifdef STARVEJIT
+      !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT|HOOK_EVENTMASK))) {
+#else
       !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
+#endif
 #ifdef STARVEJIT
     if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0 || sj_jit_frame_budget_exceeded(J)))
       return;

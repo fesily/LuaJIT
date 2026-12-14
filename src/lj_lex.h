@@ -88,6 +88,10 @@ typedef struct LexState {
   uint32_t level;	/* Syntactical nesting level. */
   int endmark;		/* Trust bytecode end marker, even if not at EOF. */
   int fr2;		/* Generate bytecode for LJ_FR2 mode. */
+#ifdef STARVEJIT
+  void *sj_l51_root;	/* Active L51Proto* tree during sj_luac51_read. */
+  void *sj_l51_tr;	/* Active TrCtx* chain during sj_luac51_read. */
+#endif
   VarIndex vhash[LJ_VINDEX_HSIZE];	/* Variable hash chain anchors. */
 } LexState;
 
