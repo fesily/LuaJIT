@@ -91,6 +91,7 @@ typedef struct LexState {
 #ifdef STARVEJIT
   void *sj_l51_root;	/* Active L51Proto* tree during sj_luac51_read. */
   void *sj_l51_tr;	/* Active TrCtx* chain during sj_luac51_read. */
+  void *sj_wide_jmps;	/* Active SJWideJmpList* chain during lj_parse. */
 #endif
   VarIndex vhash[LJ_VINDEX_HSIZE];	/* Variable hash chain anchors. */
 } LexState;

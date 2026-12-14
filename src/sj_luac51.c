@@ -20,6 +20,7 @@
 #include "lj_tab.h"
 #include "lj_bc.h"
 #include "lj_lex.h"
+#include "lj_parse.h"
 #include "lj_strfmt.h"
 #include "lj_debug.h"
 #if LJ_HASJIT
@@ -1513,6 +1514,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     case L51_OP_TFORLOOP: {
       int next_is_jmp = (pc51 + 1 < p->sizecode &&
                          L51_GET_OP(p->code[pc51 + 1]) == L51_OP_JMP &&
+                         L51_GET_sBx(p->code[pc51 + 1]) < 0 &&
                          !is_jtarget[pc51 + 1]);
       tr_emit(T, BCINS_ABC(BC_ITERC, a + 3, c + 1, 3), line);
       if (next_is_jmp) {
@@ -1692,14 +1694,68 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   /* -- Pass 3: Resolve all jump targets ----------------------------------- */
   {
     uint32_t i;
+    int need_relax = 0;
+    LJ_STATIC_ASSERT(sizeof(BCLine) == sizeof(int32_t));
     for (i = 0; i < T->nfixups; i++) {
       uint32_t lj_pc = T->fixups[i].lj_pc;
       int32_t tgt51 = T->fixups[i].target51;
       uint32_t tgt_lj;
+      int32_t delta;
       if (tgt51 < 0 || (uint32_t)tgt51 > p->sizecode)
         tr_error(T, "jump target out of bounds in Lua 5.1 bytecode");
       tgt_lj = T->pcmap[tgt51];
-      setbc_j(&T->bc[lj_pc], (int32_t)tgt_lj - (int32_t)(lj_pc + 1));
+      delta = (int32_t)tgt_lj - (int32_t)(lj_pc + 1);
+      if (LJ_UNLIKELY(delta < -32768 || delta > 32767)) {
+        if (bc_op(T->bc[lj_pc]) == BC_LOOP)
+          setbc_j(&T->bc[lj_pc], 0);
+        else
+          need_relax = 1;
+      } else {
+        setbc_j(&T->bc[lj_pc], delta);
+      }
+    }
+    if (LJ_UNLIKELY(need_relax)) {
+      int32_t *tgt_in = (int32_t *)malloc(T->nbc * sizeof(int32_t));
+      BCIns *bc_out = NULL;
+      BCLine *lines_out = NULL;
+      uint32_t *orig_to_new = NULL;
+      uint32_t new_nbc = 0, pc;
+      int rc;
+      if (!tgt_in) tr_error(T, "out of memory");
+      for (pc = 0; pc < T->nbc; pc++) {
+        BCOp op = (pc > 0) ? bc_op(T->bc[pc]) : BC_FUNCF;
+        if (pc > 0 && bcmode_d(op) == BCMjump) {
+          int32_t j = (int32_t)bc_j(T->bc[pc]);
+          if (op == BC_LOOP && (j == -1 || j == 0)) tgt_in[pc] = -1;
+          else tgt_in[pc] = (int32_t)(pc + 1u) + j;
+        } else {
+          tgt_in[pc] = -1;
+        }
+      }
+      for (i = 0; i < T->nfixups; i++) {
+        uint32_t lj_pc = T->fixups[i].lj_pc;
+        uint32_t tgt_lj = T->pcmap[T->fixups[i].target51];
+        int32_t delta = (int32_t)tgt_lj - (int32_t)(lj_pc + 1);
+        if (bc_op(T->bc[lj_pc]) == BC_LOOP && (delta < -32768 || delta > 32767))
+          tgt_in[lj_pc] = -1;
+        else
+          tgt_in[lj_pc] = (int32_t)tgt_lj;
+      }
+      rc = sj_relax_wide_jmps(T->bc, (const BCLine *)T->bcline, tgt_in, T->nbc,
+                              (uint8_t)T->framesize,
+                              &bc_out, &lines_out, &new_nbc, &orig_to_new);
+      free(tgt_in);
+      if (rc == -1) tr_error(T, "out of memory");
+      if (rc != 0) tr_error(T, "control structure too long in Lua 5.1 bytecode");
+      free(T->bc);
+      free(T->bcline);
+      T->bc = bc_out;
+      T->bcline = (int32_t *)lines_out;
+      T->nbc = new_nbc;
+      T->capbc = new_nbc;
+      for (pc = 0; pc <= p->sizecode; pc++)
+        T->pcmap[pc] = orig_to_new[T->pcmap[pc]];
+      free(orig_to_new);
     }
   }
 

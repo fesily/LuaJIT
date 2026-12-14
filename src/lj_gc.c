@@ -177,6 +177,10 @@ static void gc_mark_gcroot(global_State *g)
     }
   }
 #endif
+#if LJ_HASFFI
+  if (ctype_ctsG(g) && ctype_ctsG(g)->miscmap)
+    gc_markobj(g, ctype_ctsG(g)->miscmap);
+#endif
 #endif
 }
 

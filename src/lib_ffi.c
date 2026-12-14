@@ -826,6 +826,7 @@ LJLIB_PUSH(top-2) LJLIB_SET(arch)
 
 /* ------------------------------------------------------------------------ */
 
+#ifndef STARVEJIT
 /* Register FFI module as loaded. */
 static void ffi_register_module(lua_State *L)
 {
@@ -836,10 +837,26 @@ static void ffi_register_module(lua_State *L)
     lj_gc_anybarriert(L, t);
   }
 }
+#endif
 
 LUALIB_API int luaopen_ffi(lua_State *L)
 {
-  CTState *cts = lj_ctype_init(L);
+  CTState *cts;
+#ifdef STARVEJIT
+  /* Under STARVEJIT, ffi is never registered in _LOADED["ffi"] (stealth).
+  ** Cache the ffi table on private cts->miscmap so repeated luaopen_ffi(L)
+  ** calls (e.g. after internal ctype_loadffi(L)) return the exact same table
+  ** without re-initializing or leaking CTState. */
+  cts = ctype_ctsG(G(L));
+  if (cts && cts->miscmap) {
+    cTValue *cached = lj_tab_getstr(cts->miscmap, lj_str_newlit(L, LUA_FFILIBNAME));
+    if (cached && tvistab(cached)) {
+      copyTV(L, L->top++, cached);
+      return 1;
+    }
+  }
+#endif
+  cts = lj_ctype_init(L);
   settabV(L, L->top++, (cts->miscmap = lj_tab_new(L, 0, 1)));
   LJ_LIB_REG(L, NULL, ffi_meta);
   /* NOBARRIER: basemt is a GC root. */
@@ -853,7 +870,12 @@ LUALIB_API int luaopen_ffi(lua_State *L)
   lua_pushliteral(L, LJ_OS_NAME);
   lua_pushliteral(L, LJ_ARCH_NAME);
   LJ_LIB_REG(L, NULL, ffi);  /* Note: no global "ffi" created! */
+#ifdef STARVEJIT
+  copyTV(L, lj_tab_setstr(L, cts->miscmap, lj_str_newlit(L, LUA_FFILIBNAME)), L->top-1);
+  lj_gc_anybarriert(L, cts->miscmap);
+#else
   ffi_register_module(L);
+#endif
   return 1;
 }
 

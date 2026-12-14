@@ -3107,5 +3107,16 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
   }
   return -1;
 }
+
+LUA_API int starvejit_set_ffi_lex_allow(lua_State *L, int allow)
+{
+  global_State *g;
+  int prev;
+  if (!L) return 0;
+  g = G(L);
+  prev = (int)g->sj_ffi_lex_allow;
+  g->sj_ffi_lex_allow = allow ? 1u : 0u;
+  return prev;
+}
 #endif
 

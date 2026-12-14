@@ -119,6 +119,7 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
 #ifdef STARVEJIT
   ls.sj_l51_root = NULL;
   ls.sj_l51_tr = NULL;
+  ls.sj_wide_jmps = NULL;
 #endif
   lj_buf_init(L, &ls.sb);
   status = lj_vm_cpcall(L, NULL, &ls, cpparser);

@@ -946,6 +946,27 @@ static int mjit_h_equal(lua_State *L, TValue *base, uint32_t ra,
   }
 }
 
+#if LJ_HASFFI
+/* Returns: 0=fall, 1=jump, 2=OSR_CUR, 3=OSR_NEXT(fall), 4=OSR_NEXT(jump). */
+static int mjit_h_equal_cd(lua_State *L, TValue *base, uint32_t ins,
+                           const BCIns *pc_next)
+{
+  TValue *mm_base;
+  mjit_sync(L, base, pc_next);
+  mm_base = lj_meta_equal_cd(L, (BCIns)ins);
+  if ((uintptr_t)mm_base <= 1u)
+    return (int)(uintptr_t)mm_base;
+  {
+    int want_false = (frame_contf(mm_base - 1) == lj_cont_condf);
+    int take = 0;
+    const BCIns *osr = mjit_run_mm(L, mm_base, 2, 2, -1, &take, want_false, pc_next);
+    if (osr == pc_next - 1) return 2;
+    if (osr != NULL) return take ? 4 : 3;
+    return take ? 1 : 0;
+  }
+}
+#endif
+
 static int mjit_h_comp(lua_State *L, TValue *base, uint32_t ra,
                        uint32_t rd, uint32_t op, const BCIns *pc_next)
 {
@@ -7747,6 +7768,33 @@ static LJ_AINLINE void e_reload_base(MjitCtx *c)
   e_mov_rm(c, R_BASE, R_L, OFS_L_BASE);
 }
 
+#if LJ_HASFFI
+static void e_call_equal_cd(MjitCtx *c, uint32_t pc, uint32_t target,
+                            BCIns ins, const BCIns *bc)
+{
+  uint32_t j_fall, j_osr3, j_osr4;
+  e_mov_rr(c, R_ARG1, R_L);
+  e_mov_rr(c, R_ARG2, R_BASE);
+  e_mov_ri32(c, R_ARG3, (uint32_t)ins);
+  e_mov_ri64(c, R_ARG4, (uint64_t)(uintptr_t)(bc + pc + 1u));
+  e_call_abs(c, (const void *)mjit_h_equal_cd);
+  e_reload_base(c);
+  e_cmp32_ri(c, X_RAX, 1);
+  e_jcc_bc(c, CC_E, target);
+  j_fall = e_jcc_rel32(c, CC_B);
+  e_cmp32_ri(c, X_RAX, 2);
+  j_osr3 = e_jcc_rel32(c, CC_NE);
+  e_osr_exit(c, pc);
+  e_patch_here(c, j_osr3);
+  e_cmp32_ri(c, X_RAX, 3);
+  j_osr4 = e_jcc_rel32(c, CC_NE);
+  e_osr_exit(c, pc + 2u);
+  e_patch_here(c, j_osr4);
+  e_osr_exit(c, target);
+  e_patch_here(c, j_fall);
+}
+#endif
+
 static LJ_AINLINE uint64_t m_tag_gc(const void *ptr, uint32_t tp)
 {
   return (uint64_t)(uintptr_t)ptr | ((uint64_t)tp << 47);
@@ -8389,14 +8437,34 @@ static int mjit_compile_proto(MjitCtx *c)
     case BC_ISEQP: case BC_ISNEP: {
       BCIns jins = bc[pc + 1u];
       uint32_t target = (uint32_t)((int32_t)(pc + 2u) + (int32_t)bc_j(jins));
-      int cc = (op == BC_ISEQP) ? CC_E : CC_NE;
       if (rd == 0) {
         e_cmp64_mi32(c, R_BASE, (int32_t)(ra * 8u), -1);
       } else {
         e_mov_ri64(c, X_RAX, m_pri_bits(rd));
         e_cmp_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
       }
-      e_jcc_bc(c, cc, target);
+#if LJ_HASFFI
+      if (op == BC_ISEQP) {
+        uint32_t j_done;
+        e_jcc_bc(c, CC_E, target);
+        e_mov_rm(c, X_RCX, R_BASE, (int32_t)(ra * 8u));
+        e_sar_ri(c, X_RCX, 47);
+        e_cmp32_ri(c, X_RCX, (int32_t)LJ_TCDATA);
+        j_done = e_jcc_rel32(c, CC_NE);
+        e_call_equal_cd(c, pc, target, ins, bc);
+        e_patch_here(c, j_done);
+      } else {
+        uint32_t j_done = e_jcc_rel32(c, CC_E);
+        e_mov_rm(c, X_RCX, R_BASE, (int32_t)(ra * 8u));
+        e_sar_ri(c, X_RCX, 47);
+        e_cmp32_ri(c, X_RCX, (int32_t)LJ_TCDATA);
+        e_jcc_bc(c, CC_NE, target);
+        e_call_equal_cd(c, pc, target, ins, bc);
+        e_patch_here(c, j_done);
+      }
+#else
+      e_jcc_bc(c, (op == BC_ISEQP) ? CC_E : CC_NE, target);
+#endif
       if (pc + 1u < sizebc && !c->is_target[pc + 1u]) {
         c->bc_off[pc + 1u] = (int32_t)c->len;
         pc++;
@@ -8410,10 +8478,30 @@ static int mjit_compile_proto(MjitCtx *c)
       BCIns jins = bc[pc + 1u];
       uint32_t target = (uint32_t)((int32_t)(pc + 2u) + (int32_t)bc_j(jins));
       GCobj *o = proto_kgc(pt, ~(ptrdiff_t)rd);
-      int cc = (op == BC_ISEQS) ? CC_E : CC_NE;
       e_mov_ri64(c, X_RAX, m_tag_gc(o, LJ_TSTR));
       e_cmp_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
-      e_jcc_bc(c, cc, target);
+#if LJ_HASFFI
+      if (op == BC_ISEQS) {
+        uint32_t j_done;
+        e_jcc_bc(c, CC_E, target);
+        e_mov_rm(c, X_RCX, R_BASE, (int32_t)(ra * 8u));
+        e_sar_ri(c, X_RCX, 47);
+        e_cmp32_ri(c, X_RCX, (int32_t)LJ_TCDATA);
+        j_done = e_jcc_rel32(c, CC_NE);
+        e_call_equal_cd(c, pc, target, ins, bc);
+        e_patch_here(c, j_done);
+      } else {
+        uint32_t j_done = e_jcc_rel32(c, CC_E);
+        e_mov_rm(c, X_RCX, R_BASE, (int32_t)(ra * 8u));
+        e_sar_ri(c, X_RCX, 47);
+        e_cmp32_ri(c, X_RCX, (int32_t)LJ_TCDATA);
+        e_jcc_bc(c, CC_NE, target);
+        e_call_equal_cd(c, pc, target, ins, bc);
+        e_patch_here(c, j_done);
+      }
+#else
+      e_jcc_bc(c, (op == BC_ISEQS) ? CC_E : CC_NE, target);
+#endif
       if (pc + 1u < sizebc && !c->is_target[pc + 1u]) {
         c->bc_off[pc + 1u] = (int32_t)c->len;
         pc++;
@@ -8434,14 +8522,33 @@ static int mjit_compile_proto(MjitCtx *c)
         uint32_t j_nan = e_jcc_rel32(c, CC_P);
         e_jcc_bc(c, CC_E, target);
         e_patch_here(c, j_nan);
+#if LJ_HASFFI
+        {
+          uint32_t j_done = e_jmp_rel32(c);
+          uint32_t j_nocd;
+          e_patch_here(c, j_notnum);
+          e_cmp32_ri(c, X_RAX, (int32_t)LJ_TCDATA);
+          j_nocd = e_jcc_rel32(c, CC_NE);
+          e_call_equal_cd(c, pc, target, ins, bc);
+          e_patch_here(c, j_nocd);
+          e_patch_here(c, j_done);
+        }
+#else
         e_patch_here(c, j_notnum);
+#endif
       } else {
         e_jcc_bc(c, CC_P, target);
         e_jcc_bc(c, CC_NE, target);
         {
           uint32_t j_eq = e_jmp_rel32(c);
           e_patch_here(c, j_notnum);
+#if LJ_HASFFI
+          e_cmp32_ri(c, X_RAX, (int32_t)LJ_TCDATA);
+          e_jcc_bc(c, CC_NE, target);
+          e_call_equal_cd(c, pc, target, ins, bc);
+#else
           e_jmp_bc(c, target);
+#endif
           e_patch_here(c, j_eq);
         }
       }
@@ -8459,6 +8566,9 @@ static int mjit_compile_proto(MjitCtx *c)
       uint32_t target = (uint32_t)((int32_t)(pc + 2u) + (int32_t)bc_j(jins));
       int is_ne = (op == BC_ISNEV);
       uint32_t j_n1, j_n2, j_same, j_diff_tp, j_tab_ok, j_nomm, j_done;
+#if LJ_HASFFI
+      uint32_t j_cd1, j_cd2;
+#endif
 
       e_mov_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
       e_mov_rm(c, X_RDX, R_BASE, (int32_t)(rd * 8u));
@@ -8478,13 +8588,19 @@ static int mjit_compile_proto(MjitCtx *c)
 
       e_patch_here(c, j_n1);
       e_patch_here(c, j_n2);
-      e_cmp_rr(c, X_RAX, X_RDX);
-      j_same = e_jcc_rel32(c, CC_E);
-
       e_mov_rr(c, X_RCX, X_RAX);
       e_sar_ri(c, X_RCX, 47);
       e_mov_rr(c, X_R8, X_RDX);
       e_sar_ri(c, X_R8, 47);
+#if LJ_HASFFI
+      e_cmp32_ri(c, X_RCX, (int32_t)LJ_TCDATA);
+      j_cd1 = e_jcc_rel32(c, CC_E);
+      e_cmp32_ri(c, X_R8, (int32_t)LJ_TCDATA);
+      j_cd2 = e_jcc_rel32(c, CC_E);
+#endif
+      e_cmp_rr(c, X_RAX, X_RDX);
+      j_same = e_jcc_rel32(c, CC_E);
+
       e_cmp32_rr(c, X_RCX, X_R8);
       j_diff_tp = e_jcc_rel32(c, CC_NE);
 
@@ -8529,6 +8645,15 @@ static int mjit_compile_proto(MjitCtx *c)
           if (is_ne) e_jmp_bc(c, target);
           e_patch_here(c, j_end3);
         }
+#if LJ_HASFFI
+        {
+          uint32_t j_end4 = e_jmp_rel32(c);
+          e_patch_here(c, j_cd1);
+          e_patch_here(c, j_cd2);
+          e_call_equal_cd(c, pc, target, ins, bc);
+          e_patch_here(c, j_end4);
+        }
+#endif
         e_patch_here(c, j_end2);
       }
       e_patch_here(c, j_done);

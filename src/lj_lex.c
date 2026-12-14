@@ -116,7 +116,11 @@ static void lex_number(LexState *ls, TValue *tv)
   lex_save(ls, '\0');
   fmt = lj_strscan_scan((const uint8_t *)ls->sb.b, sbuflen(&ls->sb)-1, tv,
 	  (LJ_DUALNUM ? STRSCAN_OPT_TOINT : STRSCAN_OPT_TONUM) |
+#ifdef STARVEJIT
+	  ((LJ_HASFFI && G(ls->L)->sj_ffi_lex_allow) ? (STRSCAN_OPT_LL|STRSCAN_OPT_IMAG) : 0));
+#else
 	  (LJ_HASFFI ? (STRSCAN_OPT_LL|STRSCAN_OPT_IMAG) : 0));
+#endif
   if (LJ_DUALNUM && fmt == STRSCAN_INT) {
     setitype(tv, LJ_TISNUM);
   } else if (fmt == STRSCAN_NUM) {
@@ -513,6 +517,7 @@ int lj_lex_setup(lua_State *L, LexState *ls)
 #ifdef STARVEJIT
   ls->sj_l51_root = NULL;
   ls->sj_l51_tr = NULL;
+  ls->sj_wide_jmps = NULL;
 #endif
   lex_next(ls);  /* Read-ahead first char. */
   if (ls->c == 0xef && ls->p + 2 <= ls->pe && (uint8_t)ls->p[0] == 0xbb &&
@@ -568,6 +573,8 @@ void lj_lex_cleanup(lua_State *L, LexState *ls)
 #ifdef STARVEJIT
   if (ls->sj_l51_tr || ls->sj_l51_root)
     sj_luac51_cleanup(ls);
+  if (ls->sj_wide_jmps)
+    sj_parse_cleanup_wide_jmps(ls);
 #endif
   lj_mem_freevec(g, ls->bcstack, ls->sizebcstack, BCInsLine);
   lj_mem_freevec(g, ls->vstack, ls->sizevstack, VarInfo);

@@ -290,5 +290,9 @@ LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
 #define STARVEJIT_HAS_IN_JIT 1
 LUA_API int luaSJ_in_jit(lua_State *L);
 
+/* Gate FFI numeric literal suffixes (1LL/1ULL/1i) to plugin chunk imports only. */
+#define STARVEJIT_HAS_FFI_LEX_ALLOW 1
+LUA_API int starvejit_set_ffi_lex_allow(lua_State *L, int allow);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

@@ -60,6 +60,14 @@ typedef struct CCallInfo {
 #define CCI_XNARGS(ci)		CCI_NARGS((ci))
 #endif
 
+#ifdef STARVEJIT
+/* Win64 lj_vm_errno calls msvcrt.dll!_errno (an opaque external DLL call not
+** guaranteed XMM-pure), so clear CCI_NOFPRCLOBBER under STARVEJIT. */
+#define CCI_VM_ERRNO_FLAGS	0
+#else
+#define CCI_VM_ERRNO_FLAGS	CCI_NOFPRCLOBBER
+#endif
+
 /* Helpers for conditional function definitions. */
 #define IRCALLCOND_ANY(x)		x
 
@@ -271,7 +279,7 @@ typedef struct CCallInfo {
   _(FFI,	strlen,			1,   L, INTP, 0) \
   _(FFI,	memcpy,			3,   S, PTR, 0) \
   _(FFI,	memset,			3,   S, PTR, 0) \
-  _(FFI,	lj_vm_errno,		0,   S, INT, CCI_NOFPRCLOBBER) \
+  _(FFI,	lj_vm_errno,		0,   S, INT, CCI_VM_ERRNO_FLAGS) \
   _(FFI32,	lj_carith_mul64,	2,   N, I64, XA2_64|CCI_NOFPRCLOBBER) \
   _(FFI32,	lj_carith_shl64,	2,   N, U64, XA_64|CCI_NOFPRCLOBBER) \
   _(FFI32,	lj_carith_shr64,	2,   N, U64, XA_64|CCI_NOFPRCLOBBER) \
