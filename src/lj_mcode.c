@@ -139,17 +139,36 @@ static void mcode_setprot(jit_State *J, void *p, size_t sz, DWORD prot)
 
 static void *mcode_alloc_at(uintptr_t hint, size_t sz, int prot)
 {
+#ifdef SJ_VERIFIER
+  /* Surround every MCode slab with PROT_NONE guard pages so any negative/OOB
+  ** access immediately triggers hardware SIGSEGV. */
+  uintptr_t map_hint = (hint >= 4096u) ? (hint - 4096u) : 0u;
+  void *raw = mmap((void *)map_hint, sz + 8192u, PROT_NONE,
+                   MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) return NULL;
+  void *inner = (char *)raw + 4096u;
+  if (mprotect(inner, sz, prot|MCPROT_CREATE) != 0) {
+    munmap(raw, sz + 8192u);
+    return NULL;
+  }
+  return inner;
+#else
   void *p = mmap((void *)hint, sz, prot|MCPROT_CREATE, MAP_PRIVATE|MAP_ANONYMOUS|MCMAP_CREATE, -1, 0);
   if (p == MAP_FAILED) return NULL;
 #if MCMAP_CREATE
   pthread_jit_write_protect_np(0);
 #endif
   return p;
+#endif
 }
 
 static void mcode_free(void *p, size_t sz)
 {
+#ifdef SJ_VERIFIER
+  munmap((char *)p - 4096u, sz + 8192u);
+#else
   munmap(p, sz);
+#endif
 }
 
 static void mcode_setprot(jit_State *J, void *p, size_t sz, int prot)
@@ -300,13 +319,38 @@ static LJ_AINLINE int mcode_inrange(jit_State *J, uintptr_t addr, size_t sz)
   return addr >= J->mcmin && addr + sz >= J->mcmin && addr + sz <= J->mcmax;
 }
 
+#ifdef SJ_VERIFIER
+static int sj_ver_force_high_va(void)
+{
+  static int cached = -1;
+  if (cached < 0) {
+    const char *e = getenv("SJ_FORCE_HIGH_VA");
+    cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+  }
+  return cached;
+}
+#endif
+
 /* Get memory within a specific jump range in 64 bit mode. */
 static void *mcode_alloc(jit_State *J, size_t sz)
 {
   uintptr_t hint;
   int i = 0, j;
   if (!J->mcmin)  /* Place initial range near the interpreter code. */
-#if LJ_TARGET_OSX
+#ifdef SJ_VERIFIER
+  {
+    if (sj_ver_force_high_va()) {
+      /* Force >2 GiB separation from PIE .text, heap, and libc (mirrors Win64 high ASLR). */
+      uintptr_t far_anchor = (uintptr_t)0x200000000000ULL;
+      uintptr_t vm_addr = (uintptr_t)(void *)lj_vm_exit_handler;
+      if (vm_addr >= 0x1f0000000000ULL && vm_addr <= 0x210000000000ULL)
+        far_anchor = (uintptr_t)0x300000000000ULL;
+      mcode_setrange(J, far_anchor);
+    } else {
+      mcode_setrange(J, (uintptr_t)(void *)lj_vm_exit_handler);
+    }
+  }
+#elif LJ_TARGET_OSX
     goto newrange;  /* But macOS doesn't give us enough space there. */
 #else
     mcode_setrange(J, (uintptr_t)(void *)lj_vm_exit_handler);
@@ -314,7 +358,11 @@ static void *mcode_alloc(jit_State *J, size_t sz)
   else if (!J->mcmax)  /* Switch to a new range (already flushed). */
     goto newrange;
   /* First try a contiguous area below the last one (if in range). */
+#if defined(SJ_VERIFIER) && LJ_TARGET_POSIX
+  hint = J->mcarea ? ((uintptr_t)J->mcarea - sz - 8192u) : 0u;
+#else
   hint = (uintptr_t)J->mcarea - sz;
+#endif
   if (!mcode_inrange(J, hint, sz))  /* Also takes care of NULL J->mcarea. */
     goto probe;
   for (; i < 16; i++) {
@@ -452,7 +500,7 @@ static LJ_AINLINE void mcode_bin_remove(jit_State *J, MCFreeBlock *blk)
   blk->bin_next = NULL;
 }
 
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 14
 #endif
@@ -752,14 +800,14 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   MCFreeBlock *blk;
   size_t usz;
 
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
   area = mcode_huge_alloc_slice(J, sz);
   if (area)
     from_huge = 1;
 #endif
   if (!area) {
     area = (MCode *)mcode_alloc(J, sz);
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
     sj_base_pages(area, sz);
 #endif
   }
@@ -769,7 +817,7 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   if (!slab || !blk) {
     free(slab);
     free(blk);
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
     if (from_huge)
       mcode_huge_release_slice(J, area);
     else
@@ -783,6 +831,9 @@ static MCSlab *mcode_allocarea_slab(jit_State *J)
   ubot = (MCode *)lj_err_register_mcode(area, sz, (uint8_t *)area + sizeof(MCLink));
   utop = (MCode *)((char *)area + sz);
   usz = (size_t)((char *)utop - (char *)ubot);
+#if defined(SJ_VERIFIER) && LJ_TARGET_X86ORX64
+  memset(ubot, 0xCC, usz);
+#endif
 
   J->mcarea = area;
   J->szmcarea = sz;
@@ -847,7 +898,7 @@ size_t lj_mcode_free_block(jit_State *J, MCode *ptr, MSize sz)
     if (addr >= (uintptr_t)slab->usable_bot &&
         addr + sz <= (uintptr_t)slab->usable_top) {
       size_t usable_sz = (size_t)((char *)slab->usable_top - (char *)slab->usable_bot);
-#if defined(LUA_USE_ASSERT) && LJ_TARGET_X86ORX64
+#if (defined(LUA_USE_ASSERT) || defined(SJ_VERIFIER)) && LJ_TARGET_X86ORX64
       {
         int oldprot = slab->prot;
         if (oldprot != MCPROT_GEN)
@@ -955,6 +1006,12 @@ static void mcode_find_largest_block(jit_State *J, size_t min_sz,
 void lj_mcode_free(jit_State *J)
 {
   MCSlab *slab = J->sj_mcslabs;
+#ifdef SJ_VERIFIER
+  if (slab) {
+    lj_assertJ(J2G(J)->sj_ccall_depth == 0 && tvref(J2G(J)->jit_base) == NULL,
+               "VERIFIER#2: lj_mcode_free while sj_ccall_depth!=0 or jit_base!=NULL");
+  }
+#endif
   J->sj_mcslabs = NULL;
   J->sj_mcres_slab = NULL;
   J->sj_mcres_bot_orig = NULL;
@@ -979,12 +1036,16 @@ void lj_mcode_free(jit_State *J)
     lj_err_deregister_mcode(slab->area, slab->size,
                             (uint8_t *)slab->area + sizeof(MCLink));
     lj_mcode_notify_range((uintptr_t)slab->area, 0, 1u);
+#if defined(SJ_VERIFIER) && LJ_TARGET_X86ORX64
+    mcode_slab_protect(J, slab, MCPROT_GEN);
+    memset(slab->usable_bot, 0xCC, (size_t)((char *)slab->usable_top - (char *)slab->usable_bot));
+#endif
     if (!slab->from_huge)
       mcode_free(slab->area, slab->size);
     free(slab);
     slab = next;
   }
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
   mcode_huge_reset_all(J);
 #endif
   if (J->sj_estub_area) {
@@ -1057,7 +1118,7 @@ static int mcode_reclaim_impl(jit_State *J, int keep_empty)
       }
       lj_mcode_notify_range((uintptr_t)area, 0, 1u);
       lj_err_deregister_mcode(area, sz, (uint8_t *)area + sizeof(MCLink));
-#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0
+#if LJ_TARGET_LINUX && LUAJIT_SECURITY_MCODE == 0 && !defined(SJ_VERIFIER)
       if (slab->from_huge)
         mcode_huge_release_slice(J, area);
       else
@@ -1168,6 +1229,10 @@ void lj_mcode_commit(jit_State *J, MCode *top)
     J->cur.sj_mcode_kbot = NULL;
     J->cur.sj_mcode_kbot_sz = 0;
   }
+#if defined(SJ_VERIFIER) && LJ_TARGET_X86ORX64
+  if (top > J->sj_mcres_bot)
+    memset(J->sj_mcres_bot, 0xCC, (size_t)((char *)top - (char *)J->sj_mcres_bot));
+#endif
   mcode_slab_free_range(J, slab, J->sj_mcres_bot, top);
   mcode_slab_protect(J, slab, MCPROT_RUN);
   J->sj_mcres_slab = NULL;
@@ -1182,6 +1247,11 @@ void lj_mcode_abort(jit_State *J)
 {
   MCSlab *slab = J->sj_mcres_slab;
   if (slab) {
+#if defined(SJ_VERIFIER) && LJ_TARGET_X86ORX64
+    if (J->sj_mcres_top_orig > J->sj_mcres_bot_orig)
+      memset(J->sj_mcres_bot_orig, 0xCC,
+             (size_t)((char *)J->sj_mcres_top_orig - (char *)J->sj_mcres_bot_orig));
+#endif
     mcode_slab_free_range(J, slab, J->sj_mcres_bot_orig, J->sj_mcres_top_orig);
     mcode_slab_protect(J, slab, MCPROT_RUN);
     J->sj_mcres_slab = NULL;

@@ -1068,6 +1068,11 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     TRef tr = (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE)
                 ? 0
                 : (lidx < J->sj_ccall_nargs ? J->sj_ccall_args[lidx] : TREF_NIL);
+    if (kind != SJ_DARG_OUT3_PTR && kind != SJ_DARG_LUA_STATE) {
+      lj_assertJ(tr != 0, "unloaded slot in sj_record_direct_ccall");
+      if (LJ_UNLIKELY(!tr))
+        return 0;
+    }
 
     switch (kind) {
     case SJ_DARG_SELF_THIS:
@@ -1447,6 +1452,11 @@ int lj_ffrecord_mjitcall(jit_State *J)
 
   J->sj_direct_match = NULL;
 
+  /* Ensure all argument slots are loaded on BC_FUNCF/BC_IFUNCF side traces
+  ** (snapshot_slots() omits unmodified non-inherited SLOADs). */
+  for (i = 0; i < nargs; i++)
+    if (!J->base[i]) (void)lj_record_sload(J, (int32_t)i);
+
   /* Take pre-call snapshot at BC_FUNCF/BC_IFUNCF (re-executes cleanly if stack tight/yield). */
   J->mergesnap = 0;
   lj_snap_add(J);
@@ -1570,6 +1580,9 @@ void lj_ffrecord_post_ccall(jit_State *J)
   for (i = 0; i < nargs; i++) {
     TRef arg = J->sj_ccall_args[i];
     IRType at;
+    lj_assertJ(arg != 0, "unloaded slot (TRef==0) in sj_ccall_args[%u]", i);
+    if (LJ_UNLIKELY(!arg))
+      lj_trace_err(J, LJ_TRERR_NYIFFU);
     if (!LJ_DUALNUM && tref_isinteger(arg))
       arg = emitir(IRTN(IR_CONV), arg, IRCONV_NUM_INT);
     at = tref_type(arg);
@@ -3648,6 +3661,17 @@ void lj_ffrecord_func(jit_State *J)
   rd.data = m & 0xff;
   rd.nres = 1;  /* Default is one result. */
   rd.argv = J->L->base;
+#ifdef STARVEJIT
+  /* Restore argument invariant (lines 50-51) on side traces starting at a
+  ** function header (BC_FUNCC/BC_FUNCCW/fastfunc): snapshot_slots() omits
+  ** unmodified non-inherited SLOADs, leaving J->base[i] == 0 after replay.
+  ** Zero-cost no-op when rec_call_setup() already loaded all arguments. */
+  {
+    BCReg s;
+    for (s = 0; s < J->maxslot; s++)
+      if (!J->base[s]) (void)lj_record_sload(J, (int32_t)s);
+  }
+#endif
   J->base[J->maxslot] = 0;  /* Mark end of arguments. */
   (recff_func[m >> 8])(J, &rd);  /* Call recff_* handler. */
   if (rd.nres >= 0) {

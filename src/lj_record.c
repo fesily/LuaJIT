@@ -218,6 +218,14 @@ static TRef sload(jit_State *J, int32_t slot)
 /* Get TRef from slot. Load slot and specialize if not done already. */
 #define getslot(J, s)	(J->base[(s)] ? J->base[(s)] : sload(J, (int32_t)(s)))
 
+#ifdef STARVEJIT
+/* Public slot-load wrapper for ffrecord/mjitcall side-trace entry. */
+TRef lj_record_sload(jit_State *J, int32_t slot)
+{
+  return getslot(J, slot);
+}
+#endif
+
 /* Get TRef for current function. */
 static TRef getcurrf(jit_State *J)
 {
@@ -3531,7 +3539,7 @@ static void rec_func_vararg(jit_State *J)
   /* Copy fixarg slots up and set their original slots to nil. */
   fixargs = pt->numparams < J->maxslot ? pt->numparams : J->maxslot;
   for (s = 0; s < fixargs; s++) {
-    J->base[vframe+s] = J->base[s];
+    J->base[vframe+s] = getslot(J, s);
     J->base[s] = TREF_NIL;
   }
   J->maxslot = fixargs;

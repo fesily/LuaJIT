@@ -2082,6 +2082,15 @@ static void asm_head_side(ASMState *as)
     rset_clear(allow, pbase);
     rset_clear(pallow, pbase);
   }
+#if LJ_64 && LJ_GC64
+  /* Preserve parent PIC dispatch register across head stack/calldepth checks
+  ** that reuse the parent exit stub (EXITSTATE_CHECKEXIT is unset on x64). */
+  if (as->J->exitno < as->parent->nsnap) {
+    const SnapShot *psnap = &as->parent->snap[as->J->exitno];
+    if (psnap->sj_pic_kind != 0 && psnap->sj_pic_reg < RID_MAX_GPR)
+      rset_clear(pallow, psnap->sj_pic_reg);
+  }
+#endif
 
   /* Scan all parent SLOADs and collect register dependencies. */
   for (i = as->stopins; i > REF_BASE; i--) {
@@ -2684,6 +2693,10 @@ static void asm_setup_regsp(ASMState *as)
 
 /* -- Assembler core ------------------------------------------------------ */
 
+#if defined(SJ_VERIFIER) && LJ_TARGET_X64
+#include "sj_mcode_verify.h"
+#endif
+
 /* Assemble a trace. */
 void lj_asm_trace(jit_State *J, GCtrace *T)
 {
@@ -2933,6 +2946,9 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   asm_snap_fixup_mcofs(as);
 #if LJ_TARGET_MCODE_FIXUP
   asm_mcode_fixup(T->mcode, T->szmcode);
+#endif
+#if defined(SJ_VERIFIER) && LJ_TARGET_X64
+  sj_mcode_verify_trace(as);
 #endif
   lj_mcode_sync(T->mcode, as->mctoporig);
 }

@@ -3022,7 +3022,7 @@ static void asm_comp(ASMState *as, IRIns *ir)
       if (ir->o == IR_EQ && as->T->snap[as->snapno].sj_pic_kind != 0 &&
           as->T->snap[as->snapno].sj_pic_reg == 0xff && irref_isk(rref)) {
         uint8_t pk = as->T->snap[as->snapno].sj_pic_kind;
-        if ((pk == 1 && irt_type(ir->t) == IRT_FUNC) ||
+        if ((pk == 1 && irt_type(ir->t) == IRT_FUNC && !irref_isk(lref)) ||
             (pk == 2 && irt_type(ir->t) == IRT_PGC && !irref_isk(lref) &&
              IR(lref)->o == IR_FLOAD && IR(lref)->op2 == IRFL_FUNC_PC)) {
           is_pic_eq = 1;
@@ -3326,8 +3326,8 @@ static void asm_stack_check(ASMState *as, BCReg topslot,
   Reg pbase = irp ? irp->r : RID_BASE;
   Reg r = allow ? rset_pickbot(allow) : RID_EAX;
 #if LJ_64 && LJ_GC64
-  if (exitno < as->T->nsnap)
-    as->T->snap[exitno].sj_pic_reg = 0xfe;  /* Stack check shares exitno; not PIC-exclusive. */
+  if (!as->parent && exitno < as->T->nsnap)
+    as->T->snap[exitno].sj_pic_reg = 0xfe;  /* Root stack check shares exitno; not PIC-exclusive. */
 #endif
   emit_jcc(as, CC_B, exitstub_addr(as->J, exitno));
   if (allow == RSET_EMPTY)  /* Restore temp. register. */
@@ -3425,6 +3425,10 @@ static MCode *sj_emit_cold_calldepth_sub(ASMState *as, uint32_t nframes,
 static void asm_calldepth_check(ASMState *as, uint32_t need,
                                 RegSet allow, ExitNo exitno)
 {
+#if LJ_64 && LJ_GC64
+  if (!as->parent && exitno < as->T->nsnap)
+    as->T->snap[exitno].sj_pic_reg = 0xfe;  /* Root calldepth check shares exitno; not PIC-exclusive. */
+#endif
 #if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
   UNUSED(allow);
   if (as->sj_cold_base) {

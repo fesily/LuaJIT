@@ -338,6 +338,38 @@ static int error_finalizer(lua_State *L)
 #error "Must use builtin allocator for 64 bit target"
 #endif
 
+#if defined(SJ_VERIFIER) && LJ_TARGET_POSIX
+#include <sys/mman.h>
+#include "lj_dispatch.h"
+static void *mem_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+  (void)ud;
+  if (ptr && (uintptr_t)ptr >= (uintptr_t)0x0f0000000000ULL &&
+      (uintptr_t)ptr < (uintptr_t)0x120000000000ULL) {
+    if (nsize == 0) {
+      size_t mapsz = (osize + 4095u) & ~(size_t)4095u;
+      munmap(ptr, mapsz);
+      return NULL;
+    }
+    return NULL;
+  }
+  if (ptr == NULL && osize == 0 && nsize == sizeof(GG_State)) {
+    const char *e = getenv("SJ_FORCE_HIGH_VA");
+    if (!(e && e[0] == '0' && e[1] == '\0')) {
+      size_t mapsz = (nsize + 4095u) & ~(size_t)4095u;
+      void *p = mmap((void *)0x100000000000ULL, mapsz, PROT_READ|PROT_WRITE,
+                     MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+      if (p != MAP_FAILED) return p;
+    }
+  }
+  if (nsize == 0) {
+    free(ptr);
+    return NULL;
+  } else {
+    return realloc(ptr, nsize);
+  }
+}
+#else
 static void *mem_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 {
   (void)ud;
@@ -349,6 +381,7 @@ static void *mem_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
     return realloc(ptr, nsize);
   }
 }
+#endif
 
 LUALIB_API lua_State *luaL_newstate(void)
 {
