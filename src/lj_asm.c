@@ -2461,10 +2461,12 @@ static void asm_setup_regsp(ASMState *as)
       ir->prev = asm_setup_call_slots(as, ir, ci);
       if (inloop) {
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
-	if ((ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
-	    (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift) ||
-	    (ir->o == IR_CALLL && (ir->op2 == IRCALL_lj_tab_isempty ||
-				   ir->op2 == IRCALL_lj_vm_next)))
+	if (ir->o == IR_CALLS && ir->op2 == IRCALL_lj_tab_remove_shift)
+	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) |
+			 RID2RSET(RID_EDX) | RID2RSET(RID_R8D));
+	else if ((ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
+		 (ir->o == IR_CALLL && (ir->op2 == IRCALL_lj_tab_isempty ||
+					ir->op2 == IRCALL_lj_vm_next)))
 	  as->modset |= (RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX));
 	else
 #endif

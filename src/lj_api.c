@@ -2022,7 +2022,7 @@ LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
       MSize sz;
       if (!T || T->gct != ~LJ_TTRACE) continue;
       base = (uintptr_t)T->mcode;
-      sz = T->szmcode;
+      sz = T->sj_mcode_alloc_sz ? T->sj_mcode_alloc_sz : T->szmcode;
       if (base != 0 && sz != 0 && pc >= base && (pc - base) < (uintptr_t)sz) {
         if (traceno) *traceno = T->traceno ? (uint32_t)T->traceno : (uint32_t)i;
         if (loc_buf && loc_sz > 0)
@@ -2963,7 +2963,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
   entry.min_lua_args = desc->min_lua_args ? desc->min_lua_args : desc->nlua_args;
   entry.nnative_args = desc->nnative_args;
   entry.ret_kind = desc->ret_kind;
-  entry.flags = desc->flags & (SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ);
+  entry.flags = desc->flags & (SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT);
   entry.str_hash_fn = desc->str_hash_fn;
 
   for (i = 0; i < desc->nnative_args; i++) {

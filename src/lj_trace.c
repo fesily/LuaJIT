@@ -2315,7 +2315,9 @@ static void trace_stop(jit_State *J)
     GCproto *proto = &gcref(T->startpt)->pt;
     BCPos pc = proto_bcpos(proto, mref(T->startpc, const BCIns));
     if (pc < proto->sizebc)
-      sj_prof_mcode(SJ_CODE_TRACE, T->traceno, T->mcode, T->szmcode, proto, NULL, pc);
+      sj_prof_mcode(SJ_CODE_TRACE, T->traceno, T->mcode,
+                    T->sj_mcode_alloc_sz ? T->sj_mcode_alloc_sz : T->szmcode,
+                    proto, NULL, pc);
   }
 #endif
   J->sj_frame_compiles++;

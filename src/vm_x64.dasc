@@ -5365,25 +5365,25 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |
   |// Shared register-preserving fast stub for lj_tab_remove_shift(t, pos, len).
-  |// Input: rcx = GCtab *t, edx = pos, eax = len (1 <= pos < len < t->asize).
-  |// Clobbers: rax, rcx, rdx, flags. Preserves ALL other GPRs & XMMs.
+  |// Input: rcx = GCtab *t, edx = pos, r8d = len (1 <= pos < len < t->asize).
+  |// Clobbers: rax, rcx, rdx, r8, flags. Preserves ALL other GPRs & XMMs.
+  |// Note: len is passed in r8d (NOT eax) because emit_call_() clobbers rax
+  |// via `movabs rax, target; call rax` when >2 GiB away (Win64 high ASLR).
   |->vm_tab_remove_shift_fast:
   |  endbr
   |  mov rcx, TAB:rcx->array
   |  mov edx, edx
-  |  mov eax, eax
-  |  cmp rdx, rax
+  |  mov r8d, r8d
+  |  cmp rdx, r8
   |  jae >2
-  |  push r8
   |1:
-  |  mov r8, [rcx+rdx*8+8]
-  |  mov [rcx+rdx*8], r8
+  |  mov rax, [rcx+rdx*8+8]
+  |  mov [rcx+rdx*8], rax
   |  add rdx, 1
-  |  cmp rdx, rax
+  |  cmp rdx, r8
   |  jb <1
-  |  pop r8
   |2:
-  |  mov qword [rcx+rax*8], LJ_TNIL
+  |  mov qword [rcx+r8*8], LJ_TNIL
   |  ret
   |
   |// Shared register-preserving fast stub for IRCALL_lj_tab_isempty (`if next(t) == nil`).
@@ -7982,6 +7982,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 #ifdef STARVEJIT
     |  mov L:RB, SAVE_L
     |  mov L:RB->base, BASE
+    |  mov SAVE_PC, PC
     |  mov L:CARG1, L:RB
     |  mov CARG2, BASE
     |  call extern sj_tailcall_record

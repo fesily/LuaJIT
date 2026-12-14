@@ -474,17 +474,17 @@ static Reg asm_fuseloadk64(ASMState *as, IRIns *ir)
     as->mrm.base = RID_RIP;
   } else {  /* Intern 64 bit constant at bottom of mcode. */
     if (ir->i) {
-      lj_assertA(*k == *(uint64_t*)(as->mctop - ir->i),
+      lj_assertA(*k == *(uint64_t*)(as->mctoporig - ir->i),
 		 "bad interned 64 bit constant");
     } else {
       while ((uintptr_t)as->mcbot & 7) *as->mcbot++ = XI_INT3;
       *(uint64_t *)as->mcbot = *k;
-      ir->i = (int32_t)(as->mctop - as->mcbot);
+      ir->i = (int32_t)(as->mctoporig - as->mcbot);
       as->mcbot += 8;
       as->mclim = as->mcbot + MCLIM_REDZONE;
       lj_mcode_commitbot(as->J, as->mcbot);
     }
-    as->mrm.ofs = (int32_t)mcpofs(as, as->mctop - ir->i);
+    as->mrm.ofs = (int32_t)mcpofs(as, as->mctoporig - ir->i);
     as->mrm.base = RID_RIP;
 #endif
   }
@@ -1286,7 +1286,9 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   */
   if (merge == IR_HLOAD && irt_isstr(IR(ir->op2)->t) &&
       jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_fast, as->mcp) &&
-      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_probe, as->mcp)) {
+      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_fast, as->mcp - 64) &&
+      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_probe, as->mcp) &&
+      jmprel_ok((MCode *)(void *)lj_vm_href_str_nil_probe, as->mcp - 64)) {
     IRIns *irkey = IR(ir->op2);
     int isk = irref_isk(ir->op2);
     Reg tab = ra_alloc1(as, ir->op1, RSET_GPR);
@@ -1479,7 +1481,8 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   ** the 10B movabs, keeping the cold block compact! */
   if (sj_may_be_shaped) {
     checkmclim(as);
-    if (jmprel_ok((MCode *)(void *)lj_vm_href_str_shape_fast, as->mcp)) {
+    if (jmprel_ok((MCode *)(void *)lj_vm_href_str_shape_fast, as->mcp) &&
+        jmprel_ok((MCode *)(void *)lj_vm_href_str_shape_fast, as->mcp - 32)) {
       int need_dest = (destused || merge == IR_HLOAD);
       Reg kreg = (!isk) ? key : (ra_hasreg(tmp) ? tmp : RID_NONE);
       /* Forward: dispatch ZF (0=found with dest=&slots[slot], 1=absent -> fall through to l_niltv). */
@@ -3898,7 +3901,9 @@ static void asm_alen_stub(ASMState *as, IRIns *ir)
 }
 
 /* Shared register-preserving DynASM stub call for IRCALL_lj_tab_remove_shift.
-** Input: rcx = tab, edx = pos, eax = len. Clobbers ONLY RID_RET, RID_ECX, RID_EDX.
+** Input: rcx = tab, edx = pos, r8d = len.
+** Clobbers ONLY RID_RET, RID_ECX, RID_EDX, RID_R8D.
+** (len uses r8d instead of eax so emit_call_() >2 GiB movabs rax never clobbers it.)
 */
 static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir,
                                       IRRef tabref, IRRef posref, IRRef lenref)
@@ -3906,7 +3911,8 @@ static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir,
   IRIns *irtab = IR(tabref);
   IRIns *irpos = IR(posref);
   IRIns *irlen = IR(lenref);
-  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) | RID2RSET(RID_EDX);
+  RegSet drop = RID2RSET(RID_RET) | RID2RSET(RID_ECX) |
+                RID2RSET(RID_EDX) | RID2RSET(RID_R8D);
   lj_assertA(!ra_used(ir), "remove_shift result used");
   UNUSED(ir);
   as->invmcp = as->flagmcp = NULL;
@@ -3914,22 +3920,24 @@ static void asm_tab_remove_shift_stub(ASMState *as, IRIns *ir,
   ra_modified(as, RID_RET);
   ra_modified(as, RID_ECX);
   ra_modified(as, RID_EDX);
+  ra_modified(as, RID_R8D);
   lj_assertA(rset_test(as->freeset, RID_RET) &&
              rset_test(as->freeset, RID_ECX) &&
-             rset_test(as->freeset, RID_EDX),
+             rset_test(as->freeset, RID_EDX) &&
+             rset_test(as->freeset, RID_R8D),
              "stub remove_shift scratch regs not free");
   checkmclim(as);
   emit_call(as, lj_vm_tab_remove_shift_fast);
-  /* Emitted backwards: RID_RET (len) runs 3rd, RID_EDX (pos) runs 2nd, RID_ECX (tab) runs 1st. */
+  /* Emitted backwards: RID_R8D (len) runs 3rd, RID_EDX (pos) runs 2nd, RID_ECX (tab) runs 1st. */
   if (lenref == posref) {
-    emit_movrr(as, irpos, RID_RET, RID_EDX);
+    emit_movrr(as, irpos, RID_R8D, RID_EDX);
   } else if (irref_isk(lenref)) {
-    emit_loadi(as, RID_RET, irlen->i);
+    emit_loadi(as, RID_R8D, irlen->i);
   } else if (ra_hasreg(irlen->r)) {
     ra_noweak(as, irlen->r);
-    emit_movrr(as, irlen, RID_RET, irlen->r);
+    emit_movrr(as, irlen, RID_R8D, irlen->r);
   } else {
-    ra_allocref(as, lenref, RID2RSET(RID_RET));
+    ra_allocref(as, lenref, RID2RSET(RID_R8D));
   }
   if (irref_isk(posref)) {
     emit_loadi(as, RID_EDX, irpos->i);
