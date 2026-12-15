@@ -83,10 +83,17 @@ static LJ_AINLINE void clearhpart(GCtab *t)
 /* Clear array part of table. */
 static LJ_AINLINE void clearapart(GCtab *t)
 {
-  uint32_t i, asize = t->asize;
+  uint32_t asize = t->asize;
   TValue *array = tvref(t->array);
+#if defined(STARVEJIT) && LJ_GC64
+  /* GC64 LJ_TNIL is all-ones (~0ULL), so memset vectorizes array nil-fill. */
+  if (asize > 0)
+    memset(array, 0xff, (size_t)asize * sizeof(TValue));
+#else
+  uint32_t i;
   for (i = 0; i < asize; i++)
     setnilV(&array[i]);
+#endif
 }
 
 /* Create a new table. Note: the slots are not initialized (yet). */
@@ -4064,6 +4071,111 @@ LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
   UNUSED(totalsz); UNUSED(node); UNUSED(n); UNUSED(t); UNUSED(g);
   return NULL;
 #endif
+}
+
+static LJ_AINLINE void *sj_tab_mem_alloc_nothrow(global_State *g, GCSize sz)
+{
+#ifdef SJ_USE_SLAB
+  if (LJ_LIKELY((GCSize)(sz - 1u) < (GCSize)SJ_SLAB_MAX_SIZE))
+    return sj_slab_alloc_fast(g, sz);
+#endif
+  return g->allocf(g->allocd, NULL, 0, sz);
+}
+
+static LJ_AINLINE void sj_tab_mem_free_raw_nothrow(global_State *g, void *p,
+                                                   GCSize sz)
+{
+#ifdef SJ_USE_SLAB
+  if (LJ_LIKELY((GCSize)(sz - 1u) < (GCSize)SJ_SLAB_MAX_SIZE)) {
+    sj_slab_free_raw(g, p, sz);
+    return;
+  }
+#endif
+  g->allocf(g->allocd, p, sz, 0);
+}
+
+/* Non-throwing array-table constructor for IR_CALLXS (SJ_DRET_TAB).
+** Allocates a fresh white hashless GCtab sized for 1..narray (asize=narray+1
+** when narray>0, or asize=0 when narray==0) without running GC or throwing.
+** Returns NULL on OOM or overflow so the JIT deopts cleanly pre-call. */
+LUA_API void *starvejit_tab_new_array_nothrow(lua_State *L, uint32_t narray)
+{
+  global_State *g;
+  GCtab *t;
+  uint32_t asize;
+  if (LJ_UNLIKELY(!L || narray >= LJ_MAX_ASIZE))
+    return NULL;
+  g = G(L);
+  asize = (narray > 0u) ? (narray + 1u) : 0u;
+  if (asize == 0u || (LJ_MAX_COLOSIZE != 0 && asize <= LJ_MAX_COLOSIZE)) {
+    GCSize tsz = (asize > 0u) ? sizetabcolo(asize) : (GCSize)sizeof(GCtab);
+    t = (GCtab *)sj_tab_mem_alloc_nothrow(g, tsz);
+    if (LJ_UNLIKELY(!t))
+      return NULL;
+    lj_assertG(checkptrGC(t),
+               "allocated memory address %p outside required range", t);
+    g->gc.total += tsz;
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = (int8_t)asize;
+#if LJ_GC64
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
+#endif
+    setmref(t->array, asize > 0u ? (TValue *)((char *)t + sizeof(GCtab)) : NULL);
+    setgcrefnull(t->metatable);
+    t->asize = asize;
+    t->hmask = 0;
+    setmref(t->node, &g->nilnode);
+    if (asize > 0u)
+      clearapart(t);
+    sj_prof_on_alloc(L, (size_t)tsz, SJ_PROF_ALLOC_TAB);
+    return (void *)t;
+  } else {
+    GCSize tsz = (GCSize)sizeof(GCtab);
+    GCSize asz = (GCSize)asize * (GCSize)sizeof(TValue);
+    TValue *arr;
+    t = (GCtab *)sj_tab_mem_alloc_nothrow(g, tsz);
+    if (LJ_UNLIKELY(!t))
+      return NULL;
+    lj_assertG(checkptrGC(t),
+               "allocated memory address %p outside required range", t);
+    arr = (TValue *)sj_tab_mem_alloc_nothrow(g, asz);
+    if (LJ_UNLIKELY(!arr)) {
+      sj_tab_mem_free_raw_nothrow(g, t, tsz);
+      return NULL;
+    }
+    g->gc.total += tsz + asz;
+    setgcrefr(t->nextgc, g->gc.root);
+    setgcref(g->gc.root, obj2gco(t));
+    g->gcgen.young_objs++;
+    newwhite(g, t);
+    t->gct = ~LJ_TTAB;
+    t->nomm = SJ_TAB_NOMM_INIT;
+    t->colo = 0;
+#if LJ_GC64
+    t->sj_fb_slot = 0;
+    t->sj_fb_gen = 0;
+    t->sj_fb_voted = 0;
+    t->sj_freetop_ofs = 0;
+    t->sj_str_bloom = 0;
+#endif
+    setmref(t->array, arr);
+    setgcrefnull(t->metatable);
+    t->asize = asize;
+    t->hmask = 0;
+    setmref(t->node, &g->nilnode);
+    clearapart(t);
+    sj_prof_on_alloc(L, (size_t)(tsz + asz), SJ_PROF_ALLOC_TAB);
+    return (void *)t;
+  }
 }
 
 LUA_API int starvejit_tab_can_setint_norehash(void *tab_ptr, int32_t k)

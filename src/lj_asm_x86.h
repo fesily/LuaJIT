@@ -1869,6 +1869,10 @@ static void asm_hrefk(ASMState *as, IRIns *ir)
 
 static void asm_uref(ASMState *as, IRIns *ir)
 {
+#if defined(STARVEJIT) && LJ_GC64
+  if (ir->r == RID_SINK)
+    return;
+#endif
   Reg dest = ra_dest(as, ir, RSET_GPR);
   int guarded = (irt_t(ir->t) & (IRT_GUARD|IRT_TYPE)) == (IRT_GUARD|IRT_PGC);
   if (irref_isk(ir->op1) && !guarded) {
@@ -2510,6 +2514,10 @@ static void asm_obar(ASMState *as, IRIns *ir)
   IRRef args[2];
   MCLabel l_end;
   Reg obj;
+#if defined(STARVEJIT) && LJ_GC64
+  if (ir->r == RID_SINK)
+    return;
+#endif
   /* No need for other object barriers (yet). */
   lj_assertA(IR(ir->op1)->o == IR_UREFC, "bad OBAR type");
   ra_evictset(as, RSET_SCRATCH);

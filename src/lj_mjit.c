@@ -1223,6 +1223,7 @@ static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *
     }
   }
   if (nargs < de->min_lua_args || nargs > de->nlua_args) return 0;
+  if (de->nnative_args > 4 || de->ret_kind == SJ_DRET_TAB) return 0;
 
   for (i = 0; i < de->nnative_args; i++) {
     uint8_t kind = de->arg_kinds[i];
@@ -1275,6 +1276,11 @@ static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *
     case SJ_DARG_TAB_PTR:
       if (!av || !tvistab(av)) return 0;
       gpr[ngpr++] = (uint64_t)(uintptr_t)tabV(av);
+      break;
+    case SJ_DARG_OPT_TAB_PTR:
+      if (!av || tvisnil(av) || tvisfalse(av)) gpr[ngpr++] = 0;
+      else if (tvistab(av)) gpr[ngpr++] = (uint64_t)(uintptr_t)tabV(av);
+      else return 0;
       break;
     case SJ_DARG_STR_HASH:
       if (!av || !tvisstr(av) || !de->str_hash_fn) return 0;

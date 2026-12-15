@@ -158,6 +158,7 @@ LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
 #define STARVEJIT_HAS_DIRECT_CFUNC_R12 1
 #define STARVEJIT_HAS_R28_BRIDGE_HELPERS 1
 #define STARVEJIT_HAS_R32_BRIDGE_HELPERS 1
+#define STARVEJIT_HAS_DIRECT_TAB_RET 1
 
 LUA_API int starvejit_tab_can_setstr_norehash(void *tab_ptr, void *str_ptr);
 LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
@@ -166,6 +167,7 @@ LUA_API int starvejit_tab_setstr_udata_nothrow(lua_State *L, void *tab_ptr,
                                                void *str_ptr, void *ud_ptr);
 LUA_API void *starvejit_tab_new_1kv_nothrow(lua_State *L, void *str_ptr,
                                             void *ud_ptr);
+LUA_API void *starvejit_tab_new_array_nothrow(lua_State *L, uint32_t narray);
 LUA_API int starvejit_tab_can_setint_norehash(void *tab_ptr, int32_t k);
 LUA_API int starvejit_tab_setint_tab_norehash(lua_State *L, void *tab_ptr,
                                               int32_t k, void *val_tab_ptr);
@@ -186,7 +188,8 @@ typedef enum SJDirectArgKind {
   SJ_DARG_LUA_STATE,      /* Implicit lua_State * (from g->cur_L, no Lua arg). */
   SJ_DARG_OPT_STR_PTR,    /* Optional Lua string -> const char *, or nil/absent -> NULL. */
   SJ_DARG_TAB_PTR,        /* Lua table -> GCtab * (passed as void *). */
-  SJ_DARG_OPT_UDATA_THIS  /* Optional Lua ud matching MT/len/tag -> C++ this, or nil/absent -> NULL. */
+  SJ_DARG_OPT_UDATA_THIS, /* Optional Lua ud matching MT/len/tag -> C++ this, or nil/absent -> NULL. */
+  SJ_DARG_OPT_TAB_PTR     /* Optional Lua table -> GCtab *, or nil/false/absent -> NULL. */
 } SJDirectArgKind;
 
 typedef enum SJDirectRetKind {
@@ -197,22 +200,23 @@ typedef enum SJDirectRetKind {
   SJ_DRET_OPT_BOOL,       /* Native int32_t: 1=true, 0=false, 2=nil, <0=deopt. */
   SJ_DRET_NUM3,           /* Native int32_t: 0=ok (out[0..2]), <0=deopt. */
   SJ_DRET_UDATA,          /* Native void * (GCudata *): non-NULL=udata res, NULL=deopt. */
-  SJ_DRET_NUM2            /* Native int32_t: 0=ok (out[0..1]), <0=deopt. */
+  SJ_DRET_NUM2,           /* Native int32_t: 0=ok (out[0..1]), <0=deopt. */
+  SJ_DRET_TAB             /* Native void * (GCtab *): non-NULL=table res, NULL=deopt. */
 } SJDirectRetKind;
 
 #define SJ_DCALL_NOFPRCLOBBER 0x01u  /* Leaf uses GPRs only (zero XMM clobber). */
 #define SJ_DCALL_PURE_READ    0x02u  /* No visible C state mutation. */
 #define SJ_DCALL_NO_TAB_MUT   0x04u  /* Does not mutate/rehash any Lua table (e.g. net_* ctors). */
 
-#define SJ_DIRECT_MAX_NATIVE_ARGS 4
+#define SJ_DIRECT_MAX_NATIVE_ARGS 10
 
 typedef struct SJDirectCFuncDesc {
   lua_CFunction lua_cfunc;        /* Required: GCfuncC::f to match. */
   uint8_t match_uv0_lud;          /* 1: also require upvalue[0] == expected_uv0_lud. */
   void *expected_uv0_lud;         /* Expected lightuserdata in upvalue[0]. */
-  void *native_fn;                /* Bare C function pointer (<= 4 native args). */
-  uint8_t nlua_args;              /* Max/exact Lua arg count (0..4). */
-  uint8_t nnative_args;           /* Native arg count (0..4). */
+  void *native_fn;                /* Bare C function pointer (<= 10 native args). */
+  uint8_t nlua_args;              /* Max/exact Lua arg count (0..8). */
+  uint8_t nnative_args;           /* Native arg count (0..10). */
   uint8_t arg_kinds[SJ_DIRECT_MAX_NATIVE_ARGS];   /* SJDirectArgKind per native arg. */
   uint8_t arg_lua_pos[SJ_DIRECT_MAX_NATIVE_ARGS]; /* 0=auto, else 1-based Lua arg idx. */
   uint8_t ret_kind;               /* SJDirectRetKind. */

@@ -850,7 +850,7 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
       continue;
     if (lidx >= nargs) {
       if (kind == SJ_DARG_OPT_STR_PTR || kind == SJ_DARG_OPT_UDATA_THIS ||
-          kind == SJ_DARG_BOOL)
+          kind == SJ_DARG_OPT_TAB_PTR || kind == SJ_DARG_BOOL)
         continue;
       return 0;
     }
@@ -904,6 +904,12 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
       if (!tref_istab(arg) || !tvistab(av))
         return 0;
       break;
+    case SJ_DARG_OPT_TAB_PTR:
+      if (tref_isnil(arg) || tref_isfalse(arg))
+        break;
+      if (!tref_istab(arg) || !tvistab(av))
+        return 0;
+      break;
     case SJ_DARG_STR_HASH:
       if (!tref_isstr(arg) || !tref_isk(arg) || !de->str_hash_fn)
         return 0;
@@ -930,7 +936,7 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   BCReg cbase = J->sj_ccall_cbase;
   uint32_t nwant = (uint32_t)J->sj_ccall_nwant;
   GCtab *exp_mt = NULL;
-  TRef nargs_tr[4];
+  TRef nargs_tr[SJ_DIRECT_MAX_NATIVE_ARGS];
   TRef args_tr, fn_tr, res;
   IRType ret_irt;
   int got_code = 0;
@@ -1030,6 +1036,16 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   case SJ_DRET_UDATA:
     if (nwant >= 1) {
       if (!tvisudata(&J->L->base[cbase]))
+        return 0;
+      for (i = 1; i < nwant; i++) {
+        if (!tvisnil(&J->L->base[cbase + i]))
+          return 0;
+      }
+    }
+    break;
+  case SJ_DRET_TAB:
+    if (nwant >= 1) {
+      if (!tvistab(&J->L->base[cbase]))
         return 0;
       for (i = 1; i < nwant; i++) {
         if (!tvisnil(&J->L->base[cbase + i]))
@@ -1166,6 +1182,12 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     case SJ_DARG_TAB_PTR:
       nargs_tr[i] = tr;
       break;
+    case SJ_DARG_OPT_TAB_PTR:
+      if (tref_isnil(tr) || tref_isfalse(tr))
+        nargs_tr[i] = lj_ir_knull(J, IRT_PTR);
+      else
+        nargs_tr[i] = tr;
+      break;
     default:
       return 0;
     }
@@ -1185,7 +1207,8 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   fn_tr = lj_ir_kptr(J, de->native_fn);
 #endif
   ret_irt = (de->ret_kind == SJ_DRET_NUM) ? IRT_NUM :
-            (de->ret_kind == SJ_DRET_UDATA ? IRT_UDATA : IRT_INT);
+            (de->ret_kind == SJ_DRET_UDATA ? IRT_UDATA :
+            (de->ret_kind == SJ_DRET_TAB ? IRT_TAB : IRT_INT));
 
 #if !LJ_HASFFI
   if ((de->flags & SJ_DCALL_NOFPRCLOBBER) &&
@@ -1206,12 +1229,14 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 
   res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
   {
-    int mutates_lua = (de->ret_kind == SJ_DRET_UDATA &&
+    int mutates_lua = ((de->ret_kind == SJ_DRET_UDATA ||
+                        de->ret_kind == SJ_DRET_TAB) &&
                        !(de->flags & SJ_DCALL_NO_TAB_MUT));
     for (i = 0; !mutates_lua && i < de->nnative_args; i++) {
       uint8_t ak = de->arg_kinds[i];
       if (ak == SJ_DARG_TAB_PTR ||
-          (ak == SJ_DARG_LUA_STATE && !(de->flags & SJ_DCALL_NO_TAB_MUT)))
+          ((ak == SJ_DARG_OPT_TAB_PTR || ak == SJ_DARG_LUA_STATE) &&
+           !(de->flags & SJ_DCALL_NO_TAB_MUT)))
         mutates_lua = 1;
     }
     if (mutates_lua)
@@ -1221,6 +1246,8 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
   /* 4. Pre-pop fallibility guard (< 0 or NULL deopts cleanly to BC_FUNCC, zero double-exec). */
   if (de->ret_kind == SJ_DRET_UDATA)
     emitir(IRTG(IR_NE, IRT_UDATA), res, lj_ir_knull(J, IRT_UDATA));
+  else if (de->ret_kind == SJ_DRET_TAB)
+    emitir(IRTG(IR_NE, IRT_TAB), res, lj_ir_knull(J, IRT_TAB));
   else if (de->ret_kind != SJ_DRET_NUM)
     emitir(IRTGI(IR_GE), res, lj_ir_kint(J, 0));
 
@@ -1319,6 +1346,7 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
     }
     break;
   case SJ_DRET_UDATA:
+  case SJ_DRET_TAB:
     if (nwant >= 1)
       J->base[cbase] = res;
     break;
