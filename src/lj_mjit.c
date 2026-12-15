@@ -582,7 +582,7 @@ static const BCIns *mjit_h_promote_t2(lua_State *L, TValue *base)
     return NULL;
   }
   if (bc_op(bc[0]) != BC_FUNCF || (pt->flags & PROTO_NOJIT) ||
-      (pt->sj_mjit_flags & (SJ_MJIT_F_HAS_LOOP | SJ_MJIT_F_NO_T2_FUNC)) ||
+      (pt->sj_mjit_flags & SJ_MJIT_F_NO_T2_FUNC) ||
       ((pt->flags & 0xe0u) >= PROTO_CLC_POLY)) {
     pt->sj_mjit_t2_cnt = 0;
     pt->sj_mjit_t2_tries = 0;
@@ -2138,7 +2138,6 @@ typedef struct MjitCtx {
   int oom;
   int32_t *bc_off;
   uint8_t *is_target;
-  uint8_t *in_loop;
   MjitFixup *fixups;
   uint32_t nfixups;
   uint32_t capfixups;
@@ -8310,11 +8309,8 @@ static int mjit_compile_proto(MjitCtx *c)
     case BC_ISNEXT: {
       BCIns oins = mjit_orig_loop_ins(g, ins);
       int32_t tgt = (int32_t)pc + 1 + (int32_t)bc_j(oins);
-      if (tgt >= 1 && (uint32_t)tgt < sizebc) {
+      if (tgt >= 1 && (uint32_t)tgt < sizebc)
         c->is_target[tgt] = 1;
-        if (c->in_loop && (uint32_t)tgt <= pc)
-          memset(c->in_loop + tgt, 1, (size_t)(pc - (uint32_t)tgt + 1u));
-      }
       break;
     }
     default:
@@ -8365,10 +8361,10 @@ static int mjit_compile_proto(MjitCtx *c)
     e_patch8_here(c, j_enough);
   }
 
-  /* 3-Tier Adaptive Promotion countdown (fixed-arg non-poly loop-free functions -> Tier-2!). */
+  /* 3-Tier Adaptive Promotion countdown (fixed-arg non-poly functions -> Tier-2!). */
   if (!is_vararg && g->sj_mjit_t2_hotfunc > 0 &&
       !(pt->flags & PROTO_NOJIT) &&
-      !(pt->sj_mjit_flags & (SJ_MJIT_F_HAS_LOOP | SJ_MJIT_F_NO_T2_FUNC)) &&
+      !(pt->sj_mjit_flags & SJ_MJIT_F_NO_T2_FUNC) &&
       ((pt->flags & 0xe0u) < PROTO_CLC_POLY)) {
     uint32_t j_skip1, j_prom, done_off, cold_off;
     e_mov_ri64(c, X_RAX, (uint64_t)(uintptr_t)&pt->sj_mjit_t2_cnt);
@@ -9195,49 +9191,41 @@ static int mjit_compile_proto(MjitCtx *c)
       else e_mov_rm(c, X_RCX, R_BASE, (int32_t)(rb * 8u));
       if (c->tab_ics) {
         SJMjitIC *ic = &c->tab_ics[c->tab_ic_next++];
-        if (sizebc <= 64u || (c->in_loop && c->in_loop[pc])) {
-          GCstr *ks = gco2str(proto_kgc(pt, ~(ptrdiff_t)rc));
-          uint32_t j_m1, j_m2, j_m3, j_m4, j_m5, done_off, cold_off;
-          /* Hot own-field IC hit (straight-line fall-through, miss outlined to cold tail!). */
-          e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
-          e_mov_rr(c, X_R11, X_RCX);
-          j_m1 = e_check_tp_clear(c, X_R11, X_R9, LJ_TTAB);
-          e_mov32_rm(c, X_R10, X_R8, OFS_TIC_HMASK);
-          e_test32_rr(c, X_R10, X_R10);
-          j_m2 = e_jcc_rel32(c, CC_E);
-          e_cmp32_rm(c, X_R10, X_R11, OFS_TAB_HMASK);
-          j_m3 = e_jcc_rel32(c, CC_NE);
-          e_mov32_rm(c, X_R10, X_R8, OFS_TIC_OFS);
-          e_add_rm(c, X_R10, X_R11, OFS_TAB_NODE);
-          e_mov_ri64(c, X_R9, ((uint64_t)LJ_TSTR << 47) | (uintptr_t)ks);
-          e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
-          j_m4 = e_jcc_rel32(c, CC_NE);
-          e_mov_rm(c, X_RAX, X_R10, OFS_NODE_VAL);
-          e_cmp_ri(c, X_RAX, -1);
-          j_m5 = e_jcc_rel32(c, CC_E);
-          e_mov_mr(c, R_BASE, (int32_t)(ra * 8u), X_RAX);
-          done_off = (uint32_t)c->len;
-          cold_off = (uint32_t)c->cold_len;
-          m_add_h2c(c, j_m1, cold_off);
-          m_add_h2c(c, j_m2, cold_off);
-          m_add_h2c(c, j_m3, cold_off);
-          m_add_h2c(c, j_m4, cold_off);
-          m_add_h2c(c, j_m5, cold_off);
-          mjit_cold_begin(c);
-          e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
-          e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
-          e_call_stub(c, STUB_TGETS_IC);
-          e_mov_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
-          m_add_c2h(c, e_jmp_rel32(c), done_off);
-          mjit_cold_end(c);
-          next_rax = (int)ra;
-        } else {
-          /* Compact 28B direct zero-push IC stub call for non-loop code in large protos. */
-          e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
-          e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
-          e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
-          e_call_stub(c, STUB_TGETS_IC);
-        }
+        GCstr *ks = gco2str(proto_kgc(pt, ~(ptrdiff_t)rc));
+        uint32_t j_m1, j_m2, j_m3, j_m4, j_m5, done_off, cold_off;
+        /* Hot own-field IC hit (straight-line fall-through, miss outlined to cold tail!). */
+        e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
+        e_mov_rr(c, X_R11, X_RCX);
+        j_m1 = e_check_tp_clear(c, X_R11, X_R9, LJ_TTAB);
+        e_mov32_rm(c, X_R10, X_R8, OFS_TIC_HMASK);
+        e_test32_rr(c, X_R10, X_R10);
+        j_m2 = e_jcc_rel32(c, CC_E);
+        e_cmp32_rm(c, X_R10, X_R11, OFS_TAB_HMASK);
+        j_m3 = e_jcc_rel32(c, CC_NE);
+        e_mov32_rm(c, X_R10, X_R8, OFS_TIC_OFS);
+        e_add_rm(c, X_R10, X_R11, OFS_TAB_NODE);
+        e_mov_ri64(c, X_R9, ((uint64_t)LJ_TSTR << 47) | (uintptr_t)ks);
+        e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
+        j_m4 = e_jcc_rel32(c, CC_NE);
+        e_mov_rm(c, X_RAX, X_R10, OFS_NODE_VAL);
+        e_cmp_ri(c, X_RAX, -1);
+        j_m5 = e_jcc_rel32(c, CC_E);
+        e_mov_mr(c, R_BASE, (int32_t)(ra * 8u), X_RAX);
+        done_off = (uint32_t)c->len;
+        cold_off = (uint32_t)c->cold_len;
+        m_add_h2c(c, j_m1, cold_off);
+        m_add_h2c(c, j_m2, cold_off);
+        m_add_h2c(c, j_m3, cold_off);
+        m_add_h2c(c, j_m4, cold_off);
+        m_add_h2c(c, j_m5, cold_off);
+        mjit_cold_begin(c);
+        e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
+        e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
+        e_call_stub(c, STUB_TGETS_IC);
+        e_mov_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
+        m_add_c2h(c, e_jmp_rel32(c), done_off);
+        mjit_cold_end(c);
+        next_rax = (int)ra;
       } else {
         e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
         e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
@@ -9250,64 +9238,56 @@ static int mjit_compile_proto(MjitCtx *c)
       else e_mov_rm(c, X_RCX, R_BASE, (int32_t)(rb * 8u));
       if (c->tab_ics) {
         SJMjitIC *ic = &c->tab_ics[c->tab_ic_next++];
-        if (sizebc <= 64u || (c->in_loop && c->in_loop[pc])) {
-          GCstr *ks = gco2str(proto_kgc(pt, ~(ptrdiff_t)rc));
-          uint32_t j_m1, j_m2, j_m3, j_m5, j_m5b = 0, j_m6, j_m7, j_m8, j_m9;
-          uint32_t done_off, cold_off;
-          /* Hot existing-field overwrite IC hit (straight-line, miss outlined to cold tail!). */
-          e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
-          e_mov_rr(c, X_R11, X_RCX);
-          j_m1 = e_check_tp_clear(c, X_R11, X_R9, LJ_TTAB);
-          e_test8_mi(c, X_R11, OFS_TAB_MARKED, (uint8_t)LJ_GC_BLACK);
-          j_m2 = e_jcc_rel32(c, CC_NE);
-          e_test8_mi(c, X_R11, OFS_TAB_SJFLAGS, (uint8_t)(SJ_TAB_IS_MT2 | SJ_TAB_EVER_MT));
-          j_m3 = e_jcc_rel32(c, CC_NE);
-          e_cmp_rm(c, X_R11, R_DISP, OFS_DISP_PROP_ENV);
-          j_m5 = e_jcc_rel32(c, CC_E);
-          if (sj_is_std_gkey_str(ks)) {
-            e_cmp_rm(c, X_R11, R_DISP, OFS_DISP_G_STD_ENV);
-            j_m5b = e_jcc_rel32(c, CC_E);
-          }
-          e_mov32_rm(c, X_R10, X_R8, OFS_TIC_HMASK);
-          e_test32_rr(c, X_R10, X_R10);
-          j_m6 = e_jcc_rel32(c, CC_E);
-          e_cmp32_rm(c, X_R10, X_R11, OFS_TAB_HMASK);
-          j_m7 = e_jcc_rel32(c, CC_NE);
-          e_mov32_rm(c, X_R10, X_R8, OFS_TIC_OFS);
-          e_add_rm(c, X_R10, X_R11, OFS_TAB_NODE);
-          e_mov_ri64(c, X_R9, ((uint64_t)LJ_TSTR << 47) | (uintptr_t)ks);
-          e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
-          j_m8 = e_jcc_rel32(c, CC_NE);
-          e_cmp64_mi32(c, X_R10, OFS_NODE_VAL, -1);
-          j_m9 = e_jcc_rel32(c, CC_E);
-          e_mov8_mi(c, X_R11, OFS_TAB_NOMM, 0);
-          if (c->rax_slot != (int)ra)
-            e_mov_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
-          e_mov_mr(c, X_R10, OFS_NODE_VAL, X_RAX);
-          done_off = (uint32_t)c->len;
-          cold_off = (uint32_t)c->cold_len;
-          m_add_h2c(c, j_m1, cold_off);
-          m_add_h2c(c, j_m2, cold_off);
-          m_add_h2c(c, j_m3, cold_off);
-          m_add_h2c(c, j_m5, cold_off);
-          if (j_m5b) m_add_h2c(c, j_m5b, cold_off);
-          m_add_h2c(c, j_m6, cold_off);
-          m_add_h2c(c, j_m7, cold_off);
-          m_add_h2c(c, j_m8, cold_off);
-          m_add_h2c(c, j_m9, cold_off);
-          mjit_cold_begin(c);
-          e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
-          e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
-          e_call_stub(c, STUB_TSETS_IC);
-          m_add_c2h(c, e_jmp_rel32(c), done_off);
-          mjit_cold_end(c);
-        } else {
-          /* Compact 28B direct zero-push IC stub call (-79% MCode on cold ctors/init!). */
-          e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
-          e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
-          e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
-          e_call_stub(c, STUB_TSETS_IC);
+        GCstr *ks = gco2str(proto_kgc(pt, ~(ptrdiff_t)rc));
+        uint32_t j_m1, j_m2, j_m3, j_m5, j_m5b = 0, j_m6, j_m7, j_m8, j_m9;
+        uint32_t done_off, cold_off;
+        /* Hot existing-field overwrite IC hit (straight-line, miss outlined to cold tail!). */
+        e_mov_ri64(c, X_R8, (uint64_t)(uintptr_t)ic);
+        e_mov_rr(c, X_R11, X_RCX);
+        j_m1 = e_check_tp_clear(c, X_R11, X_R9, LJ_TTAB);
+        e_test8_mi(c, X_R11, OFS_TAB_MARKED, (uint8_t)LJ_GC_BLACK);
+        j_m2 = e_jcc_rel32(c, CC_NE);
+        e_test8_mi(c, X_R11, OFS_TAB_SJFLAGS, (uint8_t)(SJ_TAB_IS_MT2 | SJ_TAB_EVER_MT));
+        j_m3 = e_jcc_rel32(c, CC_NE);
+        e_cmp_rm(c, X_R11, R_DISP, OFS_DISP_PROP_ENV);
+        j_m5 = e_jcc_rel32(c, CC_E);
+        if (sj_is_std_gkey_str(ks)) {
+          e_cmp_rm(c, X_R11, R_DISP, OFS_DISP_G_STD_ENV);
+          j_m5b = e_jcc_rel32(c, CC_E);
         }
+        e_mov32_rm(c, X_R10, X_R8, OFS_TIC_HMASK);
+        e_test32_rr(c, X_R10, X_R10);
+        j_m6 = e_jcc_rel32(c, CC_E);
+        e_cmp32_rm(c, X_R10, X_R11, OFS_TAB_HMASK);
+        j_m7 = e_jcc_rel32(c, CC_NE);
+        e_mov32_rm(c, X_R10, X_R8, OFS_TIC_OFS);
+        e_add_rm(c, X_R10, X_R11, OFS_TAB_NODE);
+        e_mov_ri64(c, X_R9, ((uint64_t)LJ_TSTR << 47) | (uintptr_t)ks);
+        e_cmp_rm(c, X_R9, X_R10, OFS_NODE_KEY);
+        j_m8 = e_jcc_rel32(c, CC_NE);
+        e_cmp64_mi32(c, X_R10, OFS_NODE_VAL, -1);
+        j_m9 = e_jcc_rel32(c, CC_E);
+        e_mov8_mi(c, X_R11, OFS_TAB_NOMM, 0);
+        if (c->rax_slot != (int)ra)
+          e_mov_rm(c, X_RAX, R_BASE, (int32_t)(ra * 8u));
+        e_mov_mr(c, X_R10, OFS_NODE_VAL, X_RAX);
+        done_off = (uint32_t)c->len;
+        cold_off = (uint32_t)c->cold_len;
+        m_add_h2c(c, j_m1, cold_off);
+        m_add_h2c(c, j_m2, cold_off);
+        m_add_h2c(c, j_m3, cold_off);
+        m_add_h2c(c, j_m5, cold_off);
+        if (j_m5b) m_add_h2c(c, j_m5b, cold_off);
+        m_add_h2c(c, j_m6, cold_off);
+        m_add_h2c(c, j_m7, cold_off);
+        m_add_h2c(c, j_m8, cold_off);
+        m_add_h2c(c, j_m9, cold_off);
+        mjit_cold_begin(c);
+        e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
+        e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
+        e_call_stub(c, STUB_TSETS_IC);
+        m_add_c2h(c, e_jmp_rel32(c), done_off);
+        mjit_cold_end(c);
       } else {
         e_mov_rm(c, X_RDX, R_KBASE, -(int32_t)((rc + 1u) * 8u));
         e_mov_ri32(c, X_RDI, ra | (rb << 8) | ((pc + 1u) << 16));
@@ -9679,11 +9659,9 @@ static void *mjit_compile_impl(lua_State *L, GCproto *pt)
   ctx.sizebc = pt->sizebc;
   ctx.bc_off = (int32_t *)malloc(pt->sizebc * sizeof(int32_t));
   ctx.is_target = (uint8_t *)calloc(pt->sizebc, 1);
-  ctx.in_loop = (uint8_t *)calloc(pt->sizebc, 1);
-  if (!ctx.bc_off || !ctx.is_target || !ctx.in_loop) {
+  if (!ctx.bc_off || !ctx.is_target) {
     free(ctx.bc_off);
     free(ctx.is_target);
-    free(ctx.in_loop);
     pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_FAILED;
     ms->stats.failed_funcs++;
     return NULL;
@@ -9794,11 +9772,10 @@ static void *mjit_compile_impl(lua_State *L, GCproto *pt)
         }
         ctx.tab_ics = NULL;	/* Ownership transferred to meta! */
       }
-      /* Arm 3-Tier promotion counter ONLY for eligible fixed-arg monomorphic
-      ** loop-free protos (never trap loop-containing protos like PriorityNode:Visit
-      ** in a short early-return BC_JFUNCF root trace!). */
+      /* Arm 3-Tier promotion counter for eligible fixed-arg monomorphic protos
+      ** (thrashing short BC_JFUNCF roots auto-demote surgically via SJ_MJIT_F_NO_T2_FUNC). */
       if (!(pt->flags & PROTO_VARARG) && g->sj_mjit_t2_hotfunc > 0 &&
-          !(pt->sj_mjit_flags & (SJ_MJIT_F_HAS_LOOP | SJ_MJIT_F_NO_T2_FUNC)) &&
+          !(pt->sj_mjit_flags & SJ_MJIT_F_NO_T2_FUNC) &&
           ((pt->flags & 0xe0u) < PROTO_CLC_POLY)) {
         uint16_t t2_cnt = g->sj_mjit_t2_hotfunc;
 #if LJ_HASJIT
@@ -9849,7 +9826,6 @@ finish_compile:
   free(ctx.c2h_fixups);
   free(ctx.bc_off);
   free(ctx.is_target);
-  free(ctx.in_loop);
   return entry;
 }
 

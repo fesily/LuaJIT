@@ -2782,7 +2782,8 @@ static LJ_AINLINE int sj_jit_frame_budget_exceeded(const jit_State *J)
 void lj_trace_ins(jit_State *J, const BCIns *pc)
 {
 #ifdef STARVEJIT
-  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 && J->sj_frame_budget_ns > 0)
+  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 &&
+                    (J->sj_frame_budget_ns > 0 || J2G(J)->sj_mjit_enabled))
                      ? sj_prof_wall_ns() : 0ULL;
 #endif
   /* Note: J->L must already be set. pc is the true bytecode PC here. */
@@ -2956,13 +2957,18 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
         }
       }
 #endif
-      /* When Tier-1.5 Method JIT is enabled, throttle deep non-PIC side-trace
-      ** fanout: cap at 200 side traces/root and require 2x hotexit (48) once a
-      ** root already has >= 60 side traces, preventing cold Run-3 compile storms. */
+      /* When Tier-1.5 Method JIT is enabled, apply a conservative non-PIC
+      ** side-trace fanout safety cap (320/root) and temporarily defer deep
+      ** fanout (>= 60 children) during heavy cold-burst ticks (>= 2 ms JIT
+      ** compile time already spent in this frame), preserving pre-increment
+      ** snap->count so exits compile cleanly on subsequent ticks. */
       if (!is_pic_exit && J2G(J)->sj_mjit_enabled) {
-        if (side_lim > 200) side_lim = 200;
-        if (root && root->nchild >= 60 && snap->count < 48)
+        if (side_lim > 320) side_lim = 320;
+        if (J->sj_frame_start_ns != 0 && J->sj_frame_compile_ns >= 2000000ULL &&
+            root && root->nchild >= 60) {
+          snap->count--;
           return;
+        }
       }
       if (root && (int32_t)root->nchild >= side_lim) {
         curSnap->count = SNAPCOUNT_DONE;
