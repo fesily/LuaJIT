@@ -1042,13 +1042,29 @@ LUA_API void lua_rawget(lua_State *L, int idx)
 
 LUA_API void lua_rawgeti(lua_State *L, int idx, int n)
 {
-  cTValue *v, *t = index2adr(L, idx);
-  lj_checkapi(tvistab(t), "stack slot %d is not a table", idx);
-  v = lj_tab_getint(tabV(t), n);
-  if (v) {
-    copyTV(L, L->top, v);
+  cTValue *t;
+  GCtab *tb;
+  if (idx > 0) {
+    t = L->base + (idx - 1);
+    if (LJ_UNLIKELY(t >= L->top)) t = niltv(L);
+  } else if (LJ_LIKELY(idx > LUA_REGISTRYINDEX)) {
+    lj_checkapi(idx != 0 && -idx <= L->top - L->base,
+		"bad stack slot %d", idx);
+    t = L->top + idx;
   } else {
-    setnilV(L->top);
+    t = index2adr(L, idx);
+  }
+  lj_checkapi(tvistab(t), "stack slot %d is not a table", idx);
+  tb = tabV(t);
+  if (LJ_LIKELY(inarray(tb, n))) {
+    copyTV(L, L->top, arrayslot(tb, n));
+  } else {
+    cTValue *v = lj_tab_getinth(tb, n);
+    if (v) {
+      copyTV(L, L->top, v);
+    } else {
+      setnilV(L->top);
+    }
   }
   incr_top(L);
 }
@@ -1306,14 +1322,35 @@ LUA_API void lua_rawset(lua_State *L, int idx)
 
 LUA_API void lua_rawseti(lua_State *L, int idx, int n)
 {
-  GCtab *t = tabV(index2adr(L, idx));
+  cTValue *tv;
+  GCtab *t;
   TValue *dst, *src;
   lj_checkapi_slot(1);
+  if (idx > 0) {
+    tv = L->base + (idx - 1);
+    if (LJ_UNLIKELY(tv >= L->top)) tv = niltv(L);
+  } else if (LJ_LIKELY(idx > LUA_REGISTRYINDEX)) {
+    lj_checkapi(idx != 0 && -idx <= L->top - L->base,
+		"bad stack slot %d", idx);
+    tv = L->top + idx;
+  } else {
+    tv = index2adr(L, idx);
+  }
+  lj_checkapi(tvistab(tv), "stack slot %d is not a table", idx);
+  t = tabV(tv);
   lj_gc_mark_fin_dirty(G(L));
-  dst = lj_tab_setint(L, t, n);
-  src = L->top-1;
-  copyTV(L, dst, src);
-  lj_gc_barriert(L, t, dst);
+  src = L->top - 1;
+  if (LJ_LIKELY(inarray(t, n))) {
+    dst = arrayslot(t, n);
+    copyTV(L, dst, src);
+    if (LJ_UNLIKELY(isblack(obj2gco(t))))
+      lj_gc_barriert(L, t, dst);
+  } else {
+    dst = lj_tab_setinth(L, t, n);
+    copyTV(L, dst, src);
+    if (LJ_UNLIKELY(isblack(obj2gco(t))))
+      lj_gc_barriert(L, t, dst);
+  }
   L->top = src;
 }
 
@@ -2923,7 +2960,9 @@ LUA_API int starvejit_read_dense_u16_array(lua_State *L, int idx,
 
 /* -- Host-registered direct-to-native C++ intrinsic table ---------------- */
 
-LJ_STATIC_ASSERT(SJ_DIRECT_MAX_NATIVE_ARGS == 4);
+LJ_STATIC_ASSERT(SJ_DIRECT_MAX_NATIVE_ARGS == 10);
+LJ_STATIC_ASSERT(sizeof(((SJDirectEntry *)0)->arg_kinds) == SJ_DIRECT_MAX_NATIVE_ARGS);
+LJ_STATIC_ASSERT(sizeof(((SJDirectEntry *)0)->arg_lua_idx) == SJ_DIRECT_MAX_NATIVE_ARGS);
 
 static uint32_t sj_direct_hash(lua_CFunction f, uint8_t match_uv0, void *uv0)
 {
@@ -2990,12 +3029,12 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
 
   if (!L || !desc || !desc->lua_cfunc || !desc->native_fn)
     return -1;
-  if (desc->nlua_args > SJ_DIRECT_MAX_NATIVE_ARGS ||
+  if (desc->nlua_args > SJ_CCALL_MAXARGS ||
       desc->nnative_args > SJ_DIRECT_MAX_NATIVE_ARGS)
     return -1;
   if (desc->min_lua_args > desc->nlua_args)
     return -1;
-  if (desc->ret_kind > SJ_DRET_NUM2)
+  if (desc->ret_kind > SJ_DRET_TAB)
     return -1;
 
   memset(&entry, 0, sizeof(entry));
@@ -3014,7 +3053,7 @@ LUA_API int starvejit_register_direct_cfunc(lua_State *L,
     uint8_t kind = desc->arg_kinds[i];
     uint8_t pos = desc->arg_lua_pos[i];
     uint8_t lidx;
-    if (kind == SJ_DARG_NONE || kind > SJ_DARG_OPT_UDATA_THIS)
+    if (kind == SJ_DARG_NONE || kind > SJ_DARG_OPT_TAB_PTR)
       return -1;
     entry.arg_kinds[i] = kind;
     if (kind == SJ_DARG_OUT3_PTR || kind == SJ_DARG_LUA_STATE) {

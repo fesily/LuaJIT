@@ -23,6 +23,7 @@
 #include "lj_target.h"
 #ifdef STARVEJIT
 #include "lj_debug.h"
+#include "lj_func.h"
 #include "lj_ircall.h"
 #endif
 #if LJ_HASFFI
@@ -575,7 +576,11 @@ static TRef snap_pref(jit_State *J, GCtrace *T, SnapEntry *map, MSize nmax,
 static int snap_sunk_store2(GCtrace *T, IRIns *ira, IRIns *irs)
 {
   if (irs->o == IR_ASTORE || irs->o == IR_HSTORE ||
-      irs->o == IR_FSTORE || irs->o == IR_XSTORE) {
+      irs->o == IR_FSTORE || irs->o == IR_XSTORE
+#if defined(STARVEJIT) && LJ_GC64
+      || irs->o == IR_USTORE
+#endif
+     ) {
     IRIns *irk = &T->ir[irs->op1];
     if (irk->o == IR_AREF || irk->o == IR_HREFK)
       irk = &T->ir[irk->op1];
@@ -665,11 +670,27 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 	if (J->slot[snap_slot(sn)] != snap_slot(sn)) continue;
 	pass23 = 1;
 	lj_assertJ(ir->o == IR_TNEW || ir->o == IR_TDUP ||
+#if defined(STARVEJIT) && LJ_GC64
+		   (ir->o == IR_CALLA &&
+		    (ir->op2 == IRCALL_lj_tab_new_fb_jit ||
+		     ir->op2 == IRCALL_sj_func_newL_imm)) ||
+#endif
 		   ir->o == IR_CNEW || ir->o == IR_CNEWI,
 		   "sunk parent IR %04d has bad op %d", refp - REF_BIAS, ir->o);
-	m = lj_ir_mode[ir->o];
-	if (irm_op1(m) == IRMref) snap_pref(J, T, map, nent, seen, ir->op1);
-	if (irm_op2(m) == IRMref) snap_pref(J, T, map, nent, seen, ir->op2);
+#if defined(STARVEJIT) && LJ_GC64
+	if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) {
+	  /* No parent operands needed (replayed as TNEW(0,0)). */
+	} else if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm) {
+	  IRIns *carg = &T->ir[ir->op1];
+	  lj_assertJ(carg->o == IR_CARG, "bad sunk sj_func_newL_imm CARG");
+	  snap_pref(J, T, map, nent, seen, carg->op2);
+	} else
+#endif
+	{
+	  m = lj_ir_mode[ir->o];
+	  if (irm_op1(m) == IRMref) snap_pref(J, T, map, nent, seen, ir->op1);
+	  if (irm_op2(m) == IRMref) snap_pref(J, T, map, nent, seen, ir->op2);
+	}
 	if (LJ_HASFFI && ir->o == IR_CNEWI) {
 	  if (LJ_32 && refp+1 < T->nins && (ir+1)->o == IR_HIOP)
 	    snap_pref(J, T, map, nent, seen, (ir+1)->op2);
@@ -707,6 +728,10 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 #if defined(STARVEJIT) && LJ_GC64
 	if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) {
 	  op1 = 0; op2 = 0;
+	} else if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm) {
+	  IRIns *carg = &T->ir[ir->op1];
+	  op1 = snap_replay_const(J, &T->ir[carg->op1]);
+	  op2 = snap_pref(J, T, map, nent, seen, carg->op2);
 	} else
 #endif
 	{
@@ -726,6 +751,8 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 #if defined(STARVEJIT) && LJ_GC64
 	  TRef tr = (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit)
 	    ? emitir(IRTG(IR_TNEW, IRT_TAB), 0, 0)
+	    : (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm)
+	    ? lj_ir_call(J, IRCALL_sj_func_newL_imm, op1, op2)
 	    : emitir(ir->ot, op1, op2);
 #else
 	  TRef tr = emitir(ir->ot, op1, op2);
@@ -735,7 +762,11 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
 	    if (irs->r == RID_SINK && snap_sunk_store(T, ir, irs)) {
 	      IRIns *irr = &T->ir[irs->op1];
 	      TRef val, key = irr->op2, tmp = tr;
-	      if (irr->o != IR_FREF) {
+	      if (irr->o != IR_FREF
+#if defined(STARVEJIT) && LJ_GC64
+		  && irr->o != IR_UREFC
+#endif
+		 ) {
 		IRIns *irk = &T->ir[key];
 #if defined(STARVEJIT) && LJ_GC64
 		if (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit &&
@@ -960,10 +991,40 @@ static void snap_unsink(jit_State *J, GCtrace *T, ExitState *ex,
 {
   lj_assertJ(ir->o == IR_TNEW || ir->o == IR_TDUP ||
 #if defined(STARVEJIT) && LJ_GC64
-	     (ir->o == IR_CALLA && ir->op2 == IRCALL_lj_tab_new_fb_jit) ||
+	     (ir->o == IR_CALLA &&
+	      (ir->op2 == IRCALL_lj_tab_new_fb_jit ||
+	       ir->op2 == IRCALL_sj_func_newL_imm)) ||
 #endif
 	     ir->o == IR_CNEW || ir->o == IR_CNEWI,
 	     "sunk allocation with bad op %d", ir->o);
+#if defined(STARVEJIT) && LJ_GC64
+  if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm) {
+    IRIns *carg = &T->ir[ir->op1];
+    GCproto *pt = gco2pt(ir_kgc(&T->ir[carg->op1]));
+    TValue ptv;
+    GCfunc *fn;
+    IRIns *irs, *irlast = &T->ir[T->snap[snapno].ref];
+    snap_restoreval(J, T, ex, snapno, rfilt, carg->op2, &ptv);
+    lj_assertJ(tvisfunc(&ptv) && isluafunc(funcV(&ptv)),
+	       "sunk closure parent is not Lua func");
+    fn = sj_func_newL_imm(J->L, pt, &funcV(&ptv)->l);
+    setfuncV(J->L, o, fn);
+    for (irs = ir+1; irs < irlast; irs++) {
+      if (irs->r == RID_SINK && snap_sunk_store(T, ir, irs)) {
+	IRIns *iru = &T->ir[irs->op1];
+	uint32_t uvidx = (uint32_t)(iru->op2 >> 8);
+	GCupval *uv;
+	lj_assertJ(irs->o == IR_USTORE && iru->o == IR_UREFC,
+		   "sunk closure store bad op %d/%d", irs->o, iru->o);
+	lj_assertJ(uvidx < fn->l.nupvalues, "sunk closure uvidx oob");
+	uv = &gcref(fn->l.uvptr[uvidx])->uv;
+	/* NOBARRIER: fn and its newly allocated GCupvals are white. */
+	snap_restoreval(J, T, ex, snapno, rfilt, irs->op2, uvval(uv));
+      }
+    }
+    return;
+  }
+#endif
 #if LJ_HASFFI
   if (ir->o == IR_CNEW || ir->o == IR_CNEWI) {
     CTState *cts = ctype_cts(J->L);

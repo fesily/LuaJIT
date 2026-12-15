@@ -942,7 +942,11 @@ static int asm_sunk_store(ASMState *as, IRIns *ira, IRIns *irs)
 {
   if (irs->s == 255) {
     if (irs->o == IR_ASTORE || irs->o == IR_HSTORE ||
-	irs->o == IR_FSTORE || irs->o == IR_XSTORE) {
+	irs->o == IR_FSTORE || irs->o == IR_XSTORE
+#if defined(STARVEJIT) && LJ_GC64
+	|| irs->o == IR_USTORE
+#endif
+       ) {
       IRIns *irk = IR(irs->op1);
       if (irk->o == IR_AREF || irk->o == IR_HREFK)
 	irk = IR(irk->op1);
@@ -971,15 +975,30 @@ static void asm_snap_alloc1(ASMState *as, IRRef ref)
 	  asm_snap_alloc1(as, (ir+1)->op2);
       } else
 #endif
-      {  /* Allocate stored values for TNEW, TDUP and CNEW. */
+      {  /* Allocate stored values for TNEW, TDUP, CNEW, and sunk CALLA. */
 	IRIns *irs;
-	lj_assertA(ir->o == IR_TNEW || ir->o == IR_TDUP || ir->o == IR_CNEW,
-		   "sink of IR %04d has bad op %d", ref - REF_BIAS, ir->o);
+	lj_assertA(ir->o == IR_TNEW || ir->o == IR_TDUP || ir->o == IR_CNEW
+#if defined(STARVEJIT) && LJ_GC64
+		   || (ir->o == IR_CALLA &&
+		       (ir->op2 == IRCALL_lj_tab_new_fb_jit ||
+			ir->op2 == IRCALL_sj_func_newL_imm))
+#endif
+		   , "sink of IR %04d has bad op %d", ref - REF_BIAS, ir->o);
+#if defined(STARVEJIT) && LJ_GC64
+	if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm) {
+	  IRIns *carg = IR(ir->op1);
+	  lj_assertA(carg->o == IR_CARG, "bad sj_func_newL_imm CARG");
+	  asm_snap_alloc1(as, carg->op2);  /* Keep parent_fn live for snap_unsink. */
+	}
+#endif
 	for (irs = IR(as->snapref-1); irs > ir; irs--)
 	  if (irs->r == RID_SINK && asm_sunk_store(as, ir, irs)) {
 	    lj_assertA(irs->o == IR_ASTORE || irs->o == IR_HSTORE ||
-		       irs->o == IR_FSTORE || irs->o == IR_XSTORE,
-		       "sunk store IR %04d has bad op %d",
+		       irs->o == IR_FSTORE || irs->o == IR_XSTORE
+#if defined(STARVEJIT) && LJ_GC64
+		       || irs->o == IR_USTORE
+#endif
+		       , "sunk store IR %04d has bad op %d",
 		       (int)(irs - as->ir) - REF_BIAS, irs->o);
 	    asm_snap_alloc1(as, irs->op2);
 	    if (LJ_32 && (irs+1)->o == IR_HIOP)
@@ -2005,7 +2024,7 @@ static void asm_ir(ASMState *as, IRIns *ir)
   /* Calls. */
   case IR_CALLA:
 #if defined(STARVEJIT) && LJ_GC64
-    if (ir->r == RID_SINK)
+    if (ir->r == RID_SINK || ir->r == RID_SUNK)
       break;
 #endif
     as->gcsteps++;
@@ -2019,7 +2038,7 @@ static void asm_ir(ASMState *as, IRIns *ir)
     break;
   case IR_CALLXS:
 #ifdef STARVEJIT
-    if (irt_type(ir->t) == IRT_UDATA)
+    if (irt_type(ir->t) == IRT_UDATA || irt_type(ir->t) == IRT_TAB)
       as->gcsteps++;
 #endif
     asm_callx(as, ir);

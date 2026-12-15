@@ -23,6 +23,16 @@
 static IRIns *sink_checkalloc(jit_State *J, IRIns *irs)
 {
   IRIns *ir = IR(irs->op1);
+#if defined(STARVEJIT) && LJ_GC64
+  if (irs->o == IR_USTORE) {
+    if (ir->o != IR_UREFC || irref_isk(ir->op1))
+      return NULL;
+    ir = IR(ir->op1);
+    if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm)
+      return ir;
+    return NULL;
+  }
+#endif
   if (!irref_isk(ir->op2))
     return NULL;  /* Non-constant key. */
   if (ir->o == IR_HREFK || ir->o == IR_AREF)
@@ -91,13 +101,26 @@ static void sink_mark_ins(jit_State *J)
     switch (ir->o) {
     case IR_BASE:
       return;  /* Finished. */
-    case IR_ALOAD: case IR_HLOAD: case IR_XLOAD: case IR_ALEN:
+    case IR_ALOAD: case IR_HLOAD: case IR_ULOAD: case IR_XLOAD: case IR_ALEN:
       irt_setmark(IR(ir->op1)->t);  /* Mark ref for remaining loads. */
       break;
     case IR_TBAR:
       irt_setmark(IR(ir->op1)->t);  /* Mark table and checked GC object. */
       if (ir->op2 >= REF_FIRST) irt_setmark(IR(ir->op2)->t);
       break;
+#if defined(STARVEJIT) && LJ_GC64
+    case IR_OBAR: {
+      IRIns *ur = IR(ir->op1);
+      if (ur->o == IR_UREFC && !irref_isk(ur->op1) &&
+          IR(ur->op1)->o == IR_CALLA &&
+          IR(ur->op1)->op2 == IRCALL_sj_func_newL_imm &&
+          !irt_ismarked(IR(ur->op1)->t))
+        break;  /* Sunk closure: OBAR sinks alongside USTORE. */
+      irt_setmark(ur->t);
+      if (ir->op2 >= REF_FIRST) irt_setmark(IR(ir->op2)->t);
+      break;
+    }
+#endif
     case IR_FLOAD:
       if (irt_ismarked(ir->t) || ir->op2 == IRFL_TAB_META)
 	irt_setmark(IR(ir->op1)->t);  /* Mark table for remaining loads. */
@@ -125,6 +148,13 @@ static void sink_mark_ins(jit_State *J)
 #endif
       /* fallthrough */
     case IR_USTORE:
+#if defined(STARVEJIT) && LJ_GC64
+      {
+        IRIns *ira = sink_checkalloc(J, ir);
+        if (!ira || irt_isphi(ira->t))
+          irt_setmark(IR(ir->op1)->t);  /* Mark ineligible ref. */
+      }
+#endif
       irt_setmark(IR(ir->op2)->t);  /* Mark stored value. */
       break;
 #if LJ_HASFFI || defined(STARVEJIT)
@@ -136,6 +166,16 @@ static void sink_mark_ins(jit_State *J)
 #if defined(STARVEJIT) && LJ_GC64
     case IR_CALLA:
       if (ir->op2 == IRCALL_lj_tab_new_fb_jit) {
+        if (irt_ismarked(ir->t) && ir->op1 >= REF_FIRST)
+          irt_setmark(IR(ir->op1)->t);
+        break;
+      }
+      if (ir->op2 == IRCALL_sj_func_newL_imm) {
+        /* Keep parent_fn marked so nested closures never chain-sink and
+        ** snap_unsink/lj_snap_replay always have a live parent_fn. */
+        IRIns *carg = IR(ir->op1);
+        if (carg->o == IR_CARG && carg->op2 >= REF_FIRST)
+          irt_setmark(IR(carg->op2)->t);
         if (irt_ismarked(ir->t) && ir->op1 >= REF_FIRST)
           irt_setmark(IR(ir->op1)->t);
         break;
@@ -206,7 +246,11 @@ static void sink_sweep_ins(jit_State *J)
   IRIns *ir, *irbase = IR(REF_BASE);
   for (ir = IR(J->cur.nins-1) ; ir >= irbase; ir--) {
     switch (ir->o) {
-    case IR_ASTORE: case IR_HSTORE: case IR_FSTORE: case IR_XSTORE: {
+    case IR_ASTORE: case IR_HSTORE: case IR_FSTORE: case IR_XSTORE:
+#if defined(STARVEJIT) && LJ_GC64
+    case IR_USTORE:
+#endif
+    {
       IRIns *ira = sink_checkalloc(J, ir);
       if (ira && !irt_ismarked(ira->t)) {
 	int delta = (int)(ir - ira);
@@ -216,6 +260,30 @@ static void sink_sweep_ins(jit_State *J)
       }
       break;
       }
+#if defined(STARVEJIT) && LJ_GC64
+    case IR_UREFC:
+      if (!irref_isk(ir->op1) &&
+          IR(ir->op1)->o == IR_CALLA &&
+          IR(ir->op1)->op2 == IRCALL_sj_func_newL_imm &&
+          !irt_ismarked(IR(ir->op1)->t)) {
+        ir->prev = REGSP(RID_SINK, 0);
+      } else {
+        irt_clearmark(ir->t);
+        ir->prev = REGSP_INIT;
+      }
+      break;
+    case IR_OBAR:
+      if (IR(ir->op1)->o == IR_UREFC && !irref_isk(IR(ir->op1)->op1) &&
+          IR(IR(ir->op1)->op1)->o == IR_CALLA &&
+          IR(IR(ir->op1)->op1)->op2 == IRCALL_sj_func_newL_imm &&
+          !irt_ismarked(IR(IR(ir->op1)->op1)->t)) {
+        ir->prev = REGSP(RID_SINK, 0);
+      } else {
+        irt_clearmark(ir->t);
+        ir->prev = REGSP_INIT;
+      }
+      break;
+#endif
     case IR_NEWREF:
       if (!irt_ismarked(IR(ir->op1)->t)) {
 	ir->prev = REGSP(RID_SINK, 0);
@@ -226,7 +294,8 @@ static void sink_sweep_ins(jit_State *J)
       break;
 #if defined(STARVEJIT) && LJ_GC64
     case IR_CALLA:
-      if (ir->op2 != IRCALL_lj_tab_new_fb_jit) {
+      if (ir->op2 != IRCALL_lj_tab_new_fb_jit &&
+          ir->op2 != IRCALL_sj_func_newL_imm) {
         irt_clearmark(ir->t);
         ir->prev = REGSP_INIT;
         break;

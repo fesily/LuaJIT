@@ -781,7 +781,7 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
   if (sj_tab_is_shaped(t))
     return 0;
 #endif
-  if (t->asize > 4 || t->hmask > 15)
+  if (t->asize > 12 || t->hmask > 15)
     return 0;
   if (t->asize > 0) {
     cTValue *array = tvref(t->array);
@@ -796,6 +796,69 @@ static int sj_can_unroll_small_itern(jit_State *J, BCReg ira)
       if (!tvisnil(&node[i].val) && ++cnt > 12)
         return 0;
     }
+  }
+  return 1;
+}
+
+/* Check whether an inlined (framedepth > 0) BC_ITERL / BC_JITERL paired with
+** BC_ITERC(FF_ipairs_aux) has <= 4 remaining array entries and a small simple
+** body so it can unroll inline instead of aborting with LJ_TRERR_LINNER.
+*/
+static int sj_can_unroll_small_ipairs(jit_State *J, const BCIns *pc, BCIns ins)
+{
+  BCReg ra = bc_a(ins);
+  const BCIns *p;
+  ptrdiff_t ofs;
+  const TValue *b;
+  GCtab *t;
+  int32_t k;
+  uint32_t rem;
+  if (J->framedepth <= 0 || J->sj_itern_unroll <= 0)
+    return 0;
+  if (!tref_isk(getcurrf(J)))
+    return 0;
+  if (J->cur.nins >= REF_FIRST + 700)
+    return 0;
+  if (ra < 3 || pc <= proto_bc(J->pt))
+    return 0;
+  if (bc_op(pc[-1]) != BC_ITERC || bc_a(pc[-1]) != ra)
+    return 0;
+  ofs = bc_j(ins) + 1;
+  if (ofs >= 0 || ofs < -20)
+    return 0;
+  b = J->L->base;
+  if (!tvisfunc(&b[ra - 3]) || !isffunc(funcV(&b[ra - 3])) ||
+      funcV(&b[ra - 3])->c.ffid != FF_ipairs_aux)
+    return 0;
+  if (!tvistab(&b[ra - 2]))
+    return 0;
+  t = tabV(&b[ra - 2]);
+#if LJ_GC64
+  if (sj_tab_is_shaped(t))
+    return 0;
+#endif
+  if (!tvisnil(&b[ra])) {
+    if (!tvisnumber(&b[ra]))
+      return 0;
+    k = numberVint(&b[ra]);
+    if (k < 1 || k > 16)
+      return 0;
+    for (rem = 0; rem <= 4; rem++) {
+      cTValue *v = lj_tab_getint(t, k + (int32_t)rem);
+      if (!v || tvisnil(v))
+        break;
+    }
+    if (rem == 0 || rem > 4 || (int32_t)rem > J->sj_itern_unroll)
+      return 0;
+  }
+  for (p = pc + ofs; p < pc - 1; p++) {
+    BCOp bop = bc_op(*p);
+    if (bop == BC_FNEW || bop == BC_CAT ||
+        bop == BC_CALLM || bop == BC_CALLMT || bop == BC_CALLT ||
+        bop == BC_TSETM || bop == BC_VARG ||
+        (bop >= BC_RETM && bop <= BC_RET1) ||
+        (bop >= BC_FORI && bop <= BC_JLOOP))
+      return 0;
   }
   return 1;
 }
@@ -3349,20 +3412,37 @@ noconstify:
 #ifdef STARVEJIT
   {
     int sj_is_preclosed = 0;
-    if (!uvp->closed) {
-      if (!tref_isk(fn) &&
-          IR(tref_ref(fn))->o == IR_CALLA &&
-          IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm &&
-          (proto_uv(J->pt)[uv] & PROTO_UV_PRECLOSE)) {
-        sj_is_preclosed = 1;
-      } else {
-        TValue *root_base = J->L->base - J->baseslot;
-        TValue *uvloc = uvval(uvp);
-        if (uvloc >= root_base && uvloc < root_base + 256) {
-          uint32_t aslot = (uint32_t)(uvloc - root_base);
-          if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31)))
-            sj_is_preclosed = 1;
+    int sj_is_new_imm_local = 0;
+    if (!tref_isk(fn) &&
+        IR(tref_ref(fn))->o == IR_CALLA &&
+        IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm) {
+      uint32_t pv = proto_uv(J->pt)[uv];
+      if ((pv & PROTO_UV_LOCAL)) {
+        if ((pv & PROTO_UV_PRECLOSE)) {
+          sj_is_preclosed = 1;
+          sj_is_new_imm_local = 1;
         }
+      } else if (J->sj_last_uv_barrier_ref < tref_ref(fn)) {
+        /* Non-local upvalue copied verbatim from parent->l.uvptr[pv & 0xff]
+        ** by sj_func_newL_imm with no intervening upvalue barrier. Redirecting
+        ** to parent_fn drops this use of the newly created closure so SINK can
+        ** eliminate the closure allocation completely.
+        */
+        IRRef carg_ref = IR(tref_ref(fn))->op1;
+        if (IR(carg_ref)->o == IR_CARG) {
+          IRRef pref = IR(carg_ref)->op2;
+          fn = TREF(pref, IRT_FUNC);
+          uv = (uint32_t)(pv & 0xff);
+        }
+      }
+    }
+    if (!uvp->closed && !sj_is_preclosed) {
+      TValue *root_base = J->L->base - J->baseslot;
+      TValue *uvloc = uvval(uvp);
+      if (uvloc >= root_base && uvloc < root_base + 256) {
+        uint32_t aslot = (uint32_t)(uvloc - root_base);
+        if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31)))
+          sj_is_preclosed = 1;
       }
     }
     uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
@@ -3400,10 +3480,14 @@ noconstify:
 	   emitir(IRT(IR_SUB, IRT_PGC), uref, REF_BASE),
 	   lj_ir_kintpgc(J, (J->baseslot + J->maxslot) * 8));
   } else {
-    /* If fn is constant, then so is the GCupval*, and the upvalue cannot
-    ** transition back to open, so no guard is required in this case.
+    /* If fn is constant (or a freshly created sj_func_newL_imm local upvalue,
+    ** which always creates a closed GCupval), no closed-state guard is needed.
     */
+#ifdef STARVEJIT
+    IRType t = ((tref_isk(fn) || sj_is_new_imm_local) ? 0 : IRT_GUARD) | IRT_PGC;
+#else
     IRType t = (tref_isk(fn) ? 0 : IRT_GUARD) | IRT_PGC;
+#endif
     uref = tref_ref(emitir(IRT(IR_UREFC, t), fn, uv));
     needbarrier = 1;
   }
@@ -4011,6 +4095,37 @@ void lj_record_ins(jit_State *J)
   rec_profile_ins(J, pc);
 #endif
 
+#ifdef STARVEJIT
+  /* Graceful side-trace cut before hitting TRACEOV/SNAPOV so hot side exits
+  ** compile a clean LJ_TRLINK_INTERP trace instead of getting permanently
+  ** locked at SNAPCOUNT_DONE on a single overflow abort.
+  */
+  if (J->parent != 0 && J->patchpc == NULL && J->cur.nins > REF_FIRST + 32) {
+    BCOp nextop = bc_op(*pc);
+    if (nextop < BC_FUNCF && nextop != BC_ITERN &&
+        nextop != BC_CALLM && nextop != BC_CALLMT &&
+        nextop != BC_RETM && nextop != BC_TSETM && nextop != BC_VARG) {
+      IRRef maxrec = (IRRef)J->param[JIT_P_maxrecord];
+      IRRef soft_rec;
+      MSize maxsnap = (MSize)J->param[JIT_P_maxsnap];
+      MSize soft_snap = (maxsnap > 16) ? (maxsnap - 16) : (maxsnap - (maxsnap >> 2));
+      IRRef soft_nk = REF_BIAS - (IRRef)J->param[JIT_P_maxirconst] + 24;
+      if (J2G(J)->sj_mjit_enabled) {
+        if (maxrec > 1150) maxrec = 1150;
+      } else if (maxrec > 2000) {
+        maxrec = 2000;
+      }
+      soft_rec = (maxrec > 200) ? (maxrec - 200) : (maxrec - (maxrec >> 2));
+      if (J->cur.nins >= REF_FIRST + soft_rec ||
+          J->cur.nsnap >= soft_snap ||
+          J->cur.nk <= soft_nk) {
+        lj_record_stop(J, LJ_TRLINK_INTERP, 0);
+        return;
+      }
+    }
+  }
+#endif
+
   /* Keep a copy of the runtime values of var/num/str operands. */
 #define rav	(&ix.valv)
 #define rbv	(&ix.tabv)
@@ -4489,15 +4604,34 @@ void lj_record_ins(jit_State *J)
       lj_record_stop(J, LJ_TRLINK_INTERP, 0);
       return;
     }
+    if (sj_can_unroll_small_ipairs(J, pc, *pc)) {
+      LoopEvent ev = rec_iterl(J, *pc);
+      if (ev != LOOPEV_LEAVE)
+        J->sj_itern_unroll--;
+      break;
+    }
 #endif
     rec_loop_interp(J, pc, rec_iterl(J, *pc));
     break;
   case BC_ITERN:
 #ifdef STARVEJIT
-    if (J->parent != 0 && J->retdepth > 0 && J->cur.nins >= REF_FIRST + 350) {
-      J->maxslot = ra;
-      lj_record_stop(J, LJ_TRLINK_INTERP, 0);
-      return;
+    if (J->parent != 0) {
+      IRRef maxrec = (IRRef)J->param[JIT_P_maxrecord];
+      IRRef soft_rec;
+      if (J2G(J)->sj_mjit_enabled) {
+        if (maxrec > 1150) maxrec = 1150;
+      } else if (maxrec > 2000) {
+        maxrec = 2000;
+      }
+      soft_rec = (maxrec > 200) ? (maxrec - 200) : (maxrec - (maxrec >> 2));
+      if ((J->retdepth > 0 && J->cur.nins >= REF_FIRST + 350) ||
+          (J->cur.nins > REF_FIRST + 32 &&
+           (J->cur.nins >= REF_FIRST + soft_rec ||
+            J->cur.nsnap + 16 >= (MSize)J->param[JIT_P_maxsnap]))) {
+        J->maxslot = ra;
+        lj_record_stop(J, LJ_TRLINK_INTERP, 0);
+        return;
+      }
     }
     if (sj_can_unroll_small_itern(J, ra)) {
       LoopEvent ev = rec_itern(J, ra, rb);
@@ -4523,6 +4657,22 @@ void lj_record_ins(jit_State *J)
     rec_loop_jit(J, rc, rec_for(J, pc+bc_j(traceref(J, rc)->startins), 1));
     break;
   case BC_JITERL:
+#ifdef STARVEJIT
+    {
+      BCIns startins = traceref(J, rc)->startins;
+      if (J->patchpc == NULL && sj_can_unroll_small_ipairs(J, pc, startins)) {
+        LoopEvent ev = rec_iterl(J, startins);
+        if (ev != LOOPEV_LEAVE)
+          J->sj_itern_unroll--;
+        if (J->state == LJ_TRACE_RECORD) {
+          J->patchins = *pc;
+          J->patchpc = (BCIns *)pc;
+          *J->patchpc = startins;
+        }
+        break;
+      }
+    }
+#endif
     rec_loop_jit(J, rc, rec_iterl(J, traceref(J, rc)->startins));
     break;
   case BC_JLOOP:

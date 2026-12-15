@@ -2449,6 +2449,32 @@ LJFOLDF(fload_func_ffid_kgc)
   return NEXTFOLD;
 }
 
+#if defined(STARVEJIT) && LJ_GC64
+/* Freshly created sj_func_newL_imm closures have immutable PC and FF_LUA ffid. */
+LJFOLD(FLOAD CALLA IRFL_FUNC_PC)
+LJFOLDF(fload_func_pc_fnew)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
+      fleft->op2 == IRCALL_sj_func_newL_imm) {
+    IRIns *carg = IR(fleft->op1);
+    if (carg->o == IR_CARG && irref_isk(carg->op1)) {
+      GCproto *pt = gco2pt(ir_kgc(IR(carg->op1)));
+      return lj_ir_kptr(J, proto_bc(pt));
+    }
+  }
+  return NEXTFOLD;
+}
+
+LJFOLD(FLOAD CALLA IRFL_FUNC_FFID)
+LJFOLDF(fload_func_ffid_fnew)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
+      fleft->op2 == IRCALL_sj_func_newL_imm)
+    return INTFOLD(FF_LUA);
+  return NEXTFOLD;
+}
+#endif
+
 /* The payload length of userdata objects is immutable. */
 LJFOLD(FLOAD KGC IRFL_UDATA_LEN)
 LJFOLDF(fload_udata_len_kgc)
@@ -2617,6 +2643,18 @@ LJFOLDF(barrier_tab)
       }
     }
   }
+#if defined(STARVEJIT) && LJ_GC64
+  else if (fins->o == IR_OBAR) {
+    /* Freshly allocated sj_func_newL_imm creates brand-new white GCupvals:
+    ** drop OBAR unless a GC step or loop boundary intervened. */
+    IRIns *ur = IR(fins->op1);
+    if (ur->o == IR_UREFC && !irref_isk(ur->op1) &&
+        IR(ur->op1)->o == IR_CALLA &&
+        IR(ur->op1)->op2 == IRCALL_sj_func_newL_imm &&
+        ur->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, ur->op1))
+      return DROPFOLD;
+  }
+#endif
   {
     TRef tr = lj_opt_cse(J);
     if (gcstep_barrier(J, tref_ref(tr)))  /* CSE across GC step? */

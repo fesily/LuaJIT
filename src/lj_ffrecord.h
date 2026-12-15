@@ -29,8 +29,8 @@ typedef struct SJDirectEntry {
   uint8_t min_lua_args;
   uint8_t nnative_args;
   uint8_t ret_kind;
-  uint8_t arg_kinds[4];
-  uint8_t arg_lua_idx[4];
+  uint8_t arg_kinds[10];
+  uint8_t arg_lua_idx[10];
   uint8_t ud_mt_len;
   char ud_mt_name[SJ_DIRECT_MT_MAX];
 } SJDirectEntry;
