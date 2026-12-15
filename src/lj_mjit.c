@@ -2077,8 +2077,6 @@ LJ_STATIC_ASSERT(sizeof(SJSlabBin) == 32);
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_prop_builtins_ok))
 #define OFS_DISP_MT2_EPOCH \
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_mt2_index_epoch))
-#define OFS_DISP_OOP_KEY_GEN \
-  (GG_DISP2G + (int32_t)offsetof(global_State, sj_oop_key_gen))
 #define OFS_DISP_G_STD_ENV \
   (GG_DISP2G + (int32_t)offsetof(global_State, sj_g_std_env))
 #define OFS_DISP_G_STD_EPOCH \
@@ -2414,11 +2412,6 @@ static void e_or8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
 static void e_and8_mi(MjitCtx *c, int base, int32_t disp, uint8_t imm)
 {
   m_rex(c, 0, 0, 0, base); m_u8(c, 0x80); m_modrm_disp(c, 4, base, disp); m_u8(c, imm);
-}
-
-static void e_inc32_m(MjitCtx *c, int base, int32_t disp)
-{
-  m_rex(c, 0, 0, 0, base); m_u8(c, 0xff); m_modrm_disp(c, 0, base, disp);
 }
 
 static void e_lea(MjitCtx *c, int dst, int base, int32_t disp)
@@ -2782,12 +2775,6 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     e_cmp32_ri(c, X_R11, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT));
     j_no_oop = e_jcc_rel32(c, CC_NE);
     e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_OOP_INST);
-    e_test8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_OOP_GUARDED);
-    {
-      uint32_t j_not_guarded = e_jcc_rel32(c, CC_E);
-      e_inc32_m(c, R_DISP, OFS_DISP_OOP_KEY_GEN);
-      e_patch_here(c, j_not_guarded);
-    }
     j_done = e_jmp_rel32(c);
     e_patch_here(c, j_no_meta);
     e_patch_here(c, j_no_oop);

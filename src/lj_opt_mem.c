@@ -1268,27 +1268,6 @@ retry:
   if (J->chain[IR_XBAR] > lim) lim = J->chain[IR_XBAR];
 #ifdef STARVEJIT
   lim = sj_last_ccall(J, lim);
-#if LJ_GC64
-  /* Any IR_CALLS (e.g. sj_tab_mark_oop_inst_jit) or guarded/dynamic string-key
-  ** IR_NEWREF may bump g->sj_oop_key_gen mid-trace! */
-  if ((xr->o == IR_KPTR || xr->o == IR_KKPTR) &&
-      ir_kptr(xr) == (void *)&J2G(J)->sj_oop_key_gen) {
-    if (J->chain[IR_CALLS] > lim) lim = J->chain[IR_CALLS];
-    if (J->chain[IR_NEWREF] > lim) {
-      IRRef nref = J->chain[IR_NEWREF];
-      while (nref > lim) {
-        IRIns *nr = IR(nref);
-        if (irt_isstr(IR(nr->op2)->t) &&
-            (!irref_isk(nr->op2) ||
-             (ir_kstr(IR(nr->op2))->hashalg & SJ_STR_OOP_GUARDED))) {
-          lim = nref;
-          break;
-        }
-        nref = nr->prev;
-      }
-    }
-  }
-#endif
 #endif
   while (ref > lim) {
     IRIns *store = IR(ref);

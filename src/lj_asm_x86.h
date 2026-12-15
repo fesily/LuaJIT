@@ -184,8 +184,7 @@ static int noconflict(ASMState *as, IRRef ref, IROp conflict, int check)
     if (ir[i].o == conflict)
       return 0;  /* Conflict found. */
 #ifdef STARVEJIT
-    else if (conflict == IR_XSTORE &&
-             (ir[i].o == IR_CALLXS || ir[i].o == IR_CALLS || ir[i].o == IR_NEWREF))
+    else if (conflict == IR_XSTORE && (ir[i].o == IR_CALLXS || ir[i].o == IR_CALLS))
       return 0;
 #endif
     else if ((check & 1) && (ir[i].o == IR_NEWREF || ir[i].o == IR_CALLS))

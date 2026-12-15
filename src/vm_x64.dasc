@@ -4204,9 +4204,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp r8d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
   |  jne >5
   |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
-  |  test byte STR:rdx->hashalg, SJ_STR_OOP_GUARDED
-  |  jz >3
-  |  add dword [DISPATCH+DISPATCH_GL(sj_oop_key_gen)], 1
   |  jmp >3
   |5:
   |  or word TAB:rcx->sj_fb_slot, SJ_TAB_UNMARKED_OOP
@@ -4265,9 +4262,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp r9d, (SJ_TAB_EVER_MT + SJ_TAB_OOP_MT)
   |  jne >6
   |  or byte STR:rdx->hashalg, SJ_STR_IN_OOP_INST
-  |  test byte STR:rdx->hashalg, SJ_STR_OOP_GUARDED
-  |  jz >4
-  |  add dword [DISPATCH+DISPATCH_GL(sj_oop_key_gen)], 1
   |  jmp >4
   |6:
   |  or word TAB:rcx->sj_fb_slot, SJ_TAB_UNMARKED_OOP

@@ -312,10 +312,7 @@ typedef struct GCstr {
 ** (metatable or __index target). Bit 6 marks strings ever present as own-keys on
 ** any table whose metatable has SJ_TAB_EVER_MT | SJ_TAB_OOP_MT.
 ** Bit 5 marks the 18 core Lua stdlib keys watched by g->sj_g_std_epoch (R31A-P5b).
-** Bit 4 marks constant keys assumed !SJ_STR_IN_OOP_INST by JIT traces (watched
-** by g->sj_oop_key_gen; any 0->1 flip of SJ_STR_IN_OOP_INST bumps sj_oop_key_gen).
 ** Bit 0 remains the string hash algorithm selector. */
-#define SJ_STR_OOP_GUARDED	0x10u
 #define SJ_STR_STD_GKEY		0x20u
 #define SJ_STR_IN_OOP_INST	0x40u
 #define SJ_STR_IN_MT		0x80u
@@ -1031,7 +1028,6 @@ typedef struct global_State {
   void *sj_direct_tab;            /* Lazily allocated direct C-call intrinsic table. */
   uint32_t sj_direct_count;       /* Number of registered direct C-call intrinsics. */
   uint32_t sj_gc_defer_frame_us;  /* Heavy-frame GC deferral threshold us (0 = off). */
-  uint32_t sj_oop_key_gen;        /* Bumped when any SJ_STR_OOP_GUARDED key enters an OOP inst. */
   uint8_t sj_mjit_enabled;        /* Tier-1 Method JIT enabled (STARVEJIT_MJIT). */
   uint8_t sj_mjit_active;         /* 1 iff enabled && JIT_F_ON && no hooks/rec/prof. */
   uint16_t sj_mjit_hotfunc;       /* Call count threshold for Tier-1 compilation. */
@@ -1534,33 +1530,21 @@ static LJ_AINLINE void sj_tab_clear_nometa_index(GCtab *t)
 {
   t->sj_fb_voted &= (uint8_t)~SJ_TAB_NOMETA_INDEX;
 }
-static LJ_AINLINE void sj_str_mark_oop_inst(global_State *g, GCstr *s)
-{
-  if (LJ_UNLIKELY(!(s->hashalg & SJ_STR_IN_OOP_INST))) {
-    if (LJ_UNLIKELY(s->hashalg & SJ_STR_OOP_GUARDED))
-      g->sj_oop_key_gen++;
-    s->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-  }
-}
-static LJ_AINLINE void sj_tab_on_str_insert(global_State *g, GCtab *t, GCstr *s)
+static LJ_AINLINE void sj_tab_on_str_insert(GCtab *t, GCstr *s)
 {
   if (LJ_UNLIKELY(!(s->hashalg & SJ_STR_IN_OOP_INST))) {
     GCtab *tmt = tabref(t->metatable);
     if (tmt && (tmt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
-               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) {
-      if (LJ_UNLIKELY(s->hashalg & SJ_STR_OOP_GUARDED))
-        g->sj_oop_key_gen++;
+               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
       s->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-    } else {
+    else
       t->sj_fb_slot |= (uint16_t)SJ_TAB_UNMARKED_OOP;
-    }
   }
 }
 #else
 #define sj_tab_check_mt2_write(g, t)	do { UNUSED(g); UNUSED(t); } while (0)
 #define sj_tab_clear_nometa_index(t)	do { UNUSED(t); } while (0)
-#define sj_str_mark_oop_inst(g, s)	do { UNUSED(g); UNUSED(s); } while (0)
-#define sj_tab_on_str_insert(g, t, s)	do { UNUSED(g); UNUSED(t); UNUSED(s); } while (0)
+#define sj_tab_on_str_insert(t, s)	do { UNUSED(t); UNUSED(s); } while (0)
 #endif
 
 #if LJ_ABI_PAUTH

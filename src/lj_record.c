@@ -2887,14 +2887,14 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 
 #if defined(STARVEJIT) && LJ_GC64
 retry_table_idx:
-  /* Slim OOP instance own-table bypass (SJ_STR_IN_OOP_INST + SJ_STR_OOP_GUARDED):
+  /* Slim OOP instance own-table bypass (SJ_STR_IN_OOP_INST):
   ** On hop 0 (idxchain == LJ_MAX_IDXCHAIN), if t has a metatable with EVER_MT|OOP_MT,
   ** !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP), and (ks->hashalg & SJ_STR_IN_OOP_INST) == 0,
   ** skip own-table HREF(t, ks)+HLOAD completely!
   ** - Dead tombstone tables retain SJ_TAB_UNMARKED_OOP=1 (0 global disable check).
   ** - U8 IRFL_TAB_FBSLOT + BAND(0x40) + EQ(0) fuses into 1 `test byte [tab+13], 0x40`.
-  ** - Constant keys latch SJ_STR_OOP_GUARDED behind ONE trace-wide LICM-hoisted
-  **   XLOAD(&g->sj_oop_key_gen) == gen guard (0 IR on 2nd..Nth lookup in trace!).
+  ** - Per-key FLOAD(ix->key, IRFL_STR_HASHALG) & SJ_STR_IN_OOP_INST == 0 is CSE'd
+  **   and LICM-hoisted per key with zero cross-trace false sharing.
   ** - Self-indexing MTs (SJ_TAB_SELFIDX_BIT, Invariant I2) and constant MTs
   **   elide IRFL_TAB_SJFLAGS + BAND + EQ completely!
   */
@@ -2910,22 +2910,15 @@ retry_table_idx:
       TRef tfbs = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_FBSLOT);
       TRef ubit = emitir(IRTI(IR_BAND), tfbs,
                          lj_ir_kint(J, (int32_t)(SJ_TAB_UNMARKED_OOP >> 8)));
+      TRef ha, hbit;
       int has_mm;
       lj_assertJ(lj_tab_getstr(t, ks) == NULL || tvisnil(lj_tab_getstr(t, ks)),
                  "SJ_STR_IN_OOP_INST false negative on key %s", strdata(ks));
       emitir(IRTGI(IR_EQ), ubit, lj_ir_kint(J, 0));
-      if (tref_isk(ix->key)) {
-        TRef gen;
-        ks->hashalg |= (uint8_t)SJ_STR_OOP_GUARDED;
-        gen = emitir(IRT(IR_XLOAD, IRT_INT),
-                     lj_ir_kptr(J, &J2G(J)->sj_oop_key_gen), 0);
-        emitir(IRTGI(IR_EQ), gen, lj_ir_kint(J, (int32_t)J2G(J)->sj_oop_key_gen));
-      } else {
-        TRef ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
-        TRef hbit = emitir(IRTI(IR_BAND), ha,
-                           lj_ir_kint(J, (int32_t)SJ_STR_IN_OOP_INST));
-        emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
-      }
+      ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
+      hbit = emitir(IRTI(IR_BAND), ha,
+                    lj_ir_kint(J, (int32_t)SJ_STR_IN_OOP_INST));
+      emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
       ix->sj_mm_selfidx_guarded = 0;
       has_mm = lj_record_mm_lookup(J, ix, MM_index);
       if (!ix->sj_mm_selfidx_guarded && !tref_isk(ix->mt)) {
