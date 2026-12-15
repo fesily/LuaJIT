@@ -3487,10 +3487,14 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
             }
           }
         }
-        if (!pt_has_loop ||
-            ((J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED) &&
-             !(J->parent == 0 && gcref(J->cur.startpt) == obj2gco(J->pt)))) {
-          J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        {
+          GCtrace *rp = (J->parent != 0) ? traceref(J, J->parent) : &J->cur;
+          if (rp && rp->root) rp = traceref(J, rp->root);
+          if (!pt_has_loop ||
+              ((J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED) &&
+               (!rp || gcref(rp->startpt) != obj2gco(J->pt)))) {
+            J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+          }
         }
         /* Always disarm BC_FUNCF re-promotion on call-unroll so STUB_LOOP_T2
         ** can compile the inner loop of recursive protos without BC_FUNCF stealing it. */

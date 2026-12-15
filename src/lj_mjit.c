@@ -7902,16 +7902,27 @@ static void mjit_cold_swap(MjitCtx *c)
 #define mjit_cold_end(c)	mjit_cold_swap(c)
 
 /* Inline opcode check + 2-instruction hotcount countdown for MJIT loops:
-** - 0 instructions emitted at all for SJ_MJIT_F_BRIDGE_ME protos.
+** - SJ_MJIT_F_BRIDGE_ME: single cmp8 on OFS_DISP_ACTIVE -> cold OSR (0 writes,
+**   0 hotcount traffic, full starvejit.profile / SIGPROF visibility).
 ** - While orig_op: decrements hotcount inline (0 stub calls on 55/56 iters).
 ** - When compiled (BC_J*): enters STUB_LOOP_T2 on iteration 1 (immune to
 **   hotcount collisions or 56-iter lockouts!).
-** - When blacklisted (BC_I*): skips hotcount & stub completely (0 writes!). */
+** - When blacklisted (BC_I*): skips hotcount & stub completely when active
+**   (0 writes!), falling into STUB_LOOP_T2 -> OSR if sj_mjit_active == 0. */
 static void e_emit_loop_t2(MjitCtx *c, uint32_t pc_idx, BCOp orig_op, BCOp interp_op)
 {
-  uint32_t hot_slot, j_not_orig, j_borrow, done_off, cold_not_orig, cold_osr;
-  if ((c->pt->sj_mjit_flags & SJ_MJIT_F_BRIDGE_ME))
+  uint32_t hot_slot, j_not_orig, j_borrow, j_not_interp, done_off, cold_not_orig, cold_osr;
+  if ((c->pt->sj_mjit_flags & SJ_MJIT_F_BRIDGE_ME)) {
+    uint32_t j_inact, cold_off;
+    e_cmp8_mi(c, R_DISP, OFS_DISP_ACTIVE, 0);
+    j_inact = e_jcc_rel32(c, CC_E);
+    cold_off = (uint32_t)c->cold_len;
+    m_add_h2c(c, j_inact, cold_off);
+    mjit_cold_begin(c);
+    e_osr_exit(c, pc_idx);
+    mjit_cold_end(c);
     return;
+  }
   hot_slot = (uint32_t)((((uintptr_t)(c->bc + pc_idx + 1u)) >> 1) & HOTCOUNT_PCMASK);
   e_mov_ri64(c, X_RAX, (uint64_t)(uintptr_t)(c->bc + pc_idx));
   e_cmp8_mi(c, X_RAX, 0, (uint8_t)orig_op);
@@ -7924,7 +7935,10 @@ static void e_emit_loop_t2(MjitCtx *c, uint32_t pc_idx, BCOp orig_op, BCOp inter
   m_add_h2c(c, j_not_orig, cold_not_orig);
   mjit_cold_begin(c);
   e_cmp8_mi(c, X_RAX, 0, (uint8_t)interp_op);
-  m_add_c2h(c, e_jcc_rel32(c, CC_E), done_off);
+  j_not_interp = e_jcc_rel32(c, CC_NE);
+  e_cmp8_mi(c, R_DISP, OFS_DISP_ACTIVE, 0);
+  m_add_c2h(c, e_jcc_rel32(c, CC_NE), done_off);
+  e_patch_here(c, j_not_interp);
   cold_osr = (uint32_t)c->len;
   m_add_h2c(c, j_borrow, cold_osr);
   e_mov_ri32(c, X_RDI, pc_idx | ((uint32_t)orig_op << 16) | ((uint32_t)interp_op << 24));

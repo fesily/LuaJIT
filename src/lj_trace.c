@@ -303,6 +303,10 @@ static void trace_flushroot(jit_State *J, GCtrace *T)
 unpatch:
     /* Unpatch modified bytecode only if the trace has not been flushed. */
     trace_unpatch(J, T);
+#ifdef STARVEJIT
+    if (bc_op(T->startins) == BC_FUNCF)
+      pt->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_NO_T2_FUNC;
+#endif
   } else if (pt->trace) {  /* Otherwise search in chain of root traces. */
     GCtrace *T2 = traceref(J, pt->trace);
     if (T2) {
