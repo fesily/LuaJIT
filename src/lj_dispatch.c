@@ -241,7 +241,7 @@ static void setptmode(global_State *g, GCproto *pt, int mode)
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
     pt->flags &= ~PROTO_NOJIT;
 #ifdef STARVEJIT
-    pt->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_DISABLED;
+    pt->sj_mjit_flags &= ~(uint16_t)(SJ_MJIT_F_DISABLED | SJ_MJIT_F_NO_T2_FUNC);
 #endif
     lj_trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
   } else {  /* Flush and/or disable JIT compilation. */

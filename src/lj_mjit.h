@@ -27,6 +27,7 @@
 #define SJ_MJIT_F_NO_BRIDGE	0x0100u	/* Blacklisted from Tier-2 -> Tier-1 bridge. */
 #define SJ_MJIT_F_LOOP_TRIED	0x0200u	/* Loop root trace attempted on this proto. */
 #define SJ_MJIT_F_HAS_LOOP	0x0400u	/* Proto contains a loop bytecode. */
+#define SJ_MJIT_F_NO_T2_FUNC	0x0800u	/* Demoted from BC_JFUNCF due to dead-exit thrash. */
 
 /* Inline Cache entry for BC_TGETS / BC_GGET / BC_TSETS / BC_GSET (32 bytes).
 ** Note on mt safety: mt is ONLY compared for pointer identity against the live

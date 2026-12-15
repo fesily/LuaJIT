@@ -697,6 +697,7 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
 	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0) {
 #ifdef STARVEJIT
 	if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	    gcref(J->cur.startpt) != obj2gco(J->pt) &&
 	    !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)) &&
 	    (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
 	  J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
@@ -712,7 +713,10 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
     J->loopref = J->cur.nins;
     if (--J->loopunroll < 0) {
 #ifdef STARVEJIT
+      GCtrace *rp = (J->parent != 0) ? traceref(J, J->parent) : &J->cur;
+      if (rp && rp->root) rp = traceref(J, rp->root);
       if (J->framedepth > 0 && J->pt && !(J->pt->flags & PROTO_VARARG) &&
+	  (!rp || gcref(rp->startpt) != obj2gco(J->pt)) &&
 	  !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)) &&
 	  (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
 	J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
@@ -3483,8 +3487,14 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
             }
           }
         }
-        if (!pt_has_loop || (J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED)) {
-          J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+        {
+          GCtrace *rp = (J->parent != 0) ? traceref(J, J->parent) : &J->cur;
+          if (rp && rp->root) rp = traceref(J, rp->root);
+          if (!pt_has_loop ||
+              ((J->pt->sj_mjit_flags & SJ_MJIT_F_LOOP_TRIED) &&
+               (!rp || gcref(rp->startpt) != obj2gco(J->pt)))) {
+            J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+          }
         }
         /* Always disarm BC_FUNCF re-promotion on call-unroll so STUB_LOOP_T2
         ** can compile the inner loop of recursive protos without BC_FUNCF stealing it. */
@@ -4406,13 +4416,11 @@ void lj_record_ins(jit_State *J)
   case BC_CALL:
 #ifdef STARVEJIT
     /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV.
-    ** When Tier-1.5 is enabled, cut at 700/1100 IR so hot Spawn/AddComponent/Replica
-    ** side traces finish natively in Tier-2 while still bounding MCode footprint.
+    ** Decoupled from sj_mjit_enabled so warm steady-state side traces get the full
+    ** 1500-IR budget and avoid dropping back to MJIT/Interpreter via LJ_TRLINK_INTERP.
     */
     if (J->parent != 0 && op == BC_CALL) {
-      IRRef cut_lim = J2G(J)->sj_mjit_enabled
-        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1100)
-        : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
+      IRRef cut_lim = (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
       if (J->cur.nins >= REF_FIRST + cut_lim) {
         lj_record_stop(J, LJ_TRLINK_INTERP, 0);
         return;
