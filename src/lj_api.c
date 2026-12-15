@@ -26,6 +26,7 @@
 #include "lj_ffrecord.h"
 #endif
 #if defined(STARVEJIT) && LJ_HASJIT
+#include <stdio.h>
 #include "lj_dispatch.h"
 #include "lj_mcode.h"
 #include "lj_mjit.h"
@@ -89,15 +90,30 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st)
       /* Defensive guard: unexpected Lua C-API re-entry from a direct leaf C call
       ** while a Tier-2 trace is live (jit_base != NULL, sj_in_jit_ccall == 0).
       ** Bump sj_ccall_depth so trace flush/eviction/stitch/GC defer safely until
-      ** the outer trace exits, clear sj_active_ccall_fn so nested API calls cannot
-      ** blacklist a stale GCfunc*, and suppress GC across re-entry.
+      ** the outer trace exits, arm deferred flush so the offending trace is
+      ** evicted on exit, emit a one-shot diagnostic warning, clear
+      ** sj_active_ccall_fn so nested API calls cannot blacklist a stale GCfunc*,
+      ** and suppress GC across re-entry.
       */
+      static uint8_t sj_direct_reentry_warned = 0;
+      TValue *jb = tvref(g->jit_base);
       st->was_direct = 1;
       st->saved_L = gco2th(gcref(g->cur_L));
       st->saved_stack = tvref(st->saved_L->stack);
       st->saved_active_fn = g->sj_active_ccall_fn;
       st->saved_force_exit = g->sj_ccall_force_exit;
       g->sj_active_ccall_fn = NULL;
+      g->sj_ccall_need_flush = 1;
+      if (LJ_UNLIKELY(!sj_direct_reentry_warned)) {
+        sj_direct_reentry_warned = 1;
+        fprintf(stderr,
+                "[StarveJIT] WARNING: unexpected Lua C-API re-entry from direct leaf "
+                "(vmstate=%d, L=%p, cur_L=%p, base=%p, top=%p, jit_base=%p, top_ofs=%ld)\n",
+                (int)g->vmstate, (void *)L, (void *)st->saved_L,
+                (void *)st->saved_L->base, (void *)st->saved_L->top,
+                (void *)jb, (long)(st->saved_L->top - jb));
+        fflush(stderr);
+      }
       if (g->sj_ccall_depth == 0) {
         st->saved_gc_threshold = g->sj_saved_gc_threshold;
         g->sj_saved_gc_threshold = g->gc.threshold;
@@ -139,14 +155,14 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
         if (g->sj_ccall_depth == 0) {
           g->gc.threshold = g->sj_saved_gc_threshold;
           g->sj_saved_gc_threshold = st->saved_gc_threshold;
-          g->sj_ccall_force_exit = 0;
+          g->sj_ccall_force_exit = st->saved_force_exit;
         } else {
           g->gc.threshold = st->saved_gc_threshold;
-          g->sj_ccall_force_exit |= st->saved_force_exit;
+          g->sj_ccall_force_exit = 1;
         }
-        /* Keep any deferred g->sj_ccall_need_flush armed because g->jit_base is
-        ** restored non-NULL (outer trace is still on the C stack); lj_trace_exit
-        ** or vm_exit_interp will flush safely as soon as the trace exits.
+        /* Keep g->sj_ccall_need_flush armed because g->jit_base is restored
+        ** non-NULL (outer trace is still on the C stack); lj_trace_exit or
+        ** vm_exit_interp will flush safely as soon as the trace exits.
         */
       } else {
         setmref(g->jit_base,

@@ -28,6 +28,33 @@
 #include "lj_strfmt.h"
 #ifdef STARVEJIT
 #include "sj_luac51.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef double (*sj_msvcr90_strtod_fn)(const char *, char **);
+
+static sj_msvcr90_strtod_fn sj_get_msvcr90_strtod(void)
+{
+  static FARPROC cached = NULL;
+  static const uintptr_t k_none = (uintptr_t)1;
+  FARPROC p = cached;
+  if (LJ_UNLIKELY(p == NULL)) {
+    HMODULE h = GetModuleHandleA("MSVCR90.dll");
+    p = h ? GetProcAddress(h, "strtod") : NULL;
+    if (p == NULL) p = (FARPROC)k_none;
+    cached = p;
+  }
+  if (p == (FARPROC)k_none) return NULL;
+  {
+    union { FARPROC fp; sj_msvcr90_strtod_fn fn; } u;
+    u.fp = p;
+    return u.fn;
+  }
+}
+#endif
 #endif
 
 /* Lua lexer token names. */
@@ -125,6 +152,25 @@ static void lex_number(LexState *ls, TValue *tv)
     setitype(tv, LJ_TISNUM);
   } else if (fmt == STRSCAN_NUM) {
     /* Already in correct format. */
+#if defined(STARVEJIT) && defined(_WIN32)
+    /* Match Klei Win64 DST's MSVCR90.dll strtod() tie-breaking on long decimal
+    ** float literals (STARVEJIT-62: e.g. 1.3663645140947707e16). Parse-time
+    ** only; skipped for short/hex/binary tokens and when MSVCR90.dll is absent.
+    */
+    if (LJ_UNLIKELY(xp == 'e' && sbuflen(&ls->sb) - 1 >= 16)) {
+      const char *s = ls->sb.b;
+      MSize len = sbuflen(&ls->sb) - 1;
+      if (!(s[0] == '0' && (s[1] | 0x20) == 'b')) {
+        sj_msvcr90_strtod_fn fn = sj_get_msvcr90_strtod();
+        if (fn) {
+          char *endp = NULL;
+          double d = fn(s, &endp);
+          if (endp == s + len && d == d)
+            setnumV(tv, d);
+        }
+      }
+    }
+#endif
 #if LJ_HASFFI
   } else if (fmt != STRSCAN_ERROR) {
     lua_State *L = ls->L;
