@@ -1967,6 +1967,9 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   R->active_tr = T->prev;
   R->ls->sj_l51_tr = R->active_tr;
   tr_free(T);
+#ifdef SJ_VERIFIER
+  sj_bc_verify_proto(pt, "sj_luac51");
+#endif
   return pt;
 }
 

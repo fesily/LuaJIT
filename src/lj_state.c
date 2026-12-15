@@ -586,6 +586,9 @@ LUA_API void lua_close(lua_State *L)
   global_State *g = G(L);
   int i;
   L = mainthread(g);  /* Only the main thread can be closed. */
+#ifdef SJ_VERIFIER
+  sj_gc_verify_close(g);
+#endif
 #if LJ_HASPROFILE
   luaJIT_profile_stop(L);
 #endif

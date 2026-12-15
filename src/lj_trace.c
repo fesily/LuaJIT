@@ -38,6 +38,10 @@
 #endif
 #include <stdlib.h>
 
+#ifdef SJ_VERIFIER
+#include "sj_ir_verify.h"
+#endif
+
 /* -- Error handling ------------------------------------------------------ */
 
 /* Synchronous abort with error message. */
@@ -2641,6 +2645,9 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
       lj_opt_split(J);
       lj_opt_sink(J);
       if (!J->loopref) J->cur.snap[J->cur.nsnap-1].count = SNAPCOUNT_DONE;
+#ifdef SJ_VERIFIER
+      sj_ir_verify_trace(J);
+#endif
       J->state = LJ_TRACE_ASM;
       break;
 

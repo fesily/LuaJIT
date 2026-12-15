@@ -56,6 +56,10 @@ LJ_FUNC uintptr_t LJ_FASTCALL lj_trace_unwind(jit_State *J, uintptr_t addr, Exit
 #endif
 #define lj_trace_end(J)		(J->state = LJ_TRACE_END)
 
+#ifdef SJ_VERIFIER
+LJ_FUNC int sj_ir_verify_trace_check(jit_State *J, int nonfatal);
+#endif
+
 #else
 
 #define lj_trace_flushall(L)	(UNUSED(L), 0)

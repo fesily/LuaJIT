@@ -551,6 +551,18 @@ static int pmain(lua_State *L)
   /* Stop collector during library initialization. */
   lua_gc(L, LUA_GCSTOP, 0);
   luaL_openlibs(L);
+#if defined(SJ_VERIFIER) && LJ_HASFFI && defined(STARVEJIT)
+  {
+    const char *ef = getenv("SJ_VERIFIER_ENABLE_FFI");
+    if (ef && ef[0] == '1' && ef[1] == '\0') {
+      starvejit_set_ffi_lex_allow(L, 1);
+      luaL_findtable(L, LUA_REGISTRYINDEX, "_PRELOAD", 4);
+      lua_pushcfunction(L, luaopen_ffi);
+      lua_setfield(L, -2, LUA_FFILIBNAME);
+      lua_pop(L, 1);
+    }
+  }
+#endif
   lua_gc(L, LUA_GCRESTART, -1);
 
   createargtable(L, argv, s->argc, argn);
