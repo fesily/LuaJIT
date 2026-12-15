@@ -32,6 +32,9 @@
 #include "lj_parse.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
+#ifdef SJ_VERIFIER
+#include "sj_bc_verify.h"
+#endif
 
 /* -- Parser structures and definitions ----------------------------------- */
 
@@ -3083,6 +3086,9 @@ static GCproto *fs_finish(LexState *ls)
   ls->vtop = fs->vbase;  /* Reset variable stack. */
   ls->fs = fs->prev;
   lj_assertL(ls->fs != NULL || ls->tok == TK_eof, "bad parser state");
+#ifdef SJ_VERIFIER
+  sj_bc_verify_proto(pt, "lj_parse");
+#endif
   return pt;
 }
 

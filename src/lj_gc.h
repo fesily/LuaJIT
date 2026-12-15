@@ -251,4 +251,9 @@ static LJ_AINLINE void lj_mem_free(global_State *g, void *p, size_t osize)
 #define lj_mem_newt(L, s, t)	((t *)lj_mem_new(L, (s)))
 #define lj_mem_freet(g, p)	lj_mem_free(g, (p), sizeof(*(p)))
 
+#ifdef SJ_VERIFIER
+LJ_FUNC void sj_gc_verify_close(global_State *g);
+LJ_FUNC int sj_gc_verify_run(lua_State *L, int nonfatal);
+#endif
+
 #endif

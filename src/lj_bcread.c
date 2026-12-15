@@ -20,6 +20,9 @@
 #endif
 #include "lj_lex.h"
 #include "lj_bcdump.h"
+#ifdef SJ_VERIFIER
+#include "lj_parse.h"
+#endif
 #ifdef STARVEJIT
 #include "sj_luac51.h"
 #endif
@@ -403,6 +406,9 @@ GCproto *lj_bcread_proto(LexState *ls)
     setmref(pt->uvinfo, NULL);
     setmref(pt->varinfo, NULL);
   }
+#ifdef SJ_VERIFIER
+  sj_bc_verify_proto(pt, "lj_bcread");
+#endif
   return pt;
 }
 

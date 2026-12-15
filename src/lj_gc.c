@@ -64,6 +64,10 @@
 #define gray2black(x)		((x)->gch.marked |= LJ_GC_BLACK)
 #define isfinalized(u)		((u)->marked & LJ_GC_FINALIZED)
 
+#ifdef SJ_VERIFIER
+#include "sj_gc_verify.h"
+#endif
+
 /* -- Mark phase ---------------------------------------------------------- */
 
 /* Mark a TValue (if needed). */
@@ -1459,6 +1463,10 @@ static void gc_minor(lua_State *L)
   setgcrefr(g->gcgen.oldweak, g->gc.weak);
   setgcrefnull(g->gc.weak);
 
+#ifdef SJ_VERIFIER
+  sj_gc_verify_graph(g, SJ_GCV_POST_MINOR);
+#endif
+
   lj_buf_shrink(L, &g->tmpbuf);
 
   /* 10. Sweep ONLY the young generation! */
@@ -1635,6 +1643,10 @@ static void atomic2(global_State *g, lua_State *L)
 
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
+
+#ifdef SJ_VERIFIER
+  sj_gc_verify_graph(g, SJ_GCV_POST_ATOMIC);
+#endif
 
   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
 

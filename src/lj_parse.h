@@ -22,5 +22,9 @@ LJ_FUNC int sj_relax_wide_jmps(const BCIns *bc_in, const BCLine *lines_in,
 			       BCIns **bc_out, BCLine **lines_out,
 			       uint32_t *nbc_out, uint32_t **orig_to_new_out);
 #endif
+#ifdef SJ_VERIFIER
+LJ_FUNC void sj_bc_verify_proto(const GCproto *pt, const char *origin);
+LJ_FUNC int sj_bc_verify_proto_check(const GCproto *pt, int nonfatal);
+#endif
 
 #endif
