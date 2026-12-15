@@ -4726,9 +4726,10 @@ void lj_record_ins(jit_State *J)
 #ifdef STARVEJIT
     /* Cap trace recording length when Tier-1.5 is enabled (NOTE: check sj_mjit_enabled,
     ** NOT sj_mjit_active, because DISPMODE_REC clears sj_mjit_active during recording!).
-    ** Keeps root <= 2000 IR and side <= 1150 IR for tight L1i/L2 cache footprint. */
+    ** Keeps root <= 2000 IR and side <= 1650 IR (leaving 150-IR headroom above BC_CALL
+    ** cut_lim = 1500 so hot side traces soft-cut cleanly instead of hitting TRACEOV). */
     if (J2G(J)->sj_mjit_enabled) {
-      IRRef lim = (J->parent != 0) ? 1150 : 2000;
+      IRRef lim = (J->parent != 0) ? 1650 : 2000;
       if (maxrec > lim) maxrec = lim;
     } else if (J->parent != 0 && maxrec > 2000) {
       maxrec = 2000;
