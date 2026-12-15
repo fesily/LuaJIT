@@ -167,7 +167,7 @@ typedef IRRef (LJ_FASTCALL *FoldFunc)(jit_State *J);
     J->chain[IR_TNEW] || J->chain[IR_TDUP] || \
     J->chain[IR_CNEW] || J->chain[IR_CNEWI] || \
     J->chain[IR_BUFSTR] || J->chain[IR_TOSTR] || \
-    J->chain[IR_CALLA] || J->chain[IR_CALLS]))
+    J->chain[IR_CALLA] || J->chain[IR_CALLS] || J->chain[IR_CALLXS]))
 #else
 #define gcstep_barrier(J, ref) \
   ((ref) < J->chain[IR_LOOP] && \
@@ -2606,7 +2606,8 @@ LJFOLDF(barrier_tab)
     ** drop TBAR just like barrier_tnew_tdup unless a GC step or loop boundary intervened. */
     if (!irref_isk(fins->op1) && IR(fins->op1)->o == IR_CALLA &&
         IR(fins->op1)->op2 == IRCALL_lj_tab_new_fb_jit &&
-        fins->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, fins->op1))
+        fins->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, fins->op1) &&
+        J->chain[IR_CALLS] < fins->op1 && J->chain[IR_CALLXS] < fins->op1)
       return DROPFOLD;
     /* If the stored value (op2) is a freshly-allocated white table in the
     ** current GC-step-free block, TBAR(tab, op2) always fires if tab is black:
@@ -2645,13 +2646,16 @@ LJFOLDF(barrier_tab)
   }
 #if defined(STARVEJIT) && LJ_GC64
   else if (fins->o == IR_OBAR) {
-    /* Freshly allocated sj_func_newL_imm creates brand-new white GCupvals:
-    ** drop OBAR unless a GC step or loop boundary intervened. */
+    /* Freshly allocated sj_func_newL_imm creates brand-new white local
+    ** preclosed GCupvals (emitted as unguarded IR_UREFC): drop OBAR ONLY
+    ** when proven local preclosed and no loop boundary, GC step, or
+    ** IR_CALLS/IR_CALLXS intervened since closure allocation. */
     IRIns *ur = IR(fins->op1);
-    if (ur->o == IR_UREFC && !irref_isk(ur->op1) &&
+    if (ur->o == IR_UREFC && !(ur->t.irt & IRT_GUARD) && !irref_isk(ur->op1) &&
         IR(ur->op1)->o == IR_CALLA &&
         IR(ur->op1)->op2 == IRCALL_sj_func_newL_imm &&
-        ur->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, ur->op1))
+        ur->op1 >= J->chain[IR_LOOP] && !gcstep_barrier(J, ur->op1) &&
+        J->chain[IR_CALLS] < ur->op1 && J->chain[IR_CALLXS] < ur->op1)
       return DROPFOLD;
   }
 #endif

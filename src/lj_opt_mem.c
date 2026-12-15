@@ -975,8 +975,10 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
   }
 #if defined(STARVEJIT) && LJ_GC64
   /* Fresh sj_func_newL_imm inherits parent->env; with no intervening FSTORE
-  ** or C call (setfenv), forward FLOAD(fn, IRFL_FUNC_ENV) to parent_fn. */
-  if (fid == IRFL_FUNC_ENV && lim == oref) {
+  ** or C call (setfenv), forward FLOAD(fn, IRFL_FUNC_ENV) to parent_fn.
+  ** Gate on oref >= J->loopref so an in-loop C call mutating parent->env
+  ** cannot retroactively change a pre-loop closure's captured env on iter 2+. */
+  if (fid == IRFL_FUNC_ENV && lim == oref && oref >= J->loopref) {
     IRIns *ir = IR(oref);
     if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm &&
         !irt_isphi(ir->t) && IR(ir->op1)->o == IR_CARG) {

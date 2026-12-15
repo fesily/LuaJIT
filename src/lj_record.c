@@ -3413,29 +3413,45 @@ noconstify:
   {
     int sj_is_preclosed = 0;
     int sj_is_new_imm_local = 0;
-    if (!tref_isk(fn) &&
-        IR(tref_ref(fn))->o == IR_CALLA &&
-        IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm) {
-      uint32_t pv = proto_uv(J->pt)[uv];
+    GCproto *cur_pt = J->pt;
+    while (!tref_isk(fn) &&
+           IR(tref_ref(fn))->o == IR_CALLA &&
+           IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm &&
+           J->sj_last_uv_barrier_ref < tref_ref(fn) &&
+           J->sj_last_callxs_mut_ref < tref_ref(fn)) {
+      uint32_t pv = proto_uv(cur_pt)[uv];
       if ((pv & PROTO_UV_LOCAL)) {
         if ((pv & PROTO_UV_PRECLOSE)) {
           sj_is_preclosed = 1;
           sj_is_new_imm_local = 1;
         }
-      } else if (J->sj_last_uv_barrier_ref < tref_ref(fn)) {
+        break;
+      }
+      {
         /* Non-local upvalue copied verbatim from parent->l.uvptr[pv & 0xff]
-        ** by sj_func_newL_imm with no intervening upvalue barrier. Redirecting
-        ** to parent_fn drops this use of the newly created closure so SINK can
-        ** eliminate the closure allocation completely.
+        ** by sj_func_newL_imm with no intervening upvalue barrier. Walk up
+        ** nested sj_func_newL_imm closures so SINK can eliminate them and
+        ** OBAR/UREFC observe the actual owning closure (or ancestor).
         */
         IRRef carg_ref = IR(tref_ref(fn))->op1;
         if (IR(carg_ref)->o == IR_CARG) {
           IRRef pref = IR(carg_ref)->op2;
           fn = TREF(pref, IRT_FUNC);
           uv = (uint32_t)(pv & 0xff);
+          if (!tref_isk(fn) &&
+              IR(tref_ref(fn))->o == IR_CALLA &&
+              IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm) {
+            IRRef pcarg = IR(tref_ref(fn))->op1;
+            if (IR(pcarg)->o == IR_CARG && irref_isk(IR(pcarg)->op1)) {
+              cur_pt = gco2pt(ir_kgc(IR(IR(pcarg)->op1)));
+              continue;
+            }
+          }
         }
+        break;
       }
     }
+    if (uv >= 128) lj_trace_err(J, LJ_TRERR_NYIBC);
     if (!uvp->closed && !sj_is_preclosed) {
       TValue *root_base = J->L->base - J->baseslot;
       TValue *uvloc = uvval(uvp);

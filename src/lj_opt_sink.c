@@ -25,7 +25,7 @@ static IRIns *sink_checkalloc(jit_State *J, IRIns *irs)
   IRIns *ir = IR(irs->op1);
 #if defined(STARVEJIT) && LJ_GC64
   if (irs->o == IR_USTORE) {
-    if (ir->o != IR_UREFC || irref_isk(ir->op1))
+    if (ir->o != IR_UREFC || (ir->t.irt & IRT_GUARD) || irref_isk(ir->op1))
       return NULL;
     ir = IR(ir->op1);
     if (ir->o == IR_CALLA && ir->op2 == IRCALL_sj_func_newL_imm)
@@ -97,6 +97,9 @@ static int sink_checkphi(jit_State *J, IRIns *ira, IRRef ref)
 static void sink_mark_ins(jit_State *J)
 {
   IRIns *ir, *irlast = IR(J->cur.nins-1);
+#if defined(STARVEJIT) && LJ_GC64
+  int seen_ccall = 0;
+#endif
   for (ir = irlast ; ; ir--) {
     switch (ir->o) {
     case IR_BASE:
@@ -111,13 +114,13 @@ static void sink_mark_ins(jit_State *J)
 #if defined(STARVEJIT) && LJ_GC64
     case IR_OBAR: {
       IRIns *ur = IR(ir->op1);
-      if (ur->o == IR_UREFC && !irref_isk(ur->op1) &&
+      if (ir->op2 >= REF_FIRST) irt_setmark(IR(ir->op2)->t);
+      if (ur->o == IR_UREFC && !(ur->t.irt & IRT_GUARD) && !irref_isk(ur->op1) &&
           IR(ur->op1)->o == IR_CALLA &&
           IR(ur->op1)->op2 == IRCALL_sj_func_newL_imm &&
           !irt_ismarked(IR(ur->op1)->t))
         break;  /* Sunk closure: OBAR sinks alongside USTORE. */
       irt_setmark(ur->t);
-      if (ir->op2 >= REF_FIRST) irt_setmark(IR(ir->op2)->t);
       break;
     }
 #endif
@@ -159,8 +162,16 @@ static void sink_mark_ins(jit_State *J)
       break;
 #if LJ_HASFFI || defined(STARVEJIT)
     case IR_CALLXS:
+#if defined(STARVEJIT) && LJ_GC64
+      seen_ccall = 1;
+#endif
+      /* fallthrough */
 #endif
     case IR_CALLS:
+#if defined(STARVEJIT) && LJ_GC64
+      if (ir->o == IR_CALLS && ir->op2 == IRCALL_sj_jit_ccall)
+        seen_ccall = 1;
+#endif
       irt_setmark(IR(ir->op1)->t);  /* Mark (potentially) stored values. */
       break;
 #if defined(STARVEJIT) && LJ_GC64
@@ -176,6 +187,10 @@ static void sink_mark_ins(jit_State *J)
         IRIns *carg = IR(ir->op1);
         if (carg->o == IR_CARG && carg->op2 >= REF_FIRST)
           irt_setmark(IR(carg->op2)->t);
+        /* Do not sink a closure across a later host C call (which may call
+        ** lua_setfenv / lua_upvaluejoin on parent_fn before exit replay). */
+        if (seen_ccall)
+          irt_setmark(ir->t);
         if (irt_ismarked(ir->t) && ir->op1 >= REF_FIRST)
           irt_setmark(IR(ir->op1)->t);
         break;
@@ -262,7 +277,7 @@ static void sink_sweep_ins(jit_State *J)
       }
 #if defined(STARVEJIT) && LJ_GC64
     case IR_UREFC:
-      if (!irref_isk(ir->op1) &&
+      if (!(ir->t.irt & IRT_GUARD) && !irref_isk(ir->op1) &&
           IR(ir->op1)->o == IR_CALLA &&
           IR(ir->op1)->op2 == IRCALL_sj_func_newL_imm &&
           !irt_ismarked(IR(ir->op1)->t)) {
@@ -273,7 +288,8 @@ static void sink_sweep_ins(jit_State *J)
       }
       break;
     case IR_OBAR:
-      if (IR(ir->op1)->o == IR_UREFC && !irref_isk(IR(ir->op1)->op1) &&
+      if (IR(ir->op1)->o == IR_UREFC && !(IR(ir->op1)->t.irt & IRT_GUARD) &&
+          !irref_isk(IR(ir->op1)->op1) &&
           IR(IR(ir->op1)->op1)->o == IR_CALLA &&
           IR(IR(ir->op1)->op1)->op2 == IRCALL_sj_func_newL_imm &&
           !irt_ismarked(IR(IR(ir->op1)->op1)->t)) {
