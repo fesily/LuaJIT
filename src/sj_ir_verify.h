@@ -6,7 +6,10 @@
 ** lj_opt_dce / lj_opt_loop / lj_opt_split / lj_opt_sink have completed.
 **
 ** Statically verifies on EVERY compiled trace before machine-code emission:
-**   1. IR structural bounds & startpc/bc_extent bounds.
+**   1. IR structural bounds, operand-type soundness (IR_FLOAD/IR_FREF field
+**      base types across all IRFL_* enums, IR_UREFO/IR_UREFC -> IRT_FUNC,
+**      IR_HREF/IR_NEWREF -> IRT_TAB, IR_HREFK -> node/array pointer), and
+**      startpc/bc_extent bounds.
 **   2. gcstep_barrier consistency: any non-sunk GC-allocating IR in a loop body
 **      (including IR_CALLXS returning IRT_TAB/IRT_UDATA) must be reflected by
 **      the trace's gcstep_barrier chain (catching missed loop GC barriers).
@@ -139,6 +142,54 @@ static int sj_irv_is_gc_alloc_ir(const IRIns *ir)
     return (irt_type(ir->t) == IRT_UDATA || irt_type(ir->t) == IRT_TAB);
   default:
     return 0;
+  }
+}
+
+static int sj_irv_fload_expected_op1(IRFieldID fid)
+{
+  switch (fid) {
+  case IRFL_STR_LEN:
+  case IRFL_STR_HASHALG:
+    return (int)IRT_STR;
+  case IRFL_FUNC_ENV:
+  case IRFL_FUNC_PC:
+  case IRFL_FUNC_FFID:
+    return (int)IRT_FUNC;
+  case IRFL_THREAD_ENV:
+  case IRFL_THREAD_OPENUPVAL:
+    return (int)IRT_THREAD;
+  case IRFL_UV_V:
+    return (int)IRT_PGC;
+  case IRFL_TAB_META:
+  case IRFL_TAB_ARRAY:
+  case IRFL_TAB_NODE:
+  case IRFL_TAB_ASIZE:
+  case IRFL_TAB_HMASK:
+  case IRFL_TAB_NOMM:
+  case IRFL_TAB_SJFLAGS:
+  case IRFL_TAB_FBSLOT:
+  case IRFL_TAB_BLOOM:
+  case IRFL_TAB_FREETOP:
+    return (int)IRT_TAB;
+  case IRFL_UDATA_META:
+  case IRFL_UDATA_UDTYPE:
+  case IRFL_UDATA_LEN:
+  case IRFL_UDATA_FILE:
+  case IRFL_SBUF_W:
+  case IRFL_SBUF_E:
+  case IRFL_SBUF_B:
+  case IRFL_SBUF_L:
+  case IRFL_SBUF_REF:
+  case IRFL_SBUF_R:
+    return (int)IRT_UDATA;
+  case IRFL_CDATA_CTYPEID:
+  case IRFL_CDATA_PTR:
+  case IRFL_CDATA_INT:
+  case IRFL_CDATA_INT64:
+  case IRFL_CDATA_INT64_4:
+    return (int)IRT_CDATA;
+  default:
+    return -1;
   }
 }
 
@@ -296,6 +347,72 @@ static void sj_ir_verify_trace(jit_State *J)
         snprintf(msg, sizeof(msg), "op=%u op2=%04u out of [%04u..%04u)",
                  (unsigned)ir->o, (unsigned)ir->op2, (unsigned)T->nk, (unsigned)ref);
         sj_irv_fail(T, "BAD_IR_OP2", ref, msg);
+      }
+    }
+    /* Strict operand-type verification on memory/field/upvalue/table refs. */
+    if (ir->o == IR_FLOAD && ir->op1 == REF_NIL) {
+      /* lj_ir_ggfload: GG_State field load uses op1 == REF_NIL, op2 == ofs>>2. */
+      if (ir->op2 < IRFL__MAX || ir->op2 > 0x3ff ||
+          (size_t)ir->op2 * 4u >= sizeof(GG_State)) {
+        snprintf(msg, sizeof(msg), "IR_FLOAD(REF_NIL) invalid GG_State ofs/4=%u",
+                 (unsigned)ir->op2);
+        sj_irv_fail(T, "BAD_GGFLOAD_OFS", ref, msg);
+      }
+    } else if ((ir->o == IR_FLOAD || ir->o == IR_FREF) &&
+               ir->op1 >= T->nk && ir->op1 < ref) {
+      int exp_t = sj_irv_fload_expected_op1((IRFieldID)ir->op2);
+      if (exp_t < 0) {
+        snprintf(msg, sizeof(msg), "%s invalid field id=%u",
+                 ir->o == IR_FLOAD ? "IR_FLOAD" : "IR_FREF", (unsigned)ir->op2);
+        sj_irv_fail(T, "BAD_FIELD_ID", ref, msg);
+      } else {
+        IRType got_t = irt_type(T->ir[ir->op1].t);
+        if ((int)got_t != exp_t) {
+          snprintf(msg, sizeof(msg),
+                   "%s field=%u expects op1 type=%d, got op1=%04d type=%d (op=%u)",
+                   ir->o == IR_FLOAD ? "IR_FLOAD" : "IR_FREF",
+                   (unsigned)ir->op2, exp_t,
+                   (int)ir->op1 - (int)REF_BIAS, (int)got_t,
+                   (unsigned)T->ir[ir->op1].o);
+          sj_irv_fail(T, ir->o == IR_FLOAD ? "BAD_FLOAD_OP1_TYPE"
+                                            : "BAD_FREF_OP1_TYPE",
+                      ref, msg);
+        }
+      }
+    } else if ((ir->o == IR_UREFO || ir->o == IR_UREFC) &&
+               ir->op1 >= T->nk && ir->op1 < ref) {
+      IRType got_t = irt_type(T->ir[ir->op1].t);
+      if (got_t != IRT_FUNC) {
+        snprintf(msg, sizeof(msg),
+                 "%s expects op1 IRT_FUNC (%d), got op1=%04d type=%d (op=%u)",
+                 ir->o == IR_UREFO ? "IR_UREFO" : "IR_UREFC",
+                 (int)IRT_FUNC, (int)ir->op1 - (int)REF_BIAS, (int)got_t,
+                 (unsigned)T->ir[ir->op1].o);
+        sj_irv_fail(T, "BAD_UREF_OP1_TYPE", ref, msg);
+      }
+    } else if ((ir->o == IR_HREF || ir->o == IR_NEWREF) &&
+               ir->op1 >= T->nk && ir->op1 < ref) {
+      IRType got_t = irt_type(T->ir[ir->op1].t);
+      if (got_t != IRT_TAB) {
+        snprintf(msg, sizeof(msg),
+                 "%s expects op1 IRT_TAB (%d), got op1=%04d type=%d (op=%u)",
+                 ir->o == IR_HREF ? "IR_HREF" : "IR_NEWREF",
+                 (int)IRT_TAB, (int)ir->op1 - (int)REF_BIAS, (int)got_t,
+                 (unsigned)T->ir[ir->op1].o);
+        sj_irv_fail(T, "BAD_HREF_OP1_TYPE", ref, msg);
+      }
+    } else if (ir->o == IR_HREFK &&
+               ir->op1 >= T->nk && ir->op1 < ref) {
+      const IRIns *base_ir = &T->ir[ir->op1];
+      IRType got_t = irt_type(base_ir->t);
+      if ((got_t != IRT_PGC && got_t != IRT_PTR) ||
+          (ir->op1 >= REF_FIRST && base_ir->o == IR_FLOAD &&
+           base_ir->op2 != IRFL_TAB_NODE && base_ir->op2 != IRFL_TAB_ARRAY)) {
+        snprintf(msg, sizeof(msg),
+                 "IR_HREFK expects node/array ptr (IRT_PGC/IRT_PTR), got op1=%04d op=%u type=%d fl=%u",
+                 (int)ir->op1 - (int)REF_BIAS, (unsigned)base_ir->o,
+                 (int)got_t, (unsigned)base_ir->op2);
+        sj_irv_fail(T, "BAD_HREFK_OP1_TYPE", ref, msg);
       }
     }
     if (loopref && ref >= loopref && sj_irv_is_gc_alloc_ir(ir)) {

@@ -229,8 +229,13 @@ TRef lj_record_sload(jit_State *J, int32_t slot)
 /* Get TRef for current function. */
 static TRef getcurrf(jit_State *J)
 {
-  if (J->base[-1-LJ_FR2])
+  lj_assertJ(J->baseslot >= 1+LJ_FR2, "bad baseslot in getcurrf");
+  if (J->base[-1-LJ_FR2]) {
+    lj_assertJ(tref_isfunc(J->base[-1-LJ_FR2]),
+	       "non-func frame slot in getcurrf (type=%d)",
+	       (int)tref_type(J->base[-1-LJ_FR2]));
     return J->base[-1-LJ_FR2];
+  }
   /* Non-base frame functions ought to be loaded already. */
   lj_assertJ(J->baseslot == 1+LJ_FR2, "bad baseslot");
   return sloadt(J, -1-LJ_FR2, IRT_FUNC, IRSLOAD_READONLY);
@@ -3649,6 +3654,9 @@ static void rec_func_vararg(jit_State *J)
 #endif
   if (J->baseslot + vframe + pt->framesize >= LJ_MAX_JSLOTS)
     lj_trace_err(J, LJ_TRERR_STACKOV);
+  lj_assertJ(J->baseslot >= 1+LJ_FR2, "bad baseslot in rec_func_vararg");
+  lj_assertJ(J->base[-1-LJ_FR2] == 0 || tref_isfunc(J->base[-1-LJ_FR2]),
+	     "non-func frame slot in rec_func_vararg");
   J->base[vframe-1-LJ_FR2] = J->base[-1-LJ_FR2];  /* Copy function up. */
 #if LJ_FR2
   J->base[vframe-1] = TREF_FRAME;
@@ -3862,6 +3870,9 @@ static TRef rec_tnew(jit_State *J, uint32_t ah)
       J2G(J)->sj_tnew_presize && J2G(J)->sj_tnew_fb) {
     uint32_t orig_hbits = hbits;
     GCtab *tpl = lj_tab_tnew_fb_hint(J2G(J), J->fn, J->pc + 1, &asize, &hbits);
+    lj_assertJ(J->baseslot >= 1+LJ_FR2, "bad baseslot in rec_tnew");
+    lj_assertJ(J->base[-1-LJ_FR2] == 0 || tref_isfunc(J->base[-1-LJ_FR2]),
+	       "non-func frame slot in rec_tnew");
     int is_poly_fn = (ah == 0) && (J->pt->flags >= PROTO_CLC_POLY) &&
                      (J->base[-1-LJ_FR2] == 0 || !tref_isk(J->base[-1-LJ_FR2]));
     /* In order-preserving mode a learned capacity is physical storage,

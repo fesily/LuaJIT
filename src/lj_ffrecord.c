@@ -125,6 +125,9 @@ static void recff_stitch(jit_State *J)
   int errcode;
 
   /* Move func + args up in IR slots and insert continuation. */
+  lj_assertJ(J->baseslot >= 1+LJ_FR2, "bad baseslot in recff_stitch");
+  lj_assertJ(J->base[-1-LJ_FR2] == 0 || tref_isfunc(J->base[-1-LJ_FR2]),
+	     "non-func frame slot in recff_stitch");
   memmove(&J->base[1], &J->base[-1-LJ_FR2], sizeof(TRef)*nslot);
 #if LJ_FR2
   J->base[2] = TREF_FRAME;
