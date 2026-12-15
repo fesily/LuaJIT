@@ -868,7 +868,7 @@ TValue *sj_tab_shape_setstr(lua_State *L, GCtab *t, const GCstr *key)
   sj_check_invalidate_prop_env(g, t, key);
   sj_tab_check_mt2_write(g, t);
   sj_tab_ever_mt_on_str(g, t, key);
-  sj_tab_on_str_insert(t, (GCstr *)key);
+  sj_tab_on_str_insert(g, t, (GCstr *)key);
   slot = sj_shape_find_slot(sh, key);
   if (slot >= 0) {
     t->nomm = 0;
@@ -1081,7 +1081,7 @@ static TValue *sj_tab_shape_setstr_nothrow(lua_State *L, GCtab *t, const GCstr *
   sj_check_invalidate_prop_env(g, t, key);
   sj_tab_check_mt2_write(g, t);
   sj_tab_ever_mt_on_str(g, t, key);
-  sj_tab_on_str_insert(t, (GCstr *)key);
+  sj_tab_on_str_insert(g, t, (GCstr *)key);
   slot = sj_shape_find_slot(sh, key);
   if (slot >= 0) {
     t->nomm = 0;
@@ -2121,7 +2121,8 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
     for (i = 0; i < nk; i++)
       setnilV(&slots[i]);
     t->nomm = (sh->flags & SJ_SHAPE_F_HAS_MM) ? 0 : SJ_TAB_NOMM_INIT;
-    t->sj_fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
+    if ((sh->flags & SJ_SHAPE_F_OOP_MARKED) || nk == 0)
+      t->sj_fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
     return;
   }
 #endif
@@ -2668,6 +2669,7 @@ void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t)
     sj_tab_mark_ever_mt(g, tabref(t->metatable));
   if (has_str_tombstone) {
     t->sj_fb_voted &= (uint8_t)~(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT | SJ_TAB_NO_WEAK_MT);
+    t->nomm &= (uint8_t)~(SJ_TAB_SELFIDX_BIT | SJ_TAB_PROP_PROXY_BIT);
   } else {
     if (is_oop_mt)
       t->sj_fb_voted |= (uint8_t)SJ_TAB_OOP_MT;
@@ -2679,7 +2681,7 @@ void LJ_FASTCALL sj_tab_mark_ever_mt(global_State *g, GCtab *t)
 void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
 {
   SJProtoTpl *ptpl;
-  if (LJ_LIKELY(!t || !mt || !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP) || g->sj_oop_inst_disabled))
+  if (LJ_LIKELY(!t || !mt || !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP)))
     return;
   if ((mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) !=
       (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
@@ -2689,7 +2691,7 @@ void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
     if (!(sh->flags & SJ_SHAPE_F_OOP_MARKED)) {
       uint32_t i, nk = sh->nkeys;
       for (i = 0; i < nk; i++)
-        sh->keys[i]->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
+        sj_str_mark_oop_inst(g, sh->keys[i]);
       sh->flags |= (uint8_t)SJ_SHAPE_F_OOP_MARKED;
     }
   } else if (t->hmask > 0) {
@@ -2699,12 +2701,13 @@ void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
     for (i = 0; i <= hmask; i++) {
       if (tvisstr(&node[i].key)) {
         if (!tvisnil(&node[i].val)) {
-          strV(&node[i].key)->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
+          sj_str_mark_oop_inst(g, strV(&node[i].key));
         } else if (ptpl != NULL && node[i].key.u64 == ptpl->raw_nodes[i].key.u64) {
           /* Live GC-rooted skeleton key (never a dead tombstone). */
-          strV(&ptpl->raw_nodes[i].key)->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
+          sj_str_mark_oop_inst(g, strV(&ptpl->raw_nodes[i].key));
         } else {
-          g->sj_oop_inst_disabled = 1;
+          /* Dead tombstone: leave SJ_TAB_UNMARKED_OOP set on this table so it
+          ** always takes normal own-table lookup without disabling OOP globally! */
           return;
         }
       }
@@ -2713,7 +2716,7 @@ void LJ_FASTCALL sj_tab_mark_oop_inst(global_State *g, GCtab *t, GCtab *mt)
       uint32_t j, hsize = ptpl->hsize;
       for (j = 0; j < hsize; j++) {
         if (tvisstr(&ptpl->raw_nodes[j].key))
-          strV(&ptpl->raw_nodes[j].key)->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
+          sj_str_mark_oop_inst(g, strV(&ptpl->raw_nodes[j].key));
       }
       ptpl->fb_slot &= (uint16_t)~SJ_TAB_UNMARKED_OOP;
     }
@@ -2887,7 +2890,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
     sj_tab_check_mt2_write(G(L), t);
 #if LJ_GC64
     sj_tab_ever_mt_on_str(G(L), t, s);
-    sj_tab_on_str_insert(t, s);
+    sj_tab_on_str_insert(G(L), t, s);
 #endif
     if (LJ_LIKELY(hmask != 0)) {
       Node *nodebase = noderef(t->node);
@@ -3056,7 +3059,7 @@ TValue * LJ_FASTCALL lj_tab_newkey_str_slow(lua_State *L, GCtab *t, GCstr *key)
   sj_check_invalidate_prop_env(g, t, key);
   sj_tab_check_mt2_write(g, t);
   sj_tab_ever_mt_on_str(g, t, key);
-  sj_tab_on_str_insert(t, key);
+  sj_tab_on_str_insert(g, t, key);
   if (LJ_LIKELY(hmask != 0)) {
     Node *nodebase = noderef(t->node);
     Node *n = &nodebase[key->sid & hmask];
@@ -3822,7 +3825,7 @@ LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
     sj_tab_check_mt2_write(g, t);
 #if LJ_GC64
     sj_tab_ever_mt_on_str(g, t, s);
-    sj_tab_on_str_insert(t, s);
+    sj_tab_on_str_insert(g, t, s);
 #endif
     setudataV(L, tv, ud);
     lj_gc_anybarriert(L, t);
@@ -3842,12 +3845,7 @@ LUA_API int starvejit_tab_setstr_udata_norehash(lua_State *L, void *tab_ptr,
   sj_tab_check_mt2_write(g, t);
 #if LJ_GC64
   sj_tab_ever_mt_on_str(g, t, s);
-  {
-    GCtab *tmt = tabref(t->metatable);
-    if (tmt && (tmt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
-               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
-      s->hashalg |= (uint8_t)SJ_STR_IN_OOP_INST;
-  }
+  sj_tab_on_str_insert(g, t, s);
 #endif
   setstrV(L, &n->key, s);
   setudataV(L, &n->val, ud);
@@ -3928,7 +3926,7 @@ LUA_API int starvejit_tab_setstr_udata_nothrow(lua_State *L, void *tab_ptr,
       sj_check_invalidate_prop_env(g, t, s);
       sj_tab_check_mt2_write(g, t);
       sj_tab_ever_mt_on_str(g, t, s);
-      sj_tab_on_str_insert(t, s);
+      sj_tab_on_str_insert(g, t, s);
       setudataV(L, &tvref(t->array)[next->nkeys - 1u], ud);
       lj_gc_anybarriert(L, t);
       return 1;

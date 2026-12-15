@@ -588,6 +588,11 @@ typedef struct jit_State {
   int32_t retdepth;	/* Return frame depth (count of RETF). */
 #ifdef STARVEJIT
 #define SJ_ESC_TRACK_MAX	64
+/* High-bit metadata packed in Direct-Bridge IR_CALLXS op2 IR_CARG (disjoint from CTypeID < 65536). */
+#define SJ_CALLXS_SENTINEL	0x80000000u
+#define SJ_CALLXS_MUT_LUA	0x00010000u  /* May mutate Lua tables / Lua state. */
+#define SJ_CALLXS_MUT_XMEM	0x00020000u  /* May mutate arbitrary C memory / ud this. */
+#define SJ_CALLXS_MUT_OUT3	0x00040000u  /* Writes g->sj_ccall_raw[0..2] via OUT3_PTR. */
   uint8_t sj_tc_rec_slot[8]; /* Active tail-call baseslots during recording. */
   uint8_t sj_tc_rec_cnt[8];  /* Active tail-call counts during recording. */
   uint8_t sj_tc_rec_len;     /* Number of active tail-call entries. */
@@ -598,6 +603,8 @@ typedef struct jit_State {
   uint8_t sj_exit_pic_is_lua;/* 1 if sj_exit_pic_key is proto_bc(pt), 0 if GCfunc*. */
   IRRef sj_last_ccall_ref;   /* Most recent IR_CALLS(sj_jit_ccall), or 0. */
   IRRef sj_last_callxs_mut_ref; /* Most recent Lua/table-mutating IR_CALLXS, or 0. */
+  IRRef sj_last_callxs_xmem_ref; /* Most recent C-memory-mutating IR_CALLXS, or 0. */
+  IRRef sj_last_callxs_out3_ref; /* Most recent OUT3_PTR IR_CALLXS (writes sj_ccall_raw), or 0. */
   IRRef sj_last_uv_barrier_ref; /* Most recent IR_CALLS(sj_jit_ccall|closeuv), or 0. */
   IRRef sj_last_closeuv_ref; /* Most recent IR_CALLS(lj_func_closeuv), or 0. */
   IRRef sj_last_tab_mut_ref; /* Most recent IR_CALLS(clear|reasize|shift|ccall), or 0. */

@@ -193,7 +193,9 @@ IRFPMDEF(FPMENUM)
 #if defined(STARVEJIT) && LJ_GC64
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, sj_str_bloom)
 #define SJ_IRFL_TAB_SJFLAGS_OFS	offsetof(GCtab, sj_fb_voted)
-#define SJ_IRFL_TAB_FBSLOT_OFS	offsetof(GCtab, sj_fb_slot)
+/* High byte of uint16_t sj_fb_slot (holds SJ_TAB_UNMARKED_OOP >> 8 == 0x40),
+** allowing U8 FLOAD + BAND(0x40) + EQ(0) to fuse into `test byte [tab+ofs], 0x40`. */
+#define SJ_IRFL_TAB_FBSLOT_OFS	(offsetof(GCtab, sj_fb_slot) + (LJ_LE ? 1 : 0))
 #define SJ_IRFL_TAB_FREETOP_OFS	offsetof(GCtab, sj_freetop_ofs)
 #else
 #define SJ_IRFL_TAB_BLOOM_OFS	offsetof(GCtab, hmask)

@@ -1798,7 +1798,12 @@ nocheck:
     ix->mtv = mt;
 #ifdef STARVEJIT
     if (mm == MM_index && mo && tvistab(mo) && tabV(mo) == mt &&
-	!tref_isk(mix.tab)) {
+	!tref_isk(mix.tab)
+#if LJ_GC64
+	&& (mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
+	   (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)
+#endif
+       ) {
       TRef nomm = emitir(IRT(IR_FLOAD, IRT_U8), mix.tab, IRFL_TAB_NOMM);
       if (!tref_isk(nomm) || (IR(tref_ref(nomm))->i & SJ_TAB_SELFIDX_BIT)) {
 	mt->nomm |= SJ_TAB_SELFIDX_BIT;
@@ -1806,6 +1811,9 @@ nocheck:
 	  TRef bit = emitir(IRTI(IR_BAND), nomm, lj_ir_kint(J, SJ_TAB_SELFIDX_BIT));
 	  emitir(IRTGI(IR_NE), bit, lj_ir_kint(J, 0));
 	}
+#if LJ_GC64
+	ix->sj_mm_selfidx_guarded = 1;
+#endif
 	ix->mobj = mix.tab;
 	return 1;
       }
@@ -2879,14 +2887,19 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 
 #if defined(STARVEJIT) && LJ_GC64
 retry_table_idx:
-  /* R28A-P2A: OOP instance own-table bypass (SJ_STR_IN_OOP_INST in GCstr.hashalg bit 6):
-  ** On hop 0 (idxchain == LJ_MAX_IDXCHAIN), if t has a metatable with EVER_MT|OOP_MT
-  ** (self-indexing or prop-proxy class), !sj_oop_inst_disabled, and
-  ** (ks->hashalg & SJ_STR_IN_OOP_INST) == 0, then ks has NEVER been inserted as an
-  ** own-key on ANY OOP instance table! Skip own-table HREF(t, ks)+HLOAD completely! */
+  /* Slim OOP instance own-table bypass (SJ_STR_IN_OOP_INST + SJ_STR_OOP_GUARDED):
+  ** On hop 0 (idxchain == LJ_MAX_IDXCHAIN), if t has a metatable with EVER_MT|OOP_MT,
+  ** !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP), and (ks->hashalg & SJ_STR_IN_OOP_INST) == 0,
+  ** skip own-table HREF(t, ks)+HLOAD completely!
+  ** - Dead tombstone tables retain SJ_TAB_UNMARKED_OOP=1 (0 global disable check).
+  ** - U8 IRFL_TAB_FBSLOT + BAND(0x40) + EQ(0) fuses into 1 `test byte [tab+13], 0x40`.
+  ** - Constant keys latch SJ_STR_OOP_GUARDED behind ONE trace-wide LICM-hoisted
+  **   XLOAD(&g->sj_oop_key_gen) == gen guard (0 IR on 2nd..Nth lookup in trace!).
+  ** - Self-indexing MTs (SJ_TAB_SELFIDX_BIT, Invariant I2) and constant MTs
+  **   elide IRFL_TAB_SJFLAGS + BAND + EQ completely!
+  */
   if (ix->val == 0 && ix->idxchain == LJ_MAX_IDXCHAIN &&
-      tref_istab(ix->tab) && tref_isstr(ix->key) &&
-      !J2G(J)->sj_oop_inst_disabled) {
+      tref_istab(ix->tab) && tref_isstr(ix->key)) {
     GCtab *t = tabV(&ix->tabv);
     GCtab *mt = tabref(t->metatable);
     GCstr *ks = strV(&ix->keyv);
@@ -2894,27 +2907,35 @@ retry_table_idx:
               (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT) &&
         !(t->sj_fb_slot & SJ_TAB_UNMARKED_OOP) &&
         (ks->hashalg & SJ_STR_IN_OOP_INST) == 0) {
-      TRef dis = emitir(IRT(IR_XLOAD, IRT_U8),
-                        lj_ir_kptr(J, &J2G(J)->sj_oop_inst_disabled), 0);
-      TRef tfbs = emitir(IRT(IR_FLOAD, IRT_U16), ix->tab, IRFL_TAB_FBSLOT);
+      TRef tfbs = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_FBSLOT);
       TRef ubit = emitir(IRTI(IR_BAND), tfbs,
-                         lj_ir_kint(J, (int32_t)SJ_TAB_UNMARKED_OOP));
-      TRef mt_tr = emitir(IRT(IR_FLOAD, IRT_TAB), ix->tab, IRFL_TAB_META);
-      TRef mfl, mbit, ha, hbit;
+                         lj_ir_kint(J, (int32_t)(SJ_TAB_UNMARKED_OOP >> 8)));
+      int has_mm;
       lj_assertJ(lj_tab_getstr(t, ks) == NULL || tvisnil(lj_tab_getstr(t, ks)),
                  "SJ_STR_IN_OOP_INST false negative on key %s", strdata(ks));
-      emitir(IRTGI(IR_EQ), dis, lj_ir_kint(J, 0));
       emitir(IRTGI(IR_EQ), ubit, lj_ir_kint(J, 0));
-      emitir(IRTG(IR_NE, IRT_TAB), mt_tr, lj_ir_knull(J, IRT_TAB));
-      mfl = emitir(IRT(IR_FLOAD, IRT_U8), mt_tr, IRFL_TAB_SJFLAGS);
-      mbit = emitir(IRTI(IR_BAND), mfl,
-                    lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
-      emitir(IRTGI(IR_EQ), mbit,
-             lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
-      ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
-      hbit = emitir(IRTI(IR_BAND), ha, lj_ir_kint(J, (int32_t)SJ_STR_IN_OOP_INST));
-      emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
-      if (lj_record_mm_lookup(J, ix, MM_index))
+      if (tref_isk(ix->key)) {
+        TRef gen;
+        ks->hashalg |= (uint8_t)SJ_STR_OOP_GUARDED;
+        gen = emitir(IRT(IR_XLOAD, IRT_INT),
+                     lj_ir_kptr(J, &J2G(J)->sj_oop_key_gen), 0);
+        emitir(IRTGI(IR_EQ), gen, lj_ir_kint(J, (int32_t)J2G(J)->sj_oop_key_gen));
+      } else {
+        TRef ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
+        TRef hbit = emitir(IRTI(IR_BAND), ha,
+                           lj_ir_kint(J, (int32_t)SJ_STR_IN_OOP_INST));
+        emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
+      }
+      ix->sj_mm_selfidx_guarded = 0;
+      has_mm = lj_record_mm_lookup(J, ix, MM_index);
+      if (!ix->sj_mm_selfidx_guarded && !tref_isk(ix->mt)) {
+        TRef mfl = emitir(IRT(IR_FLOAD, IRT_U8), ix->mt, IRFL_TAB_SJFLAGS);
+        TRef mbit = emitir(IRTI(IR_BAND), mfl,
+                           lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
+        emitir(IRTGI(IR_EQ), mbit,
+               lj_ir_kint(J, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)));
+      }
+      if (has_mm)
         goto handlemm;
       return TREF_NIL;
     }
@@ -2931,10 +2952,12 @@ retry_table_idx:
     if (!(t->sj_fb_voted & SJ_TAB_EVER_MT))
       sj_tab_mark_ever_mt(J2G(J), t);
     if ((t->sj_fb_voted & SJ_TAB_EVER_MT) && (ks->hashalg & SJ_STR_IN_MT) == 0) {
-      TRef tfl = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_SJFLAGS);
-      TRef tbit = emitir(IRTI(IR_BAND), tfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
       TRef ha, hbit;
-      emitir(IRTGI(IR_NE), tbit, lj_ir_kint(J, 0));
+      if (!tref_isk(ix->tab)) {
+        TRef tfl = emitir(IRT(IR_FLOAD, IRT_U8), ix->tab, IRFL_TAB_SJFLAGS);
+        TRef tbit = emitir(IRTI(IR_BAND), tfl, lj_ir_kint(J, (int32_t)SJ_TAB_EVER_MT));
+        emitir(IRTGI(IR_NE), tbit, lj_ir_kint(J, 0));
+      }
       ha = emitir(IRT(IR_FLOAD, IRT_U8), ix->key, IRFL_STR_HASHALG);
       hbit = emitir(IRTI(IR_BAND), ha, lj_ir_kint(J, (int32_t)SJ_STR_IN_MT));
       emitir(IRTGI(IR_EQ), hbit, lj_ir_kint(J, 0));
@@ -3137,7 +3160,7 @@ retry_table_idx:
       IRRef tref = tref_ref(ix->tab);
       if (IR(tref)->o == IR_TNEW &&
           J->chain[IR_ASTORE] < tref && J->chain[IR_HSTORE] < tref &&
-          J->chain[IR_CALLS] < tref && J->chain[IR_CALLXS] < tref) {
+          J->chain[IR_CALLS] < tref && J->sj_last_callxs_mut_ref < tref) {
         return 0;
       }
     }
@@ -4547,11 +4570,13 @@ void lj_record_ins(jit_State *J)
   case BC_CALL:
 #ifdef STARVEJIT
     /* Soft-cut long side traces cleanly at call boundary instead of hitting TRACEOV.
-    ** Decoupled from sj_mjit_enabled so warm steady-state side traces get the full
-    ** 1500-IR budget and avoid dropping back to MJIT/Interpreter via LJ_TRLINK_INTERP.
+    ** When Tier-1.5 is enabled, cut at 700/1100 IR so hot Spawn/AddComponent/Replica
+    ** side traces finish natively in Tier-2 while still bounding MCode footprint.
     */
     if (J->parent != 0 && op == BC_CALL) {
-      IRRef cut_lim = (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
+      IRRef cut_lim = J2G(J)->sj_mjit_enabled
+        ? (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1100)
+        : (IRRef)(J->retdepth > 0 && J->framedepth == 0 ? 700 : 1500);
       if (J->cur.nins >= REF_FIRST + cut_lim) {
         lj_record_stop(J, LJ_TRLINK_INTERP, 0);
         return;
@@ -4948,6 +4973,8 @@ void lj_record_setup(jit_State *J)
   J->sj_ret_pt = NULL;
   J->sj_last_ccall_ref = 0;
   J->sj_last_callxs_mut_ref = 0;
+  J->sj_last_callxs_xmem_ref = 0;
+  J->sj_last_callxs_out3_ref = 0;
   J->sj_last_uv_barrier_ref = 0;
   J->sj_last_closeuv_ref = 0;
   J->sj_last_tab_mut_ref = 0;

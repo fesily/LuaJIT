@@ -24,6 +24,9 @@ typedef struct RecordIndex {
   TRef mt;		/* Metatable reference. */
   TRef mobj;		/* Metamethod object reference. */
   int idxchain;		/* Index indirections left or 0 for raw lookup. */
+#if defined(STARVEJIT) && LJ_GC64
+  uint8_t sj_mm_selfidx_guarded; /* 1 if lj_record_mm_lookup guarded SJ_TAB_SELFIDX_BIT. */
+#endif
 } RecordIndex;
 
 LJ_FUNC int lj_record_objcmp(jit_State *J, TRef a, TRef b,

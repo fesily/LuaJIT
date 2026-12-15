@@ -1217,6 +1217,33 @@ static IRRef reassoc_xref(jit_State *J, IRIns *ir)
   return 0;  /* Failure. */
 }
 
+#ifdef STARVEJIT
+/* Compute precise IR_CALLXS C-memory barrier for XLOAD/XSTORE at address xr.
+** Pure read-only Direct-Bridge calls (SJ_DCALL_PURE_READ) do NOT clobber
+** arbitrary C memory, VM global epochs, or userdata proxy this-pointers;
+** OUT3_PTR calls only clobber g->sj_ccall_raw[0..SJ_CCALL_MAXARGS-1].
+*/
+static LJ_AINLINE IRRef sj_callxs_xmem_lim(jit_State *J, const IRIns *xr, IRRef lim)
+{
+  if (J->sj_last_callxs_xmem_ref > lim)
+    lim = J->sj_last_callxs_xmem_ref;
+  if (J->sj_last_callxs_out3_ref > lim) {
+    if (xr->o == IR_KPTR || xr->o == IR_KKPTR) {
+      global_State *g = J2G(J);
+      uintptr_t p = (uintptr_t)ir_kptr(xr);
+      if (p >= (uintptr_t)&g->sj_ccall_raw[0] &&
+          p < (uintptr_t)&g->sj_ccall_raw[SJ_CCALL_MAXARGS])
+        lim = J->sj_last_callxs_out3_ref;
+    } else if (xr->o == IR_ADD && irt_type(IR(xr->op1)->t) == IRT_UDATA) {
+      /* GCudata payload pointer is disjoint from global_State::sj_ccall_raw. */
+    } else {
+      lim = J->sj_last_callxs_out3_ref;
+    }
+  }
+  return lim;
+}
+#endif
+
 /* XLOAD forwarding. */
 TRef LJ_FASTCALL lj_opt_fwd_xload(jit_State *J)
 {
@@ -1233,10 +1260,35 @@ TRef LJ_FASTCALL lj_opt_fwd_xload(jit_State *J)
   /* Search for conflicting stores. */
   ref = J->chain[IR_XSTORE];
 retry:
+#ifdef STARVEJIT
+  lim = sj_callxs_xmem_lim(J, xr, lim);
+#else
   if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
+#endif
   if (J->chain[IR_XBAR] > lim) lim = J->chain[IR_XBAR];
 #ifdef STARVEJIT
   lim = sj_last_ccall(J, lim);
+#if LJ_GC64
+  /* Any IR_CALLS (e.g. sj_tab_mark_oop_inst_jit) or guarded/dynamic string-key
+  ** IR_NEWREF may bump g->sj_oop_key_gen mid-trace! */
+  if ((xr->o == IR_KPTR || xr->o == IR_KKPTR) &&
+      ir_kptr(xr) == (void *)&J2G(J)->sj_oop_key_gen) {
+    if (J->chain[IR_CALLS] > lim) lim = J->chain[IR_CALLS];
+    if (J->chain[IR_NEWREF] > lim) {
+      IRRef nref = J->chain[IR_NEWREF];
+      while (nref > lim) {
+        IRIns *nr = IR(nref);
+        if (irt_isstr(IR(nr->op2)->t) &&
+            (!irref_isk(nr->op2) ||
+             (ir_kstr(IR(nr->op2))->hashalg & SJ_STR_OOP_GUARDED))) {
+          lim = nref;
+          break;
+        }
+        nref = nr->prev;
+      }
+    }
+  }
+#endif
 #endif
   while (ref > lim) {
     IRIns *store = IR(ref);
@@ -1297,7 +1349,11 @@ TRef LJ_FASTCALL lj_opt_dse_xstore(jit_State *J)
   IRRef val = fins->op2;  /* Stored value reference. */
   IRRef1 *refp = &J->chain[IR_XSTORE];
   IRRef ref = *refp;
+#ifdef STARVEJIT
+  lim = sj_callxs_xmem_lim(J, xr, lim);
+#else
   if (J->chain[IR_CALLXS] > lim) lim = J->chain[IR_CALLXS];
+#endif
   if (J->chain[IR_XBAR] > lim) lim = J->chain[IR_XBAR];
   if (J->chain[IR_XSNEW] > lim) lim = J->chain[IR_XSNEW];
 #ifdef STARVEJIT

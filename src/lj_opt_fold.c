@@ -2382,7 +2382,7 @@ LJFOLD(FLOAD TNEW IRFL_TAB_FBSLOT)
 LJFOLDF(fload_tab_tnew_bloom)
 {
   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
-      J->chain[IR_CALLXS] <= fins->op1 &&
+      J->sj_last_callxs_mut_ref <= fins->op1 &&
       lj_opt_fwd_tptr(J, fins->op1))
     return INTFOLD(0);
   return NEXTFOLD;
@@ -2672,7 +2672,11 @@ LJFOLD(TBAR TDUP any)
 LJFOLDF(barrier_tnew_tdup)
 {
   /* New tables are always white and never need a barrier. */
-  if (fins->op1 < J->chain[IR_LOOP])  /* Except across a GC step. */
+  if (fins->op1 < J->chain[IR_LOOP]
+#ifdef STARVEJIT
+      || J->chain[IR_CALLS] >= fins->op1 || J->chain[IR_CALLXS] >= fins->op1
+#endif
+     )  /* Except across a GC step or potentially-GCing call. */
     return NEXTFOLD;
   return DROPFOLD;
 }

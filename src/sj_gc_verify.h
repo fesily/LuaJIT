@@ -206,6 +206,12 @@ static void sj_gcv_check_trace(global_State *g, int mode, GCtrace *T,
       sj_gcv_check_edge(g, mode, T, to->gch.gct, to->gch.marked,
                         "trace.startpt", gcref(T->startpt));
     }
+#ifdef STARVEJIT
+    if (gcref(T->sj_pic_anchor)) {
+      sj_gcv_check_edge(g, mode, T, to->gch.gct, to->gch.marked,
+                        "trace.sj_pic_anchor", gcref(T->sj_pic_anchor));
+    }
+#endif
   }
   if (T->link) {
     GCtrace *lt = (T->link < J->sizetrace) ? traceref(J, T->link) : NULL;
@@ -442,7 +448,8 @@ static void sj_gc_verify_graph(global_State *g, int mode)
   g_sj_gcv_stats.checks++;
   strict_all_nonwhite = (mode == SJ_GCV_POST_ATOMIC || mode == SJ_GCV_POST_MINOR);
   check_black = strict_all_nonwhite ||
-                (g->gc.state == GCSpropagate || g->gc.state == GCSseparate ||
+                (g->gc.state == GCSpropagate || g->gc.state == GCStrmark ||
+                 g->gc.state == GCSseparate ||
                  (g->gc.state == GCSpause && (g->gc.genflags & LJ_GC_GEN_ACTIVE)));
 
   /* 1. Verify global roots at atomic/minor safepoints. */

@@ -184,7 +184,8 @@ static int noconflict(ASMState *as, IRRef ref, IROp conflict, int check)
     if (ir[i].o == conflict)
       return 0;  /* Conflict found. */
 #ifdef STARVEJIT
-    else if (conflict == IR_XSTORE && (ir[i].o == IR_CALLXS || ir[i].o == IR_CALLS))
+    else if (conflict == IR_XSTORE &&
+             (ir[i].o == IR_CALLXS || ir[i].o == IR_CALLS || ir[i].o == IR_NEWREF))
       return 0;
 #endif
     else if ((check & 1) && (ir[i].o == IR_NEWREF || ir[i].o == IR_CALLS))
@@ -3147,10 +3148,34 @@ static void asm_comp(ASMState *as, IRIns *ir)
 	  left = asm_fuseloadm(as, lref,
 			       irt_isu8(ir->t) ? RSET_GPR8 : RSET_GPR, r64);
 	}
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+	int dropped_test = 0;
+	if (usetest && left != RID_MRM && !irt_isu8(ir->t) &&
+	    as->sj_test_mcp == as->mcp &&
+	    as->sj_test_ref == (IRRef1)lref &&
+	    as->sj_test_reg == (uint8_t)left &&
+	    as->sj_test_r64 == (uint8_t)r64 &&
+	    as->mcp != as->invmcp) {
+	  /* Adjacent zero-compares on the same register (e.g. Direct-Bridge
+	  ** IR_GE(res, 0) + IR_NE/EQ(res, 0)): Jcc preserves EFLAGS, so drop
+	  ** the redundant second `test r, r` while preserving both snapshots! */
+	  uint16_t old_ofs = (uint16_t)(as->mctoporig - as->mcp);
+	  SnapNo s;
+	  as->mcp += as->sj_test_len;
+	  for (s = as->snapno; s < as->T->nsnap - 1 &&
+	       as->T->snap[s].mcofs == old_ofs; s++)
+	    as->T->snap[s].mcofs = (uint16_t)(old_ofs - as->sj_test_len);
+	  as->sj_test_mcp = NULL;
+	  dropped_test = 1;
+	}
+#endif
 	asm_guardcc(as, cc);
 	if (usetest && left != RID_MRM) {
 	  /* Use test r,r instead of cmp r,0. */
 	  x86Op xo = XO_TEST;
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+	  MCode *mcp_before_test = as->mcp;
+#endif
 	  if (irt_isu8(ir->t)) {
 	    lj_assertA(ir->o == IR_EQ || ir->o == IR_NE, "bad usage");
 	    xo = XO_TESTb;
@@ -3165,8 +3190,20 @@ static void asm_comp(ASMState *as, IRIns *ir)
 	    }
 	  }
 	  emit_rr(as, xo, r64 + left, left);
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+	  if (!irt_isu8(ir->t)) {
+	    as->sj_test_mcp = as->mcp;
+	    as->sj_test_len = (uint8_t)(mcp_before_test - as->mcp);
+	    as->sj_test_ref = (IRRef1)lref;
+	    as->sj_test_reg = (uint8_t)left;
+	    as->sj_test_r64 = (uint8_t)r64;
+	  }
+	  if (!dropped_test && irl+1 == ir)  /* Referencing previous ins? */
+	    as->flagmcp = as->mcp;  /* Set flag to drop test r,r if possible. */
+#else
 	  if (irl+1 == ir)  /* Referencing previous ins? */
 	    as->flagmcp = as->mcp;  /* Set flag to drop test r,r if possible. */
+#endif
 	} else {
 	  emit_gmrmi(as, XG_ARITHi(XOg_CMP), r64 + left, imm);
 	}

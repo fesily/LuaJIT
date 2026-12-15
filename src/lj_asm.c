@@ -99,6 +99,13 @@ typedef struct ASMState {
   MCode *sj_cold_base;	/* Start of trace cold-stub section [base..mctoporig). */
   MCode *sj_cold_cur;	/* Current write cursor inside cold-stub section. */
 #endif
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+  MCode *sj_test_mcp;	/* Start of pending `test r,r` eligible for flag reuse. */
+  IRRef1 sj_test_ref;	/* IRRef tested by pending `test r,r`. */
+  uint8_t sj_test_len;	/* Encoded length (2 or 3 bytes) of pending `test r,r`. */
+  uint8_t sj_test_reg;	/* GPR tested by pending `test r,r`. */
+  uint8_t sj_test_r64;	/* REX_64 flag of pending `test r,r`. */
+#endif
 #if LJ_TARGET_PPC || LJ_TARGET_ARM64
   MCode *mcexit;	/* Pointer to exit stubs. */
 #endif
@@ -1497,18 +1504,26 @@ static uint32_t asm_callx_flags(ASMState *as, IRIns *ir)
     nargs++;
     while (ira->o == IR_CARG) { nargs++; ira = IR(ira->op1); }
   }
-#if LJ_HASFFI
+#if LJ_HASFFI || defined(STARVEJIT)
   if (IR(ir->op2)->o == IR_CARG) {  /* Copy calling convention info. */
-    CTypeID id = (CTypeID)IR(IR(ir->op2)->op2)->i;
-    CType *ct = ctype_get(ctype_ctsG(J2G(as->J)), id);
-    nargs |= ((ct->info & CTF_VARARG) ? CCI_VARARG : 0);
-#if LJ_TARGET_X86
-    nargs |= (ctype_cconv(ct->info) << CCI_CC_SHIFT);
+    uint32_t raw = (uint32_t)IR(IR(ir->op2)->op2)->i;
+#ifdef STARVEJIT
+    if ((raw & SJ_CALLXS_SENTINEL)) {
+      nargs |= (raw & CCI_NOFPRCLOBBER);
+    } else
 #endif
-  }
-#elif defined(STARVEJIT)
-  if (IR(ir->op2)->o == IR_CARG) {
-    nargs |= ((uint32_t)IR(IR(ir->op2)->op2)->i & CCI_NOFPRCLOBBER);
+    {
+#if LJ_HASFFI
+      CTypeID id = (CTypeID)raw;
+      CType *ct = ctype_get(ctype_ctsG(J2G(as->J)), id);
+      nargs |= ((ct->info & CTF_VARARG) ? CCI_VARARG : 0);
+#if LJ_TARGET_X86
+      nargs |= (ctype_cconv(ct->info) << CCI_CC_SHIFT);
+#endif
+#else
+      nargs |= (raw & CCI_NOFPRCLOBBER);
+#endif
+    }
   }
 #endif
   return (nargs | (ir->t.irt << CCI_OTSHIFT));
@@ -1809,6 +1824,9 @@ static void asm_loop(ASMState *as)
     asm_gc_check(as);
   /* LOOP marks the transition from the variant to the invariant part. */
   as->flagmcp = as->invmcp = NULL;
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+  as->sj_test_mcp = NULL;
+#endif
   as->sectref = 0;
   if (!neverfuse(as)) as->fuseref = 0;
   asm_phi_shuffle(as);
@@ -2859,6 +2877,9 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
     asm_tail_prep(as, T->link);
     as->mcloop = NULL;
     as->flagmcp = NULL;
+#if defined(STARVEJIT) && LJ_TARGET_X86ORX64
+    as->sj_test_mcp = NULL;
+#endif
     as->topslot = 0;
     as->gcsteps = 0;
     as->sectref = as->loopref;

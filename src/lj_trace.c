@@ -301,6 +301,9 @@ static void trace_flushroot(jit_State *J, GCtrace *T)
   GCproto *pt = &gcref(T->startpt)->pt;
   lj_assertJ(T->root == 0, "not a root trace");
   lj_assertJ(pt != NULL, "trace has no prototype");
+#ifdef STARVEJIT
+  J2G(J)->gcgen.trmark_had_flush = 1;
+#endif
   /* Unlink root trace from chain anchored in prototype. */
   if (pt->trace == T->traceno) {  /* Trace is first in chain. Easy. */
     pt->trace = T->nextroot;
@@ -905,6 +908,11 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
 #endif
         T->traceno = T->link = 0;  /* Blacklist link for cont_stitch & stop GC walk. */
         T->nextroot = T->nextside = 0;
+#ifdef STARVEJIT
+        if ((J2G(J)->gc.state == GCStrmark || J2G(J)->gc.state == GCSatomic) &&
+            isblack(obj2gco(T)))
+          makewhite(J2G(J), obj2gco(T));
+#endif
         setgcrefnull(J->trace[i]);
         if (i < J->freetrace)
           J->freetrace = i;
@@ -1041,6 +1049,8 @@ static int sj_trace_has_dead_ref(const GCtrace *T)
   IRRef ref;
   if (!gcref(T->startpt) || iswhite(gcref(T->startpt)))
     return 1;
+  if (sj_obj_is_dead_ref(gcref(T->sj_pic_anchor)))
+    return 1;
   for (ref = T->nk; ref < REF_TRUE; ref++) {
     const IRIns *ir = &T->ir[ref];
     if (ir->o == IR_KGC) {
@@ -1112,6 +1122,68 @@ static uint32_t sj_pic_prune_active(SJPIC *pic, jit_State *J,
     }
   }
   return removed;
+}
+
+/* Check whether a trace is cleanly live during incremental GCStrmark (no white
+** GCfunc/GCproto/GCtab/GCudata refs, no dead SJPIC anchors, not detached).
+*/
+int lj_trace_is_clean_live(global_State *g, const GCtrace *T)
+{
+  jit_State *J = G2J(g);
+  const SJPIC *pic;
+  if (!T || T == &J->cur || T->traceno == 0)
+    return 1;
+  if (sj_trace_has_dead_ref(T))
+    return 0;
+  for (pic = T->sj_pic; pic; pic = pic->next) {
+    if (pic->stub == NULL) {
+      TraceNo cno = pic->first_tr;
+      if (sj_obj_is_dead_ref(gcref(pic->first_anchor)) ||
+          cno == 0 || cno >= J->sizetrace || !traceref(J, cno))
+        return 0;
+    } else {
+      if (sj_obj_is_dead_ref(gcref(pic->first_anchor)))
+        return 0;
+      if (pic->entries && pic->anchors && pic->entry_tr && pic->bits) {
+        uint32_t j, sz = 1u << pic->bits;
+        for (j = 0; j < sz; j++) {
+          if (pic->entries[j].key != 0) {
+            TraceNo cno = pic->entry_tr[j];
+            if (sj_obj_is_dead_ref(gcref(pic->anchors[j])) ||
+                cno == 0 || cno >= J->sizetrace || !traceref(J, cno))
+              return 0;
+          }
+        }
+      }
+    }
+  }
+  if (T->root == 0) {
+    BCOp op = bc_op(T->startins);
+    if (op == BC_FORL || op == BC_LOOP || op == BC_ITERL ||
+        op == BC_FUNCF || op == BC_ITERN || bc_isret(op)) {
+      GCproto *pt;
+      TraceNo r;
+      int hops = 64;
+      if (!gcref(T->startpt))
+        return 0;
+      pt = &gcref(T->startpt)->pt;
+      r = pt->trace;
+      while (r && r < J->sizetrace && --hops >= 0) {
+        GCtrace *R;
+        if (r == T->traceno)
+          return 1;
+        R = traceref(J, r);
+        if (!R || R == &J->cur) break;
+        r = R->nextroot;
+      }
+      return 0;
+    }
+  } else {
+    GCtrace *R = (T->root < J->sizetrace) ? traceref(J, T->root) : NULL;
+    if (!R || R == &J->cur)
+      return 0;
+  }
+  return 1;
 }
 
 /* Surgically evict traces pinning dead (white) closures, prototypes, tables,
@@ -1485,6 +1557,8 @@ void lj_trace_gc_evict_dead(global_State *g)
         }
         T->traceno = T->link = 0;
         T->nextroot = T->nextside = 0;
+        if (isblack(obj2gco(T)))
+          makewhite(g, obj2gco(T));
         setgcrefnull(J->trace[i]);
         if (i < J->freetrace)
           J->freetrace = i;
@@ -1560,6 +1634,11 @@ int lj_trace_flushall(lua_State *L)
       T->sj_mcode_kbot_sz = 0;
 #endif
       T->traceno = T->link = 0;  /* Blacklist the link for cont_stitch. */
+#ifdef STARVEJIT
+      if ((J2G(J)->gc.state == GCStrmark || J2G(J)->gc.state == GCSatomic) &&
+          isblack(obj2gco(T)))
+        makewhite(J2G(J), obj2gco(T));
+#endif
       setgcrefnull(J->trace[i]);
     }
   }
@@ -2703,8 +2782,7 @@ static LJ_AINLINE int sj_jit_frame_budget_exceeded(const jit_State *J)
 void lj_trace_ins(jit_State *J, const BCIns *pc)
 {
 #ifdef STARVEJIT
-  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 &&
-                    (J->sj_frame_budget_ns > 0 || J2G(J)->sj_mjit_enabled))
+  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 && J->sj_frame_budget_ns > 0)
                      ? sj_prof_wall_ns() : 0ULL;
 #endif
   /* Note: J->L must already be set. pc is the true bytecode PC here. */
@@ -2878,16 +2956,13 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
         }
       }
 #endif
-      /* Decouple warm steady-state side_lim from sj_mjit_enabled (keep full
-      ** maxside=640 for update.lua / locomotor.lua). Only defer deep non-PIC
-      ** side-trace fanout temporarily during a heavy cold-burst tick (> 2 ms
-      ** JIT compile time already spent in this frame), preserving pre-increment
-      ** snap->count so exits compile cleanly on subsequent ticks. */
-      if (!is_pic_exit && J2G(J)->sj_mjit_enabled &&
-          J->sj_frame_start_ns != 0 && J->sj_frame_compile_ns >= 2000000ULL &&
-          root && root->nchild >= 60) {
-        snap->count--;
-        return;
+      /* When Tier-1.5 Method JIT is enabled, throttle deep non-PIC side-trace
+      ** fanout: cap at 200 side traces/root and require 2x hotexit (48) once a
+      ** root already has >= 60 side traces, preventing cold Run-3 compile storms. */
+      if (!is_pic_exit && J2G(J)->sj_mjit_enabled) {
+        if (side_lim > 200) side_lim = 200;
+        if (root && root->nchild >= 60 && snap->count < 48)
+          return;
       }
       if (root && (int32_t)root->nchild >= side_lim) {
         curSnap->count = SNAPCOUNT_DONE;

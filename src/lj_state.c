@@ -399,6 +399,15 @@ static void close_state(lua_State *L)
   lj_assertG(g->gc.total == sizeof(GG_State),
 	     "memory leak of %lld bytes",
 	     (long long)(g->gc.total - sizeof(GG_State)));
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (g->gcgen.trmark_suspect) {
+    g->allocf(g->allocd, g->gcgen.trmark_suspect,
+              (size_t)g->gcgen.trmark_capsuspect * sizeof(uint16_t), 0);
+    g->gcgen.trmark_suspect = NULL;
+    g->gcgen.trmark_nsuspect = 0;
+    g->gcgen.trmark_capsuspect = 0;
+  }
+#endif
 #if defined(STARVEJIT) && LJ_GC64
   if (g->sj_tpl_pool) {
     uint32_t i;

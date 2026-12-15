@@ -10,7 +10,11 @@
 
 /* Garbage collector states. Order matters. */
 enum {
-  GCSpause, GCSpropagate, GCSatomic, GCSseparate, GCSatomic2,
+  GCSpause, GCSpropagate,
+#if defined(STARVEJIT) && LJ_HASJIT
+  GCStrmark,
+#endif
+  GCSatomic, GCSseparate, GCSatomic2,
   GCSsweepstring, GCSsweep, GCSfinalize
 };
 

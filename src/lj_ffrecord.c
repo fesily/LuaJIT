@@ -1210,38 +1210,38 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
             (de->ret_kind == SJ_DRET_UDATA ? IRT_UDATA :
             (de->ret_kind == SJ_DRET_TAB ? IRT_TAB : IRT_INT));
 
-#if !LJ_HASFFI
-  if ((de->flags & SJ_DCALL_NOFPRCLOBBER) &&
-      ret_irt != IRT_NUM && ret_irt != IRT_FLOAT) {
-    int gpr_only = 1;
-    for (i = 0; i < de->nnative_args; i++) {
-      IRType at = tref_type(nargs_tr[i]);
-      if (at == IRT_NUM || at == IRT_FLOAT) {
-        gpr_only = 0;
-        break;
-      }
-    }
-    if (gpr_only)
-      fn_tr = emitir(IRT(IR_CARG, IRT_NIL), fn_tr,
-                     lj_ir_kint(J, CCI_NOFPRCLOBBER));
-  }
-#endif
-
-  res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
   {
+    uint32_t xs_meta = SJ_CALLXS_SENTINEL;
     int mutates_lua = ((de->ret_kind == SJ_DRET_UDATA ||
                         de->ret_kind == SJ_DRET_TAB) &&
                        !(de->flags & SJ_DCALL_NO_TAB_MUT));
-    for (i = 0; !mutates_lua && i < de->nnative_args; i++) {
+    int mutates_out3 = 0;
+    int gpr_only = (ret_irt != IRT_NUM && ret_irt != IRT_FLOAT);
+    for (i = 0; i < de->nnative_args; i++) {
       uint8_t ak = de->arg_kinds[i];
+      IRType at = tref_type(nargs_tr[i]);
+      if (at == IRT_NUM || at == IRT_FLOAT)
+        gpr_only = 0;
+      if (ak == SJ_DARG_OUT3_PTR)
+        mutates_out3 = 1;
       if (ak == SJ_DARG_TAB_PTR ||
           ((ak == SJ_DARG_OPT_TAB_PTR || ak == SJ_DARG_LUA_STATE) &&
            !(de->flags & SJ_DCALL_NO_TAB_MUT)))
         mutates_lua = 1;
     }
+    if ((de->flags & SJ_DCALL_NOFPRCLOBBER) && gpr_only)
+      xs_meta |= CCI_NOFPRCLOBBER;
     if (mutates_lua)
-      J->sj_last_callxs_mut_ref = tref_ref(res);
+      xs_meta |= SJ_CALLXS_MUT_LUA | SJ_CALLXS_MUT_XMEM;
+    else if (!(de->flags & SJ_DCALL_PURE_READ))
+      xs_meta |= SJ_CALLXS_MUT_XMEM;
+    if (mutates_out3)
+      xs_meta |= SJ_CALLXS_MUT_OUT3;
+    fn_tr = emitir(IRT(IR_CARG, IRT_NIL), fn_tr,
+                   lj_ir_kint(J, (int32_t)xs_meta));
   }
+
+  res = emitir(IRT(IR_CALLXS, ret_irt), args_tr, fn_tr);
 
   /* 4. Pre-pop fallibility guard (< 0 or NULL deopts cleanly to BC_FUNCC, zero double-exec). */
   if (de->ret_kind == SJ_DRET_UDATA)
@@ -1804,15 +1804,15 @@ static void LJ_FASTCALL recff_setmetatable(jit_State *J, RecordFFData *rd)
         if (tir->o == IR_TNEW &&
             J->chain[IR_HSTORE] <= tref && J->chain[IR_ASTORE] <= tref &&
             J->chain[IR_NEWREF] <= tref && J->chain[IR_CALLS] <= tref &&
-            J->chain[IR_CALLXS] <= tref) {
+            J->sj_last_callxs_mut_ref <= tref) {
           fresh_empty = 1;  /* Pure IR_TNEW table has 0 pre-populated keys. */
         }
       }
       if (!fresh_empty) {
         if (!(tab->sj_fb_slot & SJ_TAB_UNMARKED_OOP)) {
-          TRef fbs = emitir(IRT(IR_FLOAD, IRT_U16), tr, IRFL_TAB_FBSLOT);
+          TRef fbs = emitir(IRT(IR_FLOAD, IRT_U8), tr, IRFL_TAB_FBSLOT);
           TRef ubit = emitir(IRTI(IR_BAND), fbs,
-                             lj_ir_kint(J, (int32_t)SJ_TAB_UNMARKED_OOP));
+                             lj_ir_kint(J, (int32_t)(SJ_TAB_UNMARKED_OOP >> 8)));
           emitir(IRTGI(IR_EQ), ubit, lj_ir_kint(J, 0));
         } else {
           sj_tab_mark_oop_inst(J2G(J), tab, mtab);

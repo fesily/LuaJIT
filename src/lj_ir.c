@@ -149,6 +149,20 @@ TRef LJ_FASTCALL lj_ir_emit(jit_State *J)
       J->sj_last_tab_shift_ref = ref;
       J->sj_last_tab_mut_ref = ref;
     }
+  } else if (LJ_UNLIKELY(op == IR_CALLXS)) {
+    /* Maintain exact CALLXS aliasing barriers across both recording and LOOP unroll. */
+    IRIns *ir2 = IR(fins->op2);
+    if (ir2->o == IR_CARG &&
+        ((uint32_t)IR(ir2->op2)->i & SJ_CALLXS_SENTINEL)) {
+      uint32_t meta = (uint32_t)IR(ir2->op2)->i;
+      if (meta & SJ_CALLXS_MUT_LUA)  J->sj_last_callxs_mut_ref = ref;
+      if (meta & SJ_CALLXS_MUT_XMEM) J->sj_last_callxs_xmem_ref = ref;
+      if (meta & SJ_CALLXS_MUT_OUT3) J->sj_last_callxs_out3_ref = ref;
+    } else {
+      /* FFI IR_CALLXS: conservatively barrier arbitrary C memory. */
+      J->sj_last_callxs_xmem_ref = ref;
+      J->sj_last_callxs_out3_ref = ref;
+    }
   } else if (op == IR_ASTORE || op == IR_HSTORE ||
              op == IR_USTORE || op == IR_FSTORE) {
     IRRef v = fins->op2;
@@ -689,8 +703,33 @@ void lj_ir_rollback(jit_State *J, IRRef ref)
   }
   J->cur.nins = nins;
 #ifdef STARVEJIT
-  if (LJ_UNLIKELY(J->sj_last_callxs_mut_ref >= ref))
-    J->sj_last_callxs_mut_ref = J->chain[IR_CALLXS];
+  if (LJ_UNLIKELY(J->sj_last_callxs_mut_ref >= ref ||
+                  J->sj_last_callxs_xmem_ref >= ref ||
+                  J->sj_last_callxs_out3_ref >= ref)) {
+    IRRef cref;
+    J->sj_last_callxs_mut_ref = 0;
+    J->sj_last_callxs_xmem_ref = 0;
+    J->sj_last_callxs_out3_ref = 0;
+    for (cref = J->chain[IR_CALLXS]; cref; cref = IR(cref)->prev) {
+      IRIns *ir2 = IR(IR(cref)->op2);
+      if (ir2->o == IR_CARG &&
+          ((uint32_t)IR(ir2->op2)->i & SJ_CALLXS_SENTINEL)) {
+        uint32_t meta = (uint32_t)IR(ir2->op2)->i;
+        if ((meta & SJ_CALLXS_MUT_LUA) && !J->sj_last_callxs_mut_ref)
+          J->sj_last_callxs_mut_ref = cref;
+        if ((meta & SJ_CALLXS_MUT_XMEM) && !J->sj_last_callxs_xmem_ref)
+          J->sj_last_callxs_xmem_ref = cref;
+        if ((meta & SJ_CALLXS_MUT_OUT3) && !J->sj_last_callxs_out3_ref)
+          J->sj_last_callxs_out3_ref = cref;
+      } else {
+        if (!J->sj_last_callxs_xmem_ref) J->sj_last_callxs_xmem_ref = cref;
+        if (!J->sj_last_callxs_out3_ref) J->sj_last_callxs_out3_ref = cref;
+      }
+      if (J->sj_last_callxs_mut_ref && J->sj_last_callxs_xmem_ref &&
+          J->sj_last_callxs_out3_ref)
+        break;
+    }
+  }
   if (LJ_UNLIKELY(J->sj_last_ccall_ref >= ref ||
                   J->sj_last_uv_barrier_ref >= ref ||
                   J->sj_last_closeuv_ref >= ref ||

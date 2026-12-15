@@ -391,6 +391,9 @@ static void sj_ir_verify_trace(jit_State *J)
       if (!(ur->t.irt & IRT_GUARD) &&
           ur->op1 >= REF_FIRST && ur->op1 < T->nins &&
           T->ir[ur->op1].o == IR_CALLA &&
+#if defined(STARVEJIT) && LJ_GC64
+          T->ir[ur->op1].op2 == IRCALL_sj_func_newL_imm &&
+#endif
           !(loopref && ur->op1 < loopref && ref >= loopref) &&
           !sj_irv_has_gc_call_between(T, ur->op1, ref)) {
         continue;
@@ -457,6 +460,14 @@ static void sj_ir_verify_trace(jit_State *J)
             sj_irv_fail(T, "SINK_ESCAPE_ADDR_STORE", ref,
                         "non-sunk store writes through address of sunk allocation");
           }
+        }
+        if (ir->r != RID_SINK && ir->o == IR_USTORE &&
+            ir->op1 >= REF_FIRST && ir->op1 < T->nins &&
+            T->ir[ir->op1].o == IR_UREFC &&
+            T->ir[ir->op1].op1 >= REF_BASE && T->ir[ir->op1].op1 < T->nins &&
+            is_sunk[T->ir[ir->op1].op1 - REF_BIAS]) {
+          sj_irv_fail(T, "SINK_ESCAPE_USTORE", ref,
+                      "non-sunk IR_USTORE writes through IR_UREFC of sunk closure");
         }
         if (!op1_sunk && !op2_sunk) continue;
 

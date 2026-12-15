@@ -55,6 +55,9 @@
 #define GCSWEEPMAX	40
 #define GCSWEEPCOST	10
 #define GCFINALIZECOST	100
+#if defined(STARVEJIT) && LJ_HASJIT
+#define GCTRMARKMAX	64u
+#endif
 #define GC_MINOR_MIN		(128u * 1024u)
 #define GC_MINOR_MAX		(8u * 1024u * 1024u)
 #define GC_MINOR_BACKOFF_MAX	(16u * 1024u * 1024u)
@@ -201,6 +204,9 @@ static void gc_mark_start(global_State *g)
   gc_mark_gcroot(g);
 #if defined(STARVEJIT) && LJ_HASJIT
   g->gc.genflags |= LJ_GC_GEN_DEFERTRACE;
+  g->gcgen.trmark_idx = 1;
+  g->gcgen.trmark_nsuspect = 0;
+  g->gcgen.trmark_overflow = 0;
 #endif
   g->gc.state = GCSpropagate;
 }
@@ -469,6 +475,91 @@ static void gc_marktrace(global_State *g, TraceNo traceno)
   }
 }
 
+/* Traverse a trace's own GC refs (IR_KGC, startpt, SJPIC anchors) without
+** following link/nextroot/nextside chains. Used during incremental GCStrmark. */
+#ifdef STARVEJIT
+static void gc_traverse_trace_own(global_State *g, GCtrace *T)
+{
+  IRRef ref;
+  SJPIC *pic;
+  if (T->traceno == 0) return;
+  for (ref = T->nk; ref < REF_TRUE; ref++) {
+    IRIns *ir = &T->ir[ref];
+    if (ir->o == IR_KGC)
+      gc_markobj(g, ir_kgc(ir));
+    if (irt_is64(ir->t) && ir->o != IR_KNULL)
+      ref++;
+  }
+  gc_markobj(g, gcref(T->startpt));
+  if (gcref(T->sj_pic_anchor))
+    gc_markobj(g, gcref(T->sj_pic_anchor));
+  for (pic = T->sj_pic; pic; pic = pic->next) {
+    if (gcref(pic->first_anchor))
+      gc_markobj(g, gcref(pic->first_anchor));
+    if (pic->anchors && pic->bits) {
+      uint32_t i, sz = 1u << pic->bits;
+      for (i = 0; i < sz; i++) {
+        if (gcref(pic->anchors[i]))
+          gc_markobj(g, gcref(pic->anchors[i]));
+      }
+    }
+  }
+}
+
+static void gc_trmark_add_suspect(global_State *g, TraceNo traceno)
+{
+  if (g->gcgen.trmark_overflow)
+    return;
+  if (g->gcgen.trmark_nsuspect >= g->gcgen.trmark_capsuspect) {
+    MSize old_cap = g->gcgen.trmark_capsuspect;
+    MSize new_cap = old_cap ? (old_cap << 1) : 64u;
+    uint16_t *np = (uint16_t *)g->allocf(g->allocd, g->gcgen.trmark_suspect,
+                                         (size_t)old_cap * sizeof(uint16_t),
+                                         (size_t)new_cap * sizeof(uint16_t));
+    if (LJ_UNLIKELY(!np)) {
+      g->gcgen.trmark_overflow = 1;
+      return;
+    }
+    g->gcgen.trmark_suspect = np;
+    g->gcgen.trmark_capsuspect = new_cap;
+  }
+  g->gcgen.trmark_suspect[g->gcgen.trmark_nsuspect++] = (uint16_t)traceno;
+}
+
+/* Incremental budgeted trace mark/classification step (during GCStrmark). */
+static size_t gc_trmark_step(global_State *g)
+{
+  jit_State *J = G2J(g);
+  MSize i = g->gcgen.trmark_idx;
+  MSize N = J->sizetrace;
+  uint32_t lim = GCTRMARKMAX;
+  size_t cost = 0;
+  if (i < 1u) i = 1u;
+  while (i < N && lim-- > 0) {
+    GCtrace *T = traceref(J, i);
+    if (T && T != &J->cur && iswhite(obj2gco(T))) {
+      if (lj_trace_is_clean_live(g, T)) {
+        GCobj *o = obj2gco(T);
+        white2gray(o);
+        gray2black(o);
+        gc_traverse_trace_own(g, T);
+        cost += 64u;
+      } else {
+        gc_trmark_add_suspect(g, (TraceNo)i);
+        cost += 16u;
+      }
+    } else {
+      cost += 8u;
+    }
+    i++;
+  }
+  g->gcgen.trmark_idx = i;
+  if (i >= N && gcref(g->gc.gray) == NULL)
+    g->gc.state = GCSatomic;
+  return cost ? cost : GCSWEEPCOST;
+}
+#endif
+
 /* Traverse a trace. */
 static void gc_traverse_trace(global_State *g, GCtrace *T)
 {
@@ -486,6 +577,8 @@ static void gc_traverse_trace(global_State *g, GCtrace *T)
   if (T->nextside) gc_marktrace(g, T->nextside);
   gc_markobj(g, gcref(T->startpt));
 #ifdef STARVEJIT
+  if (gcref(T->sj_pic_anchor))
+    gc_markobj(g, gcref(T->sj_pic_anchor));
   {
     SJPIC *pic;
     for (pic = T->sj_pic; pic; pic = pic->next) {
@@ -1317,6 +1410,11 @@ static void gc_enter_major(global_State *g)
   setgcrefnull(g->gcgen.sep_head);
   setmref(g->gcgen.sep_p, NULL);
   g->gcgen.sep_udsize = 0;
+#if defined(STARVEJIT) && LJ_HASJIT
+  g->gcgen.trmark_idx = 1;
+  g->gcgen.trmark_nsuspect = 0;
+  g->gcgen.trmark_overflow = 0;
+#endif
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.sweepstr = 0;
   g->strempty.marked = g->gc.currentwhite;
@@ -1556,32 +1654,76 @@ static void atomic1(global_State *g, lua_State *L)
 
 #if defined(STARVEJIT) && LJ_HASJIT
   if (g->gc.genflags & LJ_GC_GEN_DEFERTRACE) {
-    /* All non-trace Lua objects are now marked: evict traces pinning white
-    ** closures/protos, then mark every surviving trace on live protos (or all
-    ** traces if eviction was deferred due to active recording/ccall) BEFORE
-    ** gc_clearweak_presep() and GCSseparate so IR_KGC-pinned weak values and
-    ** __gc userdata are marked and never prematurely cleared or finalized.
+    /* All non-trace Lua objects are now marked. Most traces were already
+    ** classified and marked incrementally during GCStrmark; atomic1 only
+    ** inspects newly compiled slots and the tiny suspect list, triggering
+    ** full lj_trace_gc_evict_dead() only when a genuinely dead/detached trace
+    ** exists (or a flush/overflow occurred).
     */
     jit_State *J = G2J(g);
     int skipped = (J->state != LJ_TRACE_IDLE || g->sj_ccall_depth > 0 ||
                    tvref(g->jit_base) != NULL);
-    if (!skipped)
-      lj_trace_gc_evict_dead(g);
-    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_DEFERTRACE;
-    {
-      TraceNo i, N = J->sizetrace;
-      for (i = 1; i < N; i++) {
-        GCtrace *T = traceref(J, i);
-        if (T && T != &J->cur)
-          gc_marktrace(g, i);
+    MSize i, N = J->sizetrace;
+    int need_evict = (g->gcgen.trmark_overflow || g->gcgen.trmark_had_flush) ? 1 : 0;
+
+    for (i = g->gcgen.trmark_idx < 1u ? 1u : g->gcgen.trmark_idx; i < N; i++) {
+      GCtrace *T = traceref(J, i);
+      if (T && T != &J->cur && iswhite(obj2gco(T)))
+        gc_trmark_add_suspect(g, (TraceNo)i);
+    }
+    g->gcgen.trmark_idx = N;
+
+    if (g->gcgen.trmark_overflow) {
+      need_evict = 1;
+    } else if (!need_evict && g->gcgen.trmark_nsuspect > 0) {
+      MSize k;
+      for (k = 0; k < g->gcgen.trmark_nsuspect; k++) {
+        TraceNo tno = (TraceNo)g->gcgen.trmark_suspect[k];
+        GCtrace *T = (tno < N) ? traceref(J, tno) : NULL;
+        if (T && T != &J->cur && !lj_trace_is_clean_live(g, T)) {
+          need_evict = 1;
+          break;
+        }
       }
     }
-    gc_propagate_gray(g);
+
+    if (need_evict && !skipped) {
+      lj_trace_gc_evict_dead(g);
+      g->gcgen.trmark_had_flush = 0;
+    }
+    g->gc.genflags &= (uint8_t)~LJ_GC_GEN_DEFERTRACE;
+
+    if (g->gcgen.trmark_overflow || need_evict) {
+      for (i = 1; i < N; i++) {
+        GCtrace *T = traceref(J, i);
+        if (T && T != &J->cur && iswhite(obj2gco(T)))
+          gc_marktrace(g, (TraceNo)i);
+      }
+    } else if (g->gcgen.trmark_nsuspect > 0) {
+      MSize k;
+      for (k = 0; k < g->gcgen.trmark_nsuspect; k++) {
+        TraceNo tno = (TraceNo)g->gcgen.trmark_suspect[k];
+        GCtrace *T = (tno < N) ? traceref(J, tno) : NULL;
+        if (T && T != &J->cur && iswhite(obj2gco(T)))
+          gc_marktrace(g, tno);
+      }
+    }
+    g->gcgen.trmark_nsuspect = 0;
+    g->gcgen.trmark_overflow = 0;
+    if (gcref(g->gc.gray) != NULL)
+      gc_propagate_gray(g);
     if (gcref(g->gc.grayagain) != NULL) {
       setgcrefr(g->gc.gray, g->gc.grayagain);
       setgcrefnull(g->gc.grayagain);
       gc_propagate_gray(g);
     }
+#ifdef LUA_USE_ASSERT
+    for (i = 1; i < N; i++) {
+      GCtrace *T = traceref(J, i);
+      lj_assertG(!T || T == &J->cur || !iswhite(obj2gco(T)),
+                 "live trace %u remained white after atomic1", i);
+    }
+#endif
   }
 #endif
 
@@ -1686,8 +1828,23 @@ static size_t gc_onestep(lua_State *L)
   case GCSpropagate:
     if (gcref(g->gc.gray) != NULL)
       return propagatemark(g);  /* Propagate one gray object. */
+#if defined(STARVEJIT) && LJ_HASJIT
+    if ((g->gc.genflags & LJ_GC_GEN_DEFERTRACE) && G2J(g)->sizetrace > 1u) {
+      g->gcgen.trmark_idx = 1;
+      g->gcgen.trmark_nsuspect = 0;
+      g->gcgen.trmark_overflow = 0;
+      g->gc.state = GCStrmark;  /* Incremental trace mark/classification. */
+      return 0;
+    }
+#endif
     g->gc.state = GCSatomic;  /* End of mark phase. */
     return 0;
+#if defined(STARVEJIT) && LJ_HASJIT
+  case GCStrmark:
+    if (gcref(g->gc.gray) != NULL)
+      return propagatemark(g);
+    return gc_trmark_step(g);
+#endif
   case GCSatomic:
     if (tvref(g->jit_base))  /* Don't run atomic phase on trace. */
       return LJ_MAX_MEM;
@@ -1932,6 +2089,11 @@ void lj_gc_fullgc(lua_State *L)
   setgcrefnull(g->gcgen.sep_head);
   setmref(g->gcgen.sep_p, NULL);
   g->gcgen.sep_udsize = 0;
+#if defined(STARVEJIT) && LJ_HASJIT
+  g->gcgen.trmark_idx = 1;
+  g->gcgen.trmark_nsuspect = 0;
+  g->gcgen.trmark_overflow = 0;
+#endif
   if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {
     g->gc.genflags &= (uint8_t)~(LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN);
     setmref(g->gc.sweep, &g->gc.root);  /* Whiten everything (and finish any dead sweep). */
@@ -2264,7 +2426,11 @@ void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 {
   if (g->gc.state >= GCSpropagate && g->gc.state <= GCSatomic2) {
 #ifdef STARVEJIT
-    if (!(g->gc.genflags & LJ_GC_GEN_DEFERTRACE))
+    if (g->gc.genflags & LJ_GC_GEN_DEFERTRACE) {
+      if (g->gc.state >= GCStrmark && traceno < g->gcgen.trmark_idx)
+        gc_trmark_add_suspect(g, (TraceNo)traceno);
+      return;
+    }
 #endif
     gc_marktrace(g, traceno);
   } else if (g->gc.genflags & (LJ_GC_GEN_ACTIVE | LJ_GC_GEN_SWEEP2GEN)) {

@@ -62,7 +62,14 @@ cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name)
     mt->nomm |= (uint8_t)(1u<<mm);  /* Set negative cache flag. */
     return NULL;
   }
-#ifdef STARVEJIT
+#if defined(STARVEJIT) && LJ_GC64
+  /* Invariant I2: SJ_TAB_SELFIDX_BIT strictly implies SJ_TAB_EVER_MT|SJ_TAB_OOP_MT
+  ** so Tier-2 OOP dispatch can elide redundant IRFL_TAB_SJFLAGS checks! */
+  if (mm == MM_index && tvistab(mo) && tabV(mo) == mt &&
+      (mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) ==
+      (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
+    mt->nomm |= SJ_TAB_SELFIDX_BIT;
+#elif defined(STARVEJIT)
   if (mm == MM_index && tvistab(mo) && tabV(mo) == mt)
     mt->nomm |= SJ_TAB_SELFIDX_BIT;
 #endif
@@ -307,6 +314,11 @@ static void sj_meta_maybe_mark_prop_mt(lua_State *L, GCtab *mt, GCtab *env,
       !sj_meta_is_prop_proto(funcproto(funcV(mo_nidx)), 1, &pk2, NULL, NULL) ||
       pk2 != pkey)
     return;
+#if LJ_GC64
+  if ((mt->sj_fb_voted & (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT)) !=
+      (SJ_TAB_EVER_MT | SJ_TAB_OOP_MT))
+    return;
+#endif
   mt->nomm |= (uint8_t)SJ_TAB_PROP_PROXY_BIT;
 }
 
