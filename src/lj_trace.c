@@ -240,6 +240,9 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
 /* Re-enable compiling a prototype by unpatching any modified bytecode. */
 void lj_trace_reenableproto(GCproto *pt)
 {
+#ifdef STARVEJIT
+  pt->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_NO_T2_FUNC;
+#endif
   if ((pt->flags & PROTO_ILOOP)) {
     BCIns *bc = proto_bc(pt);
     BCPos i, sizebc = pt->sizebc;
@@ -914,6 +917,9 @@ int lj_trace_evict_cold(jit_State *J, int need_mcode)
         GCtrace *T = traceref(J, i);
         if (T && T != &J->cur) {
           T->sj_hits >>= 1;  /* Exponential decay so dead hot traces cool down. */
+#ifdef STARVEJIT
+          T->sj_done_exits >>= 1;
+#endif
           if (T->linktype == LJ_TRLINK_STITCH && T->link &&
               (T->link >= N || !keep[T->link]))
             T->link = 0;  /* Safe: cont_stitch re-stitches when link == 0. */
@@ -2338,6 +2344,9 @@ static void trace_stop(jit_State *J)
   if (++J->sj_epoch == 0) J->sj_epoch = 1;
   J->cur.sj_epoch = J->sj_epoch;
   J->cur.sj_hits = 1;
+#ifdef STARVEJIT
+  J->cur.sj_done_exits = 0;
+#endif
   if (J->cur.root) {
     GCtrace *root = traceref(J, J->cur.root);
     if (root) {
@@ -2683,7 +2692,8 @@ static LJ_AINLINE int sj_jit_frame_budget_exceeded(const jit_State *J)
 void lj_trace_ins(jit_State *J, const BCIns *pc)
 {
 #ifdef STARVEJIT
-  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 && J->sj_frame_budget_ns > 0)
+  uint64_t sj_t0 = (J->sj_frame_start_ns != 0 &&
+                    (J->sj_frame_budget_ns > 0 || J2G(J)->sj_mjit_enabled))
                      ? sj_prof_wall_ns() : 0ULL;
 #endif
   /* Note: J->L must already be set. pc is the true bytecode PC here. */
@@ -2720,6 +2730,13 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
       ERRNO_RESTORE
       return;
     }
+    if (bc_op(pc[-1]) == BC_FUNCF) {
+      const GCproto *start_pt = (const GCproto *)((const char *)(pc - 1) - sizeof(GCproto));
+      if (start_pt->gct == ~LJ_TPROTO && (start_pt->sj_mjit_flags & SJ_MJIT_F_NO_T2_FUNC)) {
+        ERRNO_RESTORE
+        return;
+      }
+    }
     J->sj_exit_pic_key = 0;
     setgcrefnull(J->sj_exit_pic_anchor);
     J->sj_exit_pic_is_lua = 0;
@@ -2739,6 +2756,37 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
   SnapShot *snap = &P->snap[J->exitno];
   if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
     return;
+#ifdef STARVEJIT
+  if (snap->count == SNAPCOUNT_DONE) {
+    /* Auto-demote thrashing short BC_JFUNCF LJ_TRLINK_RETURN root traces whose
+    ** dead exit (either directly on the root trace or via a tryside
+    ** LJ_TRLINK_INTERP child stub) traps callers in repeated snapshot-restore
+    ** churn (e.g. T#2795 PriorityNode:Visit 134,199x exits). Unpatch back to
+    ** BC_FUNCF so caller traces can still inline the proto and MJIT runs
+    ** natively. */
+    GCtrace *R = (P->root == 0) ? P
+      : ((P->linktype == LJ_TRLINK_INTERP && P->root < J->sizetrace)
+           ? traceref(J, P->root) : NULL);
+    if (R && R->root == 0 && R->linktype == LJ_TRLINK_RETURN &&
+        bc_op(R->startins) == BC_FUNCF &&
+        R->nins < REF_FIRST + 200 && R->nchild <= 2) {
+      if (R->sj_done_exits < 0xffffu) R->sj_done_exits++;
+      if (R->sj_done_exits >= 256u &&
+          (uint64_t)R->sj_done_exits * 5ULL >= (uint64_t)R->sj_hits &&
+          gcref(R->startpt) != NULL) {
+        GCproto *pt = &gcref(R->startpt)->pt;
+        if (bc_op(proto_bc(pt)[0]) == BC_JFUNCF &&
+            bc_d(proto_bc(pt)[0]) == R->traceno) {
+          trace_unpatch(J, R);
+          pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_NO_T2_FUNC;
+          pt->sj_mjit_t2_cnt = 0;
+          pt->sj_mjit_t2_tries = 0;
+        }
+      }
+    }
+    return;
+  }
+#endif
 #ifdef STARVEJIT
   if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT|HOOK_EVENTMASK)) &&
       (isluafunc(curr_func(J->L)) ||
@@ -2819,13 +2867,16 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
         }
       }
 #endif
-      /* When Tier-1.5 Method JIT is enabled, throttle deep non-PIC side-trace
-      ** fanout: cap at 200 side traces/root and require 2x hotexit (48) once a
-      ** root already has >= 60 side traces, preventing cold Run-3 compile storms. */
-      if (!is_pic_exit && J2G(J)->sj_mjit_enabled) {
-        if (side_lim > 200) side_lim = 200;
-        if (root && root->nchild >= 60 && snap->count < 48)
-          return;
+      /* Decouple warm steady-state side_lim from sj_mjit_enabled (keep full
+      ** maxside=640 for update.lua / locomotor.lua). Only defer deep non-PIC
+      ** side-trace fanout temporarily during a heavy cold-burst tick (> 2 ms
+      ** JIT compile time already spent in this frame), preserving pre-increment
+      ** snap->count so exits compile cleanly on subsequent ticks. */
+      if (!is_pic_exit && J2G(J)->sj_mjit_enabled &&
+          J->sj_frame_start_ns != 0 && J->sj_frame_compile_ns >= 2000000ULL &&
+          root && root->nchild >= 60) {
+        snap->count--;
+        return;
       }
       if (root && (int32_t)root->nchild >= side_lim) {
         curSnap->count = SNAPCOUNT_DONE;

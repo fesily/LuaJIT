@@ -404,6 +404,7 @@ typedef struct GCtrace {
   GCRef sj_pic_anchor;	/* GC anchor (GCproto* or GCfunc*) for sj_pic_key. */
   uint8_t sj_pic_is_lua;/* 1 if sj_pic_key is proto_bc(pt), 0 if GCfunc*. */
 #ifdef STARVEJIT
+  uint16_t sj_done_exits;	/* Saturating SNAPCOUNT_DONE exit count (BC_JFUNCF thrash guard). */
   MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
   MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
   MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
