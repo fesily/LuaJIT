@@ -40,6 +40,9 @@ LJ_FUNC TRef lj_record_sload(jit_State *J, int32_t slot);
 
 LJ_FUNC void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs);
 LJ_FUNC void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs);
+#ifdef STARVEJIT
+LJ_FUNC void lj_record_ff_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs);
+#endif
 LJ_FUNC void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults);
 
 LJ_FUNC int lj_record_mm_lookup(jit_State *J, RecordIndex *ix, MMS mm);

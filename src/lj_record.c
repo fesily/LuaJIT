@@ -301,6 +301,10 @@ static void canonicalize_slots(jit_State *J)
 {
   BCReg s;
   if (LJ_DUALNUM) return;
+#ifdef STARVEJIT
+  lj_assertJ(J->baseslot >= 1 + LJ_FR2, "bad baseslot in canonicalize_slots");
+  if (LJ_UNLIKELY(J->baseslot + J->maxslot < 2)) return;
+#endif
   for (s = J->baseslot+J->maxslot-1; s >= 1; s--) {
     TRef tr = J->slot[s];
     if (tref_isinteger(tr) && !(tr & TREF_KEYINDEX)) {
@@ -1304,14 +1308,21 @@ nyi:
 #endif
 
 /* Record tail call. */
-void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
+static void record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs,
+			    int preserve_c_frame)
 {
   int pic_call = 0;
+#if defined(STARVEJIT) && LJ_FR2
+  BCReg varg_cbase = 0;
+#endif
 #ifdef STARVEJIT
   GCfunc *fn = rec_call_setup(J, func, nargs, &pic_call);
-  if (!isluafunc(fn)) {
-    /* Lua 5.1 parity: tail-calling a C/fast function preserves the Lua caller
-    ** frame and returns to the paired BC_RETM immediately after BC_CALLT.
+  if (preserve_c_frame && !isluafunc(fn)) {
+    /* Lua 5.1 parity: BC_CALLT/BC_CALLMT to a C/fast function preserves the
+    ** Lua caller frame and returns to the paired BC_RETM immediately after
+    ** BC_CALLT. Internal fast-function metamethod tail calls (recff_metacall)
+    ** pass preserve_c_frame=0 because vm_call_tail replaces the ff frame
+    ** in-place with no paired BC_RETM.
     */
     J->framedepth++;
     if (J->framedepth > (int32_t)J->cur.sj_max_fdepth)
@@ -1333,12 +1344,20 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
   }
   sj_clear_preclosed_from(J, J->baseslot);
 #else
+  UNUSED(preserve_c_frame);
   (void)rec_call_setup(J, func, nargs, &pic_call);
 #endif
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
     if (--J->framedepth < 0)
       lj_trace_err(J, LJ_TRERR_NYIRETL);
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(J->baseslot < cbase + 1 + LJ_FR2))
+      lj_trace_err(J, LJ_TRERR_NYIRETL);
+#if LJ_FR2
+    varg_cbase = cbase;
+#endif
+#endif
     J->baseslot -= (BCReg)cbase;
     J->base -= cbase;
     func += cbase;
@@ -1347,11 +1366,18 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
   if (LJ_FR2 && J->baseslot == 2)
     J->base[func+1] = TREF_FRAME;
   memmove(&J->base[-1-LJ_FR2], &J->base[func], sizeof(TRef)*(J->maxslot+1+LJ_FR2));
+#if defined(STARVEJIT) && LJ_FR2
+  /* Clear stale TREF_FRAME slots above J->maxslot left behind by memmove. */
+  if (func + 1 >= J->maxslot)
+    J->base[func + 1] = 0;
+  if (varg_cbase && varg_cbase - 1 >= J->maxslot)
+    J->base[varg_cbase - 1] = 0;
+#endif
   if (pic_call)
     J->needsnap = 1;  /* Isolate call-target guard from callee guards. */
   /* Note: the new TREF_FRAME is now at J->base[-1] (even for slot #0). */
 #ifdef STARVEJIT
-  if (isluafunc(J->fn) && J->baseslot <= 255) {
+  if (preserve_c_frame && isluafunc(J->fn) && J->baseslot <= 255) {
     uint8_t rslot = (uint8_t)J->baseslot;
     while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] > rslot)
       J->sj_tc_rec_len--;
@@ -1369,6 +1395,20 @@ void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
   if (++J->tailcalled > J->loopunroll)
     lj_trace_err(J, LJ_TRERR_LUNROLL);
 }
+
+/* Record bytecode tail call (BC_CALLT/BC_CALLMT). */
+void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
+{
+  record_tailcall(J, func, nargs, 1);
+}
+
+#ifdef STARVEJIT
+/* Record internal fast-function metamethod tail call (recff_metacall). */
+void lj_record_ff_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
+{
+  record_tailcall(J, func, nargs, 0);
+}
+#endif
 
 /* Check unroll limits for down-recursion. */
 static int check_downrec_unroll(jit_State *J, GCproto *pt)
@@ -1408,6 +1448,10 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     if (--J->framedepth <= 0)
       lj_trace_err(J, LJ_TRERR_NYIRETL);
     lj_assertJ(J->baseslot > 1+LJ_FR2, "bad baseslot for return");
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(J->baseslot < cbase + 1 + LJ_FR2))
+      lj_trace_err(J, LJ_TRERR_NYIRETL);
+#endif
     gotresults++;
     baseadj += cbase;
     rbase += cbase;
@@ -1486,6 +1530,10 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     if (--J->framedepth < 0)  /* NYI: return of vararg func to lower frame. */
       lj_trace_err(J, LJ_TRERR_NYIRETL);
     lj_assertJ(J->baseslot > 1+LJ_FR2, "bad baseslot for return");
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(J->baseslot < cbase + 1 + LJ_FR2))
+      lj_trace_err(J, LJ_TRERR_NYIRETL);
+#endif
     baseadj += cbase;
     rbase += cbase;
     J->baseslot -= (BCReg)cbase;
@@ -1525,7 +1573,11 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 #endif
     if (J->framedepth > 0) {  /* Return to a frame that is part of the trace. */
       J->framedepth--;
-      lj_assertJ(J->baseslot > cbase+1+LJ_FR2, "bad baseslot for return");
+      lj_assertJ(J->baseslot >= cbase + 2*(1 + LJ_FR2), "bad baseslot for return");
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(J->baseslot < cbase + 2*(1 + LJ_FR2)))
+        lj_trace_err(J, LJ_TRERR_NYIRETL);
+#endif
       J->baseslot -= cbase+1+LJ_FR2;
       J->base -= cbase+1+LJ_FR2;
     } else if (J->parent == 0 && J->exitno == 0 &&
@@ -1559,6 +1611,8 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     if ((J->framedepth -= 2) < 0)
       lj_trace_err(J, LJ_TRERR_NYIRETL);
 #ifdef STARVEJIT
+    if (LJ_UNLIKELY(J->baseslot < cbase + 1 + LJ_FR2))
+      lj_trace_err(J, LJ_TRERR_NYIRETL);
     sj_clear_preclosed_from(J, J->baseslot);
     while (J->sj_tc_rec_len > 0 && J->sj_tc_rec_slot[J->sj_tc_rec_len - 1] >= J->baseslot)
       J->sj_tc_rec_len--;

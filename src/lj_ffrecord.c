@@ -1382,7 +1382,7 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
   if (op != BC_CALL && op != BC_CALLM && op != BC_CALLT && op != BC_CALLMT)
     goto fallback;
   cbase = bc_a(callins);
-  if (J->baseslot <= cbase + 1 + LJ_FR2)
+  if (J->baseslot < cbase + 2*(1 + LJ_FR2))
     goto fallback;
   if (op == BC_CALLT || op == BC_CALLMT || bc_b(callins) == 0) {
     nwant = -1;
@@ -1464,7 +1464,7 @@ int lj_ffrecord_mjitcall(jit_State *J)
   op = bc_op(callins);
   if (op != BC_CALL && op != BC_CALLM) return 0;
   cbase = bc_a(callins);
-  if (J->baseslot <= cbase + 1 + LJ_FR2) return 0;
+  if (J->baseslot < cbase + 2*(1 + LJ_FR2)) return 0;
   if (bc_b(callins) == 0) {
     nwant = -1;
   } else {
@@ -2027,7 +2027,11 @@ static void LJ_FASTCALL recff_tonumber(jit_State *J, RecordFFData *rd)
 static TValue *recff_metacall_cp(lua_State *L, lua_CFunction dummy, void *ud)
 {
   jit_State *J = (jit_State *)ud;
+#ifdef STARVEJIT
+  lj_record_ff_tailcall(J, 0, 1);
+#else
   lj_record_tailcall(J, 0, 1);
+#endif
   UNUSED(L); UNUSED(dummy);
   return NULL;
 }
