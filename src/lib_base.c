@@ -36,6 +36,9 @@
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
 #include "lj_lib.h"
+#ifdef STARVEJIT
+#include "lj_mjit.h"
+#endif
 
 /* -- Base library: checks ------------------------------------------------ */
 
@@ -162,6 +165,17 @@ LJLIB_CF(getfenv)		LJLIB_REC(.)
     if (level < 0)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
 #ifdef STARVEJIT
+    if (LJ_UNLIKELY(level >= 1 &&
+                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
+                    G(L)->sj_active_ccall_fn != NULL &&
+                    isluafunc(G(L)->sj_active_ccall_fn))) {
+      funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+          (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+      if (G(L)->sj_recording_ccall)
+        G(L)->sj_ccall_reentered = 1;
+      if (G(L)->sj_ccall_depth > 0)
+        G(L)->sj_ccall_force_exit = 1;
+    }
     {
       int size, is_tail = 0;
       o = lj_debug_frame_ex(L, level, &size, &is_tail);
@@ -199,6 +213,17 @@ LJLIB_CF(setfenv)
     if (level < 0)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
 #ifdef STARVEJIT
+    if (LJ_UNLIKELY(level >= 1 &&
+                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
+                    G(L)->sj_active_ccall_fn != NULL &&
+                    isluafunc(G(L)->sj_active_ccall_fn))) {
+      funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+          (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+      if (G(L)->sj_recording_ccall)
+        G(L)->sj_ccall_reentered = 1;
+      if (G(L)->sj_ccall_depth > 0)
+        G(L)->sj_ccall_force_exit = 1;
+    }
     {
       int size, is_tail = 0;
       o = lj_debug_frame_ex(L, level, &size, &is_tail);
@@ -310,7 +335,7 @@ LJLIB_ASM(tonumber)		LJLIB_REC(.)
   int32_t base = lj_lib_optint(L, 2, 10);
   if (base == 10) {
     TValue *o = lj_lib_checkany(L, 1);
-    if (lj_strscan_numberobj(o)) {
+    if (lj_strscan_numberobjL(L, o)) {
       copyTV(L, L->base-1-LJ_FR2, o);
       return FFH_RES(1);
     }

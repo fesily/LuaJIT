@@ -4098,6 +4098,7 @@ void lj_record_ins(jit_State *J)
           bc_op(*J->pc) == BC_JITERL || bc_op(*J->pc) == BC_JLOOP ||
           bc_op(*J->pc) == BC_JFUNCF || bc_op(*J->pc) == BC_JFUNCV) {
         J2G(J)->sj_recording_ccall = 0;
+        J->sj_ccall_fn_tr = 0;
         J->postproc = LJ_POST_NONE;
         sj_ccall_blacklist(J->L, J->sj_ccall_fn);
         lj_trace_err(J, LJ_TRERR_CJITOFF);
@@ -4686,6 +4687,14 @@ void lj_record_ins(jit_State *J)
   case BC_IITERL:
 #endif
   case BC_ILOOP:
+#ifdef STARVEJIT
+    if (J->framedepth > 0 && J->pt &&
+        !(J->pt->flags & PROTO_VARARG) &&
+        !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)))
+      J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+#endif
+    lj_trace_err(J, LJ_TRERR_BLACKL);
+    break;
   case BC_IFUNCF:
 #ifdef STARVEJIT
     if (lj_ffrecord_mjitcall(J))
@@ -4895,6 +4904,8 @@ void lj_record_setup(jit_State *J)
 #ifdef STARVEJIT
   memset(J->sj_preclosed_uv, 0, sizeof(J->sj_preclosed_uv));
   J->sj_pic_entry_fn_ref = 0;
+  J->sj_ccall_fn = NULL;
+  J->sj_ccall_fn_tr = 0;
   J->sj_ret_pt = NULL;
   J->sj_last_ccall_ref = 0;
   J->sj_last_callxs_mut_ref = 0;

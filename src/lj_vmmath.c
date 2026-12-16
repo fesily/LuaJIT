@@ -65,8 +65,13 @@ double lj_vm_foldarith(double x, double y, int op)
   case IR_ABS - IR_ADD: return fabs(x); break;
 #if LJ_HASJIT
   case IR_LDEXP - IR_ADD: return ldexp(x, lj_num2int(y)); break;
+#ifdef STARVEJIT
+  case IR_MIN - IR_ADD: return y < x ? y : x; break;
+  case IR_MAX - IR_ADD: return y > x ? y : x; break;
+#else
   case IR_MIN - IR_ADD: return x < y ? x : y; break;
   case IR_MAX - IR_ADD: return x > y ? x : y; break;
+#endif
 #endif
   default: return x;
   }

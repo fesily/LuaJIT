@@ -3179,7 +3179,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       if (strip || !src) db_str(D, NULL, 0);
       else db_str(D, strdata(src), src->len);
       db_int(D, strip ? 0 : (int32_t)pt->firstline);
-      db_int(D, strip ? 0 : (int32_t)(pt->firstline + pt->numline));
+      db_int(D, (strip || pt->firstline == 0) ? 0 : (int32_t)(pt->firstline + pt->numline));
       db_byte(D, pt->sizeuv);
       db_byte(D, pt->numparams);
       db_byte(D, is_vararg);

@@ -162,6 +162,17 @@ static MSize snapshot_framelinks(jit_State *J, SnapEntry *map, uint8_t *topslot)
 #endif
 }
 
+#ifdef STARVEJIT
+static void sj_snap_grow_tc_ovf(jit_State *J, MSize need)
+{
+  if (need > J->sj_sizetcovf) {
+    if (need > 255) lj_trace_err(J, LJ_TRERR_SNAPOV);
+    lj_mem_growvec(J->L, J->sj_tc_ovfbuf, J->sj_sizetcovf, 255, SJSnapTcOvf);
+    J->cur.sj_tc_ovf = J->sj_tc_ovfbuf;
+  }
+}
+#endif
+
 /* Take a snapshot of the current stack. */
 static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
 {
@@ -185,12 +196,37 @@ static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
   snap->sj_tc_slot[0] = snap->sj_tc_slot[1] = 0;
   snap->sj_tc_cnt[0] = snap->sj_tc_cnt[1] = 0;
   snap->sj_flags = 0;
+  snap->sj_tc_ovf_idx = 0;
   if (J->sj_tc_rec_len > 0) {
-    int start = J->sj_tc_rec_len > 2 ? (int)J->sj_tc_rec_len - 2 : 0;
-    int dst = 0, idx;
-    for (idx = start; idx < (int)J->sj_tc_rec_len; idx++, dst++) {
-      snap->sj_tc_slot[dst] = J->sj_tc_rec_slot[idx];
-      snap->sj_tc_cnt[dst] = J->sj_tc_rec_cnt[idx];
+    int n_inline = J->sj_tc_rec_len < 2 ? (int)J->sj_tc_rec_len : 2;
+    int idx;
+    for (idx = 0; idx < n_inline; idx++) {
+      snap->sj_tc_slot[idx] = J->sj_tc_rec_slot[idx];
+      snap->sj_tc_cnt[idx] = J->sj_tc_rec_cnt[idx];
+    }
+    if (LJ_UNLIKELY(J->sj_tc_rec_len > 2)) {
+      uint8_t extra = (uint8_t)(J->sj_tc_rec_len - 2);
+      SJSnapTcOvf key;
+      uint16_t k;
+      if (extra > 6) extra = 6;
+      memset(&key, 0, sizeof(key));
+      key.len = extra;
+      for (idx = 0; idx < (int)extra; idx++) {
+        key.slot[idx] = J->sj_tc_rec_slot[2 + idx];
+        key.cnt[idx] = J->sj_tc_rec_cnt[2 + idx];
+      }
+      for (k = 0; k < J->cur.sj_tc_ovf_len; k++) {
+        if (memcmp(&J->cur.sj_tc_ovf[k], &key, sizeof(key)) == 0) {
+          snap->sj_tc_ovf_idx = (uint8_t)(k + 1);
+          break;
+        }
+      }
+      if (snap->sj_tc_ovf_idx == 0) {
+        sj_snap_grow_tc_ovf(J, (MSize)J->cur.sj_tc_ovf_len + 1);
+        k = J->cur.sj_tc_ovf_len++;
+        J->cur.sj_tc_ovf[k] = key;
+        snap->sj_tc_ovf_idx = (uint8_t)(k + 1);
+      }
     }
   }
 #endif
@@ -614,6 +650,14 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
       J->sj_tc_rec_slot[J->sj_tc_rec_len] = snap->sj_tc_slot[k];
       J->sj_tc_rec_cnt[J->sj_tc_rec_len] = snap->sj_tc_cnt[k];
       J->sj_tc_rec_len++;
+    }
+    if (LJ_UNLIKELY(snap->sj_tc_ovf_idx != 0 && T->sj_tc_ovf != NULL)) {
+      const SJSnapTcOvf *ovf = &T->sj_tc_ovf[snap->sj_tc_ovf_idx - 1];
+      for (k = 0; k < (int)ovf->len && J->sj_tc_rec_len < 8; k++) {
+        J->sj_tc_rec_slot[J->sj_tc_rec_len] = ovf->slot[k];
+        J->sj_tc_rec_cnt[J->sj_tc_rec_len] = ovf->cnt[k];
+        J->sj_tc_rec_len++;
+      }
     }
   }
 #endif
@@ -1243,9 +1287,14 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
     int k;
     for (k = 0; k < 2 && snap->sj_tc_cnt[k] != 0; k++) {
       TValue *tc_base = frame + snap->sj_tc_slot[k];
-      uint32_t c;
-      for (c = 0; c < snap->sj_tc_cnt[k]; c++)
-        sj_tailcall_record(L, tc_base);
+      sj_tailcall_record_n(L, tc_base, snap->sj_tc_cnt[k]);
+    }
+    if (LJ_UNLIKELY(snap->sj_tc_ovf_idx != 0 && T->sj_tc_ovf != NULL)) {
+      const SJSnapTcOvf *ovf = &T->sj_tc_ovf[snap->sj_tc_ovf_idx - 1];
+      for (k = 0; k < (int)ovf->len; k++) {
+        TValue *tc_base = frame + ovf->slot[k];
+        sj_tailcall_record_n(L, tc_base, ovf->cnt[k]);
+      }
     }
   }
 #endif

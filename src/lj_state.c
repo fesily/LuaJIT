@@ -85,9 +85,71 @@ static void resizestack(lua_State *L, MSize n)
   GCobj *up;
   lj_assertL((MSize)(tvref(L->maxstack)-oldst) == L->stacksize-LJ_STACK_EXTRA-1,
 	     "inconsistent stack size");
+#ifdef STARVEJIT
+  {
+    global_State *g = G(L);
+    GG_State *GG = G2GG(g);
+    if (LJ_UNLIKELY(GG->sj_def_stack_n != 0))
+      sj_state_sync_and_relocate_deferred(L);
+    if (LJ_UNLIKELY((g->sj_ccall_depth > 0 || tvref(g->jit_base) != NULL) &&
+                    oldst != NULL && oldsize > 0)) {
+      /* Keep oldst intact while a suspended JIT trace may still hold REF_BASE
+      ** (rbp) pointing into oldst, and capture a baseline snapshot so any
+      ** subsequent asm_stack_restore writes into oldst are synced into L->stack
+      ** before draining. All allocations here are transactional: any OOM
+      ** discards new allocations and leaves oldst/L->stack untouched. */
+      size_t oldbytes = (size_t)oldsize * sizeof(TValue);
+      MSize copy_n = oldsize < realsize ? oldsize : realsize;
+      TValue *baseline;
+      SJDeferredStack *node = NULL;
+      st = (TValue *)lj_mem_realloc_nosample(L, NULL, 0,
+				(MSize)(realsize*sizeof(TValue)));
+      baseline = (TValue *)g->allocf(g->allocd, NULL, 0, oldbytes);
+      if (LJ_UNLIKELY(baseline == NULL)) {
+        lj_mem_free(g, st, (size_t)realsize * sizeof(TValue));
+        lj_err_mem(L);
+      }
+      if (GG->sj_def_stack_n >= 8u) {
+        node = (SJDeferredStack *)g->allocf(
+            g->allocd, NULL, 0, sizeof(SJDeferredStack));
+        if (LJ_UNLIKELY(node == NULL)) {
+          g->allocf(g->allocd, baseline, oldbytes, 0);
+          lj_mem_free(g, st, (size_t)realsize * sizeof(TValue));
+          lj_err_mem(L);
+        }
+      }
+      memcpy(baseline, oldst, oldbytes);
+      memcpy(st, oldst, (size_t)copy_n * sizeof(TValue));
+      if (GG->sj_def_stack_n < 8u) {
+        SJDeferredStackEntry *e = &GG->sj_def_stacks[GG->sj_def_stack_n++];
+        e->owner_L = L;
+        e->ptr = oldst;
+        e->baseline = baseline;
+        e->bytes = oldbytes;
+      } else {
+        node->next = NULL;
+        node->e.owner_L = L;
+        node->e.ptr = oldst;
+        node->e.baseline = baseline;
+        node->e.bytes = oldbytes;
+        if (GG->sj_def_stack_ovf_tail)
+          GG->sj_def_stack_ovf_tail->next = node;
+        else
+          GG->sj_def_stack_ovf = node;
+        GG->sj_def_stack_ovf_tail = node;
+      }
+      g->sj_ccall_need_flush = 1;
+    } else {
+      st = (TValue *)lj_mem_realloc_nosample(L, tvref(L->stack),
+				(MSize)(oldsize*sizeof(TValue)),
+				(MSize)(realsize*sizeof(TValue)));
+    }
+  }
+#else
   st = (TValue *)lj_mem_realloc_nosample(L, tvref(L->stack),
 				(MSize)(oldsize*sizeof(TValue)),
 				(MSize)(realsize*sizeof(TValue)));
+#endif
   setmref(L->stack, st);
   delta = (char *)st - (char *)oldst;
   setmref(L->maxstack, st + n);
@@ -217,6 +279,11 @@ void LJ_FASTCALL sj_check_tailcall_depth(lua_State *L)
 void lj_state_relimitstack(lua_State *L)
 {
 #ifdef STARVEJIT
+  if (LJ_UNLIKELY(L2GG(L)->sj_def_stack_n != 0 && G(L)->sj_ccall_depth == 0 &&
+                  tvref(G(L)->jit_base) == NULL)) {
+    sj_state_sync_and_relocate_deferred(L);
+    sj_state_drain_deferred_stacks(G(L));
+  }
   if (L->sj_call_limit > LUAI_MAXCALLS) {
     uint32_t depth = sj_count_call_frames(L);
     if (depth <= LUAI_MAXCALLS) {
@@ -350,11 +417,92 @@ static TValue *cpluaopen(lua_State *L, lua_CFunction dummy, void *ud)
   return NULL;
 }
 
+#ifdef STARVEJIT
+void sj_state_drain_deferred_stacks(global_State *g)
+{
+  GG_State *GG = G2GG(g);
+  uint8_t i;
+  SJDeferredStack *node;
+  for (i = 0; i < GG->sj_def_stack_n; i++) {
+    SJDeferredStackEntry *e = &GG->sj_def_stacks[i];
+    if (e->ptr)
+      lj_mem_free(g, e->ptr, e->bytes);
+    if (e->baseline)
+      g->allocf(g->allocd, e->baseline, e->bytes, 0);
+    e->owner_L = NULL;
+    e->ptr = NULL;
+    e->baseline = NULL;
+    e->bytes = 0;
+  }
+  GG->sj_def_stack_n = 0;
+  node = GG->sj_def_stack_ovf;
+  GG->sj_def_stack_ovf = NULL;
+  GG->sj_def_stack_ovf_tail = NULL;
+  while (node) {
+    SJDeferredStack *next = node->next;
+    if (node->e.ptr)
+      lj_mem_free(g, node->e.ptr, node->e.bytes);
+    if (node->e.baseline)
+      g->allocf(g->allocd, node->e.baseline, node->e.bytes, 0);
+    g->allocf(g->allocd, node, sizeof(SJDeferredStack), 0);
+    node = next;
+  }
+}
+
+static void sj_sync_one_deferred_entry(lua_State *L, global_State *g,
+                                       TValue *cur_st, MSize cur_sz,
+                                       SJDeferredStackEntry *e)
+{
+  MSize nslots, k;
+  uintptr_t lo, hi, bp;
+  if (e->owner_L != L || !e->ptr || !e->baseline)
+    return;
+  nslots = (MSize)(e->bytes / sizeof(TValue));
+  if (nslots > cur_sz) nslots = cur_sz;
+  for (k = 0; k < nslots; k++) {
+    if (e->ptr[k].u64 != e->baseline[k].u64) {
+      cur_st[k].u64 = e->ptr[k].u64;
+      e->baseline[k].u64 = e->ptr[k].u64;
+    }
+  }
+  lo = (uintptr_t)e->ptr;
+  hi = lo + e->bytes;
+  bp = (uintptr_t)L->base;
+  if (bp >= lo && bp <= hi)
+    L->base = (TValue *)((char *)cur_st + (bp - lo));
+  if (obj2gco(L) == gcref(g->cur_L)) {
+    TValue *jb = tvref(g->jit_base);
+    if (jb != NULL) {
+      uintptr_t jp = (uintptr_t)jb;
+      if (jp >= lo && jp <= hi)
+        setmref(g->jit_base, (TValue *)((char *)cur_st + (jp - lo)));
+    }
+  }
+}
+
+void sj_state_sync_and_relocate_deferred(lua_State *L)
+{
+  global_State *g = G(L);
+  GG_State *GG = G2GG(g);
+  TValue *cur_st = tvref(L->stack);
+  MSize cur_sz = L->stacksize;
+  uint8_t i;
+  SJDeferredStack *node;
+  if (GG->sj_def_stack_n == 0 || !cur_st)
+    return;
+  for (i = 0; i < GG->sj_def_stack_n; i++)
+    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &GG->sj_def_stacks[i]);
+  for (node = GG->sj_def_stack_ovf; node != NULL; node = node->next)
+    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &node->e);
+}
+#endif
+
 static void close_state(lua_State *L)
 {
   global_State *g = G(L);
 #ifdef STARVEJIT
   sj_prof_on_state_close(L);
+  sj_state_drain_deferred_stacks(g);
 #endif
   lj_func_closeuv(L, tvref(L->stack));
   lj_gc_freeall(g);
@@ -377,6 +525,7 @@ static void close_state(lua_State *L)
   lj_buf_free(g, &g->tmpbuf);
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #ifdef STARVEJIT
+  sj_state_drain_deferred_stacks(g);
   if (L->stacksize >= 32768u)
     g->sj_deep_active--;
   if (L->sj_tc) {
@@ -666,6 +815,19 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
   }
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #ifdef STARVEJIT
+  if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0)) {
+    GG_State *GG = G2GG(g);
+    uint8_t i;
+    SJDeferredStack *node;
+    for (i = 0; i < GG->sj_def_stack_n; i++) {
+      if (GG->sj_def_stacks[i].owner_L == L)
+        GG->sj_def_stacks[i].owner_L = NULL;
+    }
+    for (node = GG->sj_def_stack_ovf; node != NULL; node = node->next) {
+      if (node->e.owner_L == L)
+        node->e.owner_L = NULL;
+    }
+  }
   if (L->stacksize >= 32768u)
     g->sj_deep_active--;
   if (L->sj_tc) {

@@ -1970,13 +1970,12 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
     } else if ((vstack[vidx].info & VSTACK_VAR_RW)) {
       uint16_t pre = 0;
       if (fnew_pc != 0 &&
-	  !(vstack[vidx].info & VSTACK_SELF_FN) &&
+	  !(vstack[vidx].info & (VSTACK_SELF_FN | VSTACK_UV_CAPM)) &&
 	  fnew_pc >= vstack[vidx].startpc &&
 	  vstack[vidx].last_write_pc < min_pc) {
 	if (!(vstack[vidx].info & VSTACK_UV_RW)) {
 	  pre = PROTO_UV_PRECLOSE;
-	} else if (!(vstack[vidx].info & VSTACK_UV_CAPM) &&
-		   !in_loop &&
+	} else if (!in_loop &&
 		   sj_slot_unused_after(fs, vstack[vidx].slot,
 					fnew_pc, vstack[vidx].endpc)) {
 	  pre = PROTO_UV_PRECLOSE;
@@ -1984,7 +1983,7 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
       }
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | pre;
     } else {
-      uint16_t pre = ((vstack[vidx].info & VSTACK_SELF_FN) ||
+      uint16_t pre = ((vstack[vidx].info & (VSTACK_SELF_FN | VSTACK_UV_CAPM)) ||
 		      (fnew_pc != 0 && fnew_pc < vstack[vidx].startpc))
 		     ? 0 : PROTO_UV_PRECLOSE;
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE | pre;

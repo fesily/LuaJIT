@@ -23,6 +23,29 @@ LJ_FUNC int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need);
 LJ_FUNCA void LJ_FASTCALL sj_refill_call_budget(lua_State *L);
 LJ_FUNCA void LJ_FASTCALL sj_check_tailcall_depth(lua_State *L);
 LJ_FUNC void LJ_FASTCALL sj_sync_call_budget(lua_State *L);
+LJ_FUNC void sj_state_drain_deferred_stacks(global_State *g);
+LJ_FUNC void sj_state_sync_and_relocate_deferred(lua_State *L);
+#if LJ_HASJIT
+typedef struct SJCCallReenterState {
+  int active;
+  int32_t vmstate;
+  MRef jit_base;
+  uint32_t jit_flags;
+  uint8_t prev_in_ccall;
+  uint8_t was_direct;
+  uint8_t bumped_depth;
+  uint8_t saved_force_exit;
+  lua_State *saved_L;
+  TValue *saved_stack;
+  GCSize saved_gc_threshold;
+  GCfunc *saved_active_fn;
+} SJCCallReenterState;
+
+LJ_FUNC void lj_api_direct_reentry_guard_top(lua_State *L);
+LJ_FUNC void lj_api_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st,
+                                        void *retaddr);
+LJ_FUNC void lj_api_ccall_reenter_end(lua_State *L, SJCCallReenterState *st);
+#endif
 #endif
 
 static LJ_AINLINE void lj_state_checkstack(lua_State *L, MSize need)

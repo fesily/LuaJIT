@@ -236,6 +236,8 @@ static void loop_subst_snap(jit_State *J, SnapShot *osnap,
   snap->sj_tc_slot[1] = osnap->sj_tc_slot[1];
   snap->sj_tc_cnt[0] = osnap->sj_tc_cnt[0];
   snap->sj_tc_cnt[1] = osnap->sj_tc_cnt[1];
+  snap->sj_flags = 0;
+  snap->sj_tc_ovf_idx = osnap->sj_tc_ovf_idx;
 #else
   snap->count = 0;
 #endif

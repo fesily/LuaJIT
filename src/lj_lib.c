@@ -220,7 +220,7 @@ GCstr *lj_lib_optstr(lua_State *L, int narg)
 void lj_lib_checknumber(lua_State *L, int narg)
 {
   TValue *o = L->base + narg-1;
-  if (!(o < L->top && lj_strscan_numberobj(o)))
+  if (!(o < L->top && lj_strscan_numberobjL(L, o)))
     lj_err_argt(L, narg, LUA_TNUMBER);
 }
 #endif
@@ -229,7 +229,7 @@ lua_Number lj_lib_checknum(lua_State *L, int narg)
 {
   TValue *o = L->base + narg-1;
   if (!(o < L->top &&
-	(tvisnumber(o) || (tvisstr(o) && lj_strscan_num(strV(o), o)))))
+	(tvisnumber(o) || (tvisstr(o) && lj_strscan_numL(L, strV(o), o)))))
     lj_err_argt(L, narg, LUA_TNUMBER);
   if (LJ_UNLIKELY(tvisint(o))) {
     lua_Number n = (lua_Number)intV(o);
@@ -243,7 +243,7 @@ lua_Number lj_lib_checknum(lua_State *L, int narg)
 int32_t lj_lib_checkint(lua_State *L, int narg)
 {
   TValue *o = L->base + narg-1;
-  if (!(o < L->top && lj_strscan_numberobj(o)))
+  if (!(o < L->top && lj_strscan_numberobjL(L, o)))
     lj_err_argt(L, narg, LUA_TNUMBER);
   if (LJ_LIKELY(tvisint(o))) {
     return intV(o);

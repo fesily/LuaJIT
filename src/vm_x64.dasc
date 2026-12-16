@@ -2153,7 +2153,8 @@ static void build_subroutines(BuildCtx *ctx)
   |6:
   |  movsd xmm1, qword [BASE+RA*8-8]
   |7:
-  |  sseop xmm0, xmm1
+  |  sseop xmm1, xmm0
+  |  movaps xmm0, xmm1
   |  add RAd, 1
   |  jmp <5
   |.endmacro
@@ -2834,9 +2835,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  neg CARG2d
   |  call extern lj_err_trace		// (lua_State *L, int errcode)
 #ifdef STARVEJIT
-  |8:  // Execute deferred lj_trace_flushall once safely back in interpreter.
-  |  cmp byte [DISPATCH+DISPATCH_GL(sj_ccall_depth)], 0
-  |  jnz <7
+  |8:  // Execute deferred stack sync/relocation and lj_trace_flushall once safely back in interpreter.
   |  mov SAVE_PC, PC
   |  mov CARG2d, MULTRES
   |  mov CARG1, L:RB
@@ -2910,7 +2909,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  // Win64 x64: CARG1=rcx (L), CARG2=rdx (c_base), CARG3=r8d (nres1), CARG4=r9 (entry)
   |  endbr
   |  saveregs
-  |  mov SAVE_ERRF, 0
+  |  mov SAVE_ERRF, -1
   |  mov SAVE_NRES, CARG3d
   |  mov SAVE_L, CARG1
   |  mov r15, CARG1			// r15 = L (Tier-1 ABI)
@@ -2950,7 +2949,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  // (lua_State *L, TValue *varg_base, int nres1, void *entry)
   |  endbr
   |  saveregs
-  |  mov SAVE_ERRF, 0
+  |  mov SAVE_ERRF, -1
   |  mov SAVE_NRES, CARG3d
   |  mov SAVE_L, CARG1
   |  mov r15, CARG1			// r15 = L (Tier-1 ABI)

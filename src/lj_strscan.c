@@ -11,6 +11,9 @@
 #include "lj_obj.h"
 #include "lj_char.h"
 #include "lj_strscan.h"
+#ifdef STARVEJIT
+#include "sj_msvcr90_strtod.h"
+#endif
 
 /* -- Scanning numbers ---------------------------------------------------- */
 
@@ -408,6 +411,9 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     const uint8_t *sp, *dp = NULL;
     uint32_t dig = 0, hasdig = 0, x = 0;
     int32_t ex = 0;
+#ifdef STARVEJIT
+    int ex_sat = 0;
+#endif
 
     /* Determine base and skip leading zeros. */
     if (LJ_UNLIKELY(*p <= '0')) {
@@ -464,11 +470,45 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
       if (!lj_char_isdigit(*p)) return STRSCAN_ERROR;
       xx = (*p++ & 15);
       while (lj_char_isdigit(*p)) {
+#ifdef STARVEJIT
+	/* PUC-Rio Lua 5.1.4 strtod() overflows/underflows huge exponents
+	** (e.g. 1e1048576 -> inf, 1e-1048576 -> 0, 0e1048576 -> 0) instead of
+	** rejecting them as syntax/scan errors. Keep normal xx < STRSCAN_MAXEXP
+	** on the fast loop; widen on the cold path to handle huge cancelling
+	** displacements (e.g. 0.<1M zeros>1e10485760 -> +inf). */
+	if (LJ_LIKELY(xx < STRSCAN_MAXEXP)) {
+	  xx = xx * 10 + (*p & 15);
+	  p++;
+	} else {
+	  uint64_t xx64 = xx;
+	  uint64_t cap = (uint64_t)len * 4u + 8192u;
+	  int64_t signed_xx, net_ex;
+	  do {
+	    if (xx64 < cap)
+	      xx64 = xx64 * 10 + (*p & 15);
+	    p++;
+	  } while (lj_char_isdigit(*p));
+	  signed_xx = negx ? -(int64_t)xx64 : (int64_t)xx64;
+	  net_ex = (int64_t)ex + signed_xx +
+		   (base == 16 ? (int64_t)dig * 4 : (int64_t)dig);
+	  if (net_ex > 4096)
+	    ex_sat = 1;
+	  else if (net_ex < -4096)
+	    ex_sat = -1;
+	  else
+	    ex = (int32_t)((int64_t)ex + signed_xx);
+	  goto exp_done;
+	}
+#else
 	xx = xx * 10 + (*p & 15);
 	if (xx >= STRSCAN_MAXEXP) return STRSCAN_ERROR;
 	p++;
+#endif
       }
       ex += negx ? (int32_t)(~xx+1u) : (int32_t)xx;
+#ifdef STARVEJIT
+    exp_done:;
+#endif
     }
 
     /* Parse suffix. */
@@ -513,9 +553,19 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     }
 
     /* Dispatch to base-specific parser. */
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(ex_sat != 0)) {
+      if (dig == 0 || ex_sat < 0)
+	o->n = neg ? -0.0 : 0.0;
+      else if (neg)
+	setminfV(o);
+      else
+	setpinfV(o);
+    } else
+#endif
     if (base == 0 && !(fmt == STRSCAN_NUM || fmt == STRSCAN_IMAG))
       return strscan_oct(sp, o, fmt, neg, dig);
-    if (base == 16)
+    else if (base == 16)
       fmt = strscan_hex(sp, o, fmt, opt, ex, neg, dig);
     else if (base == 2)
       fmt = strscan_bin(sp, o, fmt, opt, ex, neg, dig);
@@ -549,6 +599,52 @@ int LJ_FASTCALL lj_strscan_number(GCstr *str, TValue *o)
 	     "bad scan format");
   if (fmt == STRSCAN_INT) setitype(o, LJ_TISNUM);
   return (fmt != STRSCAN_ERROR);
+}
+#endif
+
+#ifdef STARVEJIT
+/* Apply MSVCR90.dll strtod() rounding on already-validated decimal float
+** strings (STARVEJIT-62). Pure-C, zero-dependency, called only when
+** G(L)->sj_msvcr90_strtod != 0. */
+void sj_strscan_apply_msvcr90(const char *s, MSize len, TValue *o)
+{
+  const char *p = s, *pe = s + len;
+  const char *start;
+  int is_dec_float = 0;
+  MSize body_len;
+  while (p < pe && lj_char_isspace((unsigned char)*p)) p++;
+  if (p < pe && (*p == '+' || *p == '-')) p++;
+  if (p >= pe) return;
+  /* Exclude inf/nan, hex 0x..., and binary 0b... */
+  if (*p >= 'A') return;
+  if (*p == '0' && p + 1 < pe &&
+      (((p[1] | 0x20) == 'x') || ((p[1] | 0x20) == 'b')))
+    return;
+  start = p;
+  while (p < pe && !lj_char_isspace((unsigned char)*p)) {
+    char ch = *p;
+    if (ch == '.' || ch == 'e' || ch == 'E')
+      is_dec_float = 1;
+    p++;
+  }
+  body_len = (MSize)(p - start);
+  if (is_dec_float || body_len >= 16u) {
+    char *endp = NULL;
+    double d = sj_msvcr90_strtod(s, &endp, NULL);
+    if (endp >= p) {
+      while (endp < pe && lj_char_isspace((unsigned char)*endp)) endp++;
+      if (endp == pe && d == d)
+        setnumV(o, d);
+    }
+  }
+}
+
+int LJ_FASTCALL lj_strscan_num_msvcr90(GCstr *str, TValue *o)
+{
+  if (!lj_strscan_num(str, o))
+    return 0;
+  sj_strscan_apply_msvcr90(strdata(str), str->len, o);
+  return 1;
 }
 #endif
 

@@ -697,7 +697,11 @@ static size_t propagatemark(global_State *g)
     GCtrace *T = gco2trace(o);
     gc_traverse_trace(g, T);
     return ((sizeof(GCtrace)+7)&~7) + (T->nins-T->nk)*sizeof(IRIns) +
-	   T->nsnap*sizeof(SnapShot) + T->nsnapmap*sizeof(SnapEntry);
+	   T->nsnap*sizeof(SnapShot) + T->nsnapmap*sizeof(SnapEntry)
+#ifdef STARVEJIT
+	   + T->sj_tc_ovf_len*sizeof(SJSnapTcOvf)
+#endif
+	   ;
 #else
     lj_assertG(0, "bad GC type %d", gct);
     return 0;
@@ -891,7 +895,8 @@ static size_t sj_gc_obj_size(GCobj *o)
     return ((sizeof(GCtrace) + 7u) & ~(size_t)7u) +
            (size_t)(T->nins - T->nk) * sizeof(IRIns) +
            (size_t)T->nsnap * sizeof(SnapShot) +
-           (size_t)T->nsnapmap * sizeof(SnapEntry);
+           (size_t)T->nsnapmap * sizeof(SnapEntry) +
+           (size_t)T->sj_tc_ovf_len * sizeof(SJSnapTcOvf);
   }
 #endif
 #if LJ_HASFFI

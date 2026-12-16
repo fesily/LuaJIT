@@ -30,6 +30,9 @@
 #include "lj_vm.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include "lj_strscan.h"
+#endif
 
 #ifdef LUA_USE_ASSERT
 #include <stdio.h>

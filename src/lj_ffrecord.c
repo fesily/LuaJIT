@@ -493,7 +493,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
       err = lj_vm_mjit_direct_call_varg(L, varg_base, is_multres ? 0 : (int)(nwant + 1u),
                                         pt->sj_mjit_entry);
     } else {
-      err = lj_vm_pcall(L, c_base, is_multres ? 0 : (int)(nwant + 1u), 0);
+      err = lj_vm_pcall(L, c_base, is_multres ? 0 : (int)(nwant + 1u), -1);
     }
 
     cur_stack = tvref(L->stack);
@@ -514,6 +514,8 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
 
     if (LJ_UNLIKELY(err != 0)) {
       L->base = saved_base;
+      if (err == LUA_ERRRUN)
+        G2GG(g)->sj_err_handled = 1;
       lj_err_throw(L, err);
     }
 
@@ -1130,7 +1132,7 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
       break;
     case SJ_DARG_INT32:
       if (!tref_isinteger(tr))
-        tr = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM);
+        tr = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
       nargs_tr[i] = tr;
       break;
     case SJ_DARG_BOOL:
@@ -1163,9 +1165,9 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
       } else {
 #if LJ_64
         nargs_tr[i] = emitir(IRT(IR_CONV, IRT_I64), tr,
-                             (IRT_I64 << IRCONV_DSH) | IRT_NUM);
+                             (IRT_I64 << IRCONV_DSH) | IRT_NUM | IRCONV_ANY);
 #else
-        nargs_tr[i] = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM);
+        nargs_tr[i] = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
 #endif
       }
       break;
@@ -1419,6 +1421,7 @@ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
 
   /* Save call metadata and let interpreter execute fn->c.f(L) once. */
   J->sj_ccall_fn = J->fn;
+  J->sj_ccall_fn_tr = lj_ir_kfunc(J, J->fn);
   J->sj_ccall_caller_pt = funcproto(frame_func(frame - (cbase + 1 + LJ_FR2)));
   J->sj_ccall_retpc = retpc;
   J->sj_ccall_caller_lbase = frame_prevl(frame) + 1;
@@ -1439,6 +1442,48 @@ fallback:
   recff_nyi(J, rd);
 }
 
+#if SJ_HAS_MJIT
+/* Record-time structural leaf proof for Tier-2 -> Tier-1 bridging at
+** J->framedepth >= 2 (when intermediate inlined frames are not materialized
+** on L->stack). Only pure call-free, metamethod-free, runtime-error-free
+** protos may bridge at depth >= 2; J->framedepth == 1 stays unrestricted. */
+static int sj_proto_is_deep_safe(GCproto *pt)
+{
+  if (LJ_UNLIKELY(!(pt->sj_mjit_flags & SJ_MJIT_F_DEEP_CHK))) {
+    const BCIns *bc = proto_bc(pt);
+    MSize i, sz = pt->sizebc;
+    int safe = 1;
+    pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_DEEP_CHK;
+    for (i = 0; i < sz; i++) {
+      switch (bc_op(bc[i])) {
+      case BC_ISEQS: case BC_ISNES:
+      case BC_ISEQN: case BC_ISNEN:
+      case BC_ISEQP: case BC_ISNEP:
+      case BC_ISTC: case BC_ISFC: case BC_IST: case BC_ISF:
+      case BC_MOV: case BC_NOT:
+      case BC_KSTR: case BC_KSHORT: case BC_KNUM: case BC_KPRI: case BC_KNIL:
+      case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
+      case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+      case BC_UGET: case BC_USETV: case BC_USETS: case BC_USETN: case BC_USETP:
+      case BC_UCLO: case BC_FNEW:
+      case BC_TNEW: case BC_TDUP:
+      case BC_JMP: case BC_LOOP: case BC_ILOOP: case BC_JLOOP:
+      case BC_RET: case BC_RET0: case BC_RET1: case BC_RETM:
+      case BC_FUNCF: case BC_IFUNCF: case BC_JFUNCF:
+        break;
+      default:
+        safe = 0;
+        break;
+      }
+      if (!safe) break;
+    }
+    if (safe)
+      pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_DEEP_SAFE;
+  }
+  return (pt->sj_mjit_flags & SJ_MJIT_F_DEEP_SAFE) != 0;
+}
+#endif
+
 /* Tier-2 -> Tier-1 Native Call Bridge recorder for PROTO_NOJIT / BC_IFUNCF /
 ** BC_FNEW-NYI fixed-arg Lua callees. Returns 1 if bridged (sets LJ_POST_MJITCALL),
 ** or 0 to fall back cleanly to normal abort. */
@@ -1454,13 +1499,26 @@ int lj_ffrecord_mjitcall(jit_State *J)
   BCReg cbase;
   int nwant;
   uint32_t i, nargs = J->maxslot;
+  TRef fn_tr;
+  GCobj *ou;
 
+  if (!J->pc || (bc_op(*J->pc) != BC_IFUNCF && bc_op(*J->pc) != BC_FUNCF))
+    return 0;
   if (!g->sj_mjit_enabled || !pt || !isluafunc(J->fn)) return 0;
   if ((g->hookmask & (LUA_MASKCALL|LUA_MASKRET|LUA_MASKLINE|LUA_MASKCOUNT))) return 0;
   if ((pt->flags & PROTO_VARARG) ||
       (pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED | SJ_MJIT_F_FAILED)))
     return 0;
   if (J->framedepth <= 0 || !frame_islua(frame)) return 0;
+  if (J->framedepth >= 2) {
+    cTValue *f = frame;
+    TValue *root_frame = J->L->base - J->baseslot + LJ_FR2;
+    if (!sj_proto_is_deep_safe(pt)) return 0;
+    while (f > root_frame) {
+      if (frame_ispcall(f)) return 0;
+      f = frame_prev(f);
+    }
+  }
   if (nargs > SJ_CCALL_MAXARGS) return 0;
   retpc = frame_pc(frame);
   callins = retpc[-1];
@@ -1473,6 +1531,31 @@ int lj_ffrecord_mjitcall(jit_State *J)
   } else {
     nwant = (int)bc_b(callins) - 1;
     if (nwant > SJ_CCALL_MAXRES) return 0;
+  }
+
+  /* Capture live callee closure TRef (never bake a stale kfunc for PROTO_CLC_POLY). */
+  fn_tr = J->base[-1 - LJ_FR2] & ~(TRef)TREF_FRAME;
+  if (!fn_tr || !tref_isfunc(fn_tr)) return 0;
+
+  /* Reject bridging if any real (non-preclosed) open upvalue aliases a live
+  ** trace slot (>= REF_BASE). Do NOT blacklist SJ_MJIT_F_NO_BRIDGE because
+  ** open-upvalue aliasing is caller-context-specific. */
+  {
+    TValue *root_base = J->L->base - J->baseslot;
+    TValue *trace_base = root_base + 1 + LJ_FR2;
+    ou = gcref(J->L->openupval);
+    while (ou != NULL) {
+      TValue *uvp = uvval(gco2uv(ou));
+      if (uvp < trace_base) break;
+      if (uvp >= root_base && uvp < root_base + 256) {
+        uint32_t aslot = (uint32_t)(uvp - root_base);
+        if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31))) {
+          ou = gcref(gco2uv(ou)->nextgc);
+          continue;
+        }
+      }
+      return 0;
+    }
   }
 
   /* Ensure callee is compiled in Tier-1 (takes ~3 us on first bridge). */
@@ -1492,8 +1575,24 @@ int lj_ffrecord_mjitcall(jit_State *J)
   J->mergesnap = 0;
   lj_snap_add(J);
 
+  /* Runtime open-upvalue guard: ensure no open upvalue aliases >= REF_BASE
+  ** before crossing into Tier-1. Guard failure exits cleanly to the pre-call snapshot. */
+  {
+    TRef trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+    TRef trou = emitir(IRT(IR_FLOAD, IRT_PGC), trl, IRFL_THREAD_OPENUPVAL);
+    if (ou == NULL) {
+      emitir(IRTG(IR_EQ, IRT_PGC), trou, lj_ir_knull(J, IRT_PGC));
+    } else {
+      TRef uv_v;
+      emitir(IRTG(IR_NE, IRT_PGC), trou, lj_ir_knull(J, IRT_PGC));
+      uv_v = emitir(IRT(IR_FLOAD, IRT_PGC), trou, IRFL_UV_V);
+      emitir(IRTG(IR_ULT, IRT_PGC), uv_v, REF_BASE);
+    }
+  }
+
   /* Save call metadata and pause recording until callee returns to retpc. */
   J->sj_ccall_fn = J->fn;
+  J->sj_ccall_fn_tr = fn_tr;
   J->sj_ccall_caller_pt = funcproto(frame_func(frame - (cbase + 1 + LJ_FR2)));
   J->sj_ccall_retpc = retpc;
   J->sj_ccall_caller_lbase = frame_prevl(frame) + 1;
@@ -1526,8 +1625,10 @@ void lj_ffrecord_post_ccall(jit_State *J)
   uint32_t is_multres = (J->sj_ccall_nwant < 0) ? 1u : 0u;
   uint32_t nwant, i, safe_ofs, meta, type_sig, arg_sig, has_alt = 0, alt_irt = 0;
   IRType rtypes[SJ_CCALL_MAXRES];
+  TRef saved_fn_tr = J->sj_ccall_fn_tr;
   TRef fn_tr, status;
 
+  J->sj_ccall_fn_tr = 0;
   J->sj_direct_match = NULL;
   g->sj_recording_ccall = 0;
 
@@ -1626,7 +1727,7 @@ void lj_ffrecord_post_ccall(jit_State *J)
     }
   }
 
-  fn_tr = lj_ir_kfunc(J, fn);
+  fn_tr = saved_fn_tr ? saved_fn_tr : lj_ir_kfunc(J, fn);
   status = lj_ir_call(J, IRCALL_sj_jit_ccall, fn_tr,
                       lj_ir_kint(J, (int32_t)meta),
                       lj_ir_kint(J, (int32_t)type_sig),
@@ -2009,7 +2110,7 @@ static void LJ_FASTCALL recff_tonumber(jit_State *J, RecordFFData *rd)
   if (tref_isnumber_str(tr)) {
     if (tref_isstr(tr)) {
       TValue tmp;
-      if (!lj_strscan_num(strV(&rd->argv[0]), &tmp)) {
+      if (!lj_strscan_numL(J->L, strV(&rd->argv[0]), &tmp)) {
 	recff_nyiu(J, rd);  /* Would need an inverted STRTO for this case. */
 	return;
       }
@@ -2555,8 +2656,8 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
             il > iu || (iu - il + 1LL) > 2147483647LL)
           lj_trace_err(J, LJ_TRERR_NYIFFU);
       }
-      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
-      tr2 = emitir(IRTI(IR_CONV), tr2, IRCONV_INT_NUM);
+      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM|IRCONV_ANY);
+      tr2 = emitir(IRTI(IR_CONV), tr2, IRCONV_INT_NUM|IRCONV_ANY);
       emitir(IRTGI(IR_LE), tr1, tr2);
       trspan = emitir(IRTGI(IR_SUBOV), tr2, tr1);
       trspan = emitir(IRTGI(IR_ADDOV), trspan, lj_ir_kint(J, 1));
@@ -2574,7 +2675,7 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
         if (iu < 1 || iu > 2147483647LL)
           lj_trace_err(J, LJ_TRERR_NYIFFU);
       }
-      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM);
+      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM|IRCONV_ANY);
       emitir(IRTGI(IR_GE), tr1, lj_ir_kint(J, 1));
       tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
       tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));

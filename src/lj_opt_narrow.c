@@ -516,7 +516,7 @@ static TRef conv_str_tonum(jit_State *J, TRef tr, TValue *o)
   if (tref_isstr(tr)) {
     tr = emitir(IRTG(IR_STRTO, IRT_NUM), tr, 0);
     /* Would need an inverted STRTO for this rare and useless case. */
-    if (!lj_strscan_num(strV(o), o))  /* Convert in-place. Value used below. */
+    if (!lj_strscan_numL(J->L, strV(o), o))  /* Convert in-place. Value used below. */
       lj_trace_err(J, LJ_TRERR_BADTYPE);  /* Punt if non-numeric. */
   }
   return tr;

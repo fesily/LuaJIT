@@ -28,7 +28,9 @@
 #include "lj_strfmt.h"
 #ifdef STARVEJIT
 #include "sj_luac51.h"
-#include "sj_msvcr90_strtod.h"
+#if LJ_HASJIT
+#include "lj_trace.h"
+#endif
 #endif
 
 /* Lua lexer token names. */
@@ -131,29 +133,8 @@ static void lex_number(LexState *ls, TValue *tv)
     ** literals (STARVEJIT-62: e.g. 1.3663645140947707e16, 7e22, 3e-324).
     ** Pure-C, zero-dependency, parse-time only; gated on global_State flag.
     */
-    if (LJ_UNLIKELY(G(ls->L)->sj_msvcr90_strtod && xp == 'e')) {
-      const char *s = ls->sb.b;
-      MSize len = sbuflen(&ls->sb) - 1;
-      if (!(len >= 2 && s[0] == '0' && (s[1] | 0x20) == 'b')) {
-        int is_dec_float = (len >= 16);
-        if (!is_dec_float) {
-          MSize i;
-          for (i = 0; i < len; i++) {
-            char ch = s[i];
-            if (ch == '.' || ch == 'e' || ch == 'E') {
-              is_dec_float = 1;
-              break;
-            }
-          }
-        }
-        if (is_dec_float) {
-          char *endp = NULL;
-          double d = sj_msvcr90_strtod(s, &endp, NULL);
-          if (endp == s + len && d == d)
-            setnumV(tv, d);
-        }
-      }
-    }
+    if (LJ_UNLIKELY(G(ls->L)->sj_msvcr90_strtod && xp == 'e'))
+      sj_strscan_apply_msvcr90(ls->sb.b, sbuflen(&ls->sb) - 1, tv);
 #endif
 #if LJ_HASFFI
   } else if (fmt != STRSCAN_ERROR) {
@@ -675,8 +656,18 @@ void lj_lex_init(lua_State *L)
 #ifdef STARVEJIT
 LUA_API void starvejit_set_msvcr90_strtod(lua_State *L, int enabled)
 {
+  uint8_t val;
   if (!L) return;
-  G(L)->sj_msvcr90_strtod = enabled ? 1u : 0u;
+  val = enabled ? 1u : 0u;
+  if (G(L)->sj_msvcr90_strtod != val) {
+    G(L)->sj_msvcr90_strtod = val;
+#if LJ_HASJIT
+    if (G(L)->sj_ccall_depth == 0 && tvref(G(L)->jit_base) == NULL)
+      lj_trace_flushall(L);
+    else
+      G(L)->sj_ccall_need_flush = 1;
+#endif
+  }
 }
 
 LUA_API int starvejit_get_msvcr90_strtod(lua_State *L)

@@ -26,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #if !LJ_TARGET_WINDOWS
 #include <sys/mman.h>
 #include <time.h>
@@ -1259,6 +1262,19 @@ static uint8_t mjit_classify_direct_ic(const SJDirectEntry *de, uint8_t *out_min
   return sig;
 }
 
+static LJ_AINLINE uint32_t mjit_num_to_u32(double d)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+  /* Hardware 64-bit truncating CVTTSD2SI: matches STUB_CALL_IC bit-for-bit
+  ** (preserving uint32_t hashes >= 0x80000000) without C float-cast UB. */
+  return (uint32_t)_mm_cvttsd_si64(_mm_set_sd(d));
+#else
+  if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+    return 0u;
+  return (uint32_t)(int64_t)d;
+#endif
+}
+
 /* Resolve the current registry binding on a Direct-Bridge cache miss. */
 static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *args,
                                 uint32_t nargs, TValue *dst, uint32_t nres1,
@@ -1380,7 +1396,7 @@ static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *
       break;
     case SJ_DARG_INT32:
       if (!av || !tvisnum(av)) return 0;
-      DC_SET_GPR((uint64_t)(uint32_t)lj_num2int(numV(av)));
+      DC_SET_GPR((uint64_t)mjit_num_to_u32(numV(av)));
       break;
     case SJ_DARG_BOOL:
       DC_SET_GPR((av && tvistruecond(av)) ? 1u : 0u);
@@ -1417,7 +1433,7 @@ static int mjit_try_direct_call(lua_State *L, TValue *base, GCfunc *fn, TValue *
       break;
     case SJ_DARG_NUM_OR_STRHASH:
       if (!av) return 0;
-      if (tvisnum(av)) DC_SET_GPR((uint64_t)(uint32_t)lj_num2int(numV(av)));
+      if (tvisnum(av)) DC_SET_GPR((uint64_t)mjit_num_to_u32(numV(av)));
       else if (tvisstr(av) && de->str_hash_fn)
         DC_SET_GPR((uint64_t)de->str_hash_fn(strVdata(av), strV(av)->len));
       else return 0;
@@ -2879,6 +2895,13 @@ static void e_cvttsd2si32_rx(MjitCtx *c, int gpr, int xmm)
   m_modrm_rr(c, gpr, xmm);
 }
 
+static void e_cvttsd2si64_rx(MjitCtx *c, int gpr, int xmm)
+{
+  lj_assertX(xmm >= 0 && xmm < 6, "MJIT XMM reg must be Win64-volatile (< 6)");
+  m_u8(c, 0xf2); m_rex(c, 1, gpr, 0, xmm); m_u8(c, 0x0f); m_u8(c, 0x2c);
+  m_modrm_rr(c, gpr, xmm);
+}
+
 static void e_cvtsi2sd32_xr(MjitCtx *c, int xmm, int gpr)
 {
   lj_assertX(xmm >= 0 && xmm < 6, "MJIT XMM reg must be Win64-volatile (< 6)");
@@ -3841,6 +3864,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
     e_cleartp(c, X_RCX);
     e_mov_rm(c, X_RCX, X_RCX, OFS_FN_ENV);
     e_mov_ri32(c, X_RSI, 1u << 16);
+    e_xor32_rr(c, X_R8, X_R8);			/* no IC ptr when entered via STUB_GSET */
     j_to_body = e_jmp_rel32(c);
 
     e_align16(c);
@@ -6215,7 +6239,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       e_mov_rm(c, X_RDX, X_R10, 8);
       j_dc_bail[nbail++] = e_check_num_reg(c, X_RDX, X_R11);
       e_movq_xr(c, 0, X_RDX);
-      e_cvttsd2si32_rx(c, NAT_ARG2, 0);
+      e_cvttsd2si64_rx(c, NAT_ARG2, 0);
       j_do_call[ndoc++] = e_jmp_rel32(c);
       /* 6: CIC_ARG_SBOOL_1 */
       e_patch_here(c, j_chk_a[3]);
@@ -6275,7 +6299,7 @@ static int mjit_emit_arena_stubs(SJMjitArena *a)
       {
         uint32_t j_notn = e_jcc_rel32(c, CC_AE);
         e_movq_xr(c, 0, X_RDX);
-        e_cvttsd2si32_rx(c, NAT_ARG2, 0);
+        e_cvttsd2si64_rx(c, NAT_ARG2, 0);
         j_do_call[ndoc++] = e_jmp_rel32(c);
         e_patch_here(c, j_notn);
       }

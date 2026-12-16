@@ -633,13 +633,13 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
   return lj_meta_tsetv(L, o, k, NULL);
 }
 
-static cTValue *str2num(cTValue *o, TValue *n)
+static cTValue *str2num(lua_State *L, cTValue *o, TValue *n)
 {
   if (tvisnum(o))
     return o;
   else if (tvisint(o))
     return (setnumV(n, (lua_Number)intV(o)), n);
-  else if (tvisstr(o) && lj_strscan_num(strV(o), n))
+  else if (tvisstr(o) && lj_strscan_numL(L, strV(o), n))
     return n;
   else
     return NULL;
@@ -652,8 +652,8 @@ TValue *lj_meta_arith(lua_State *L, TValue *ra, cTValue *rb, cTValue *rc,
   MMS mm = bcmode_mm(op);
   TValue tempb, tempc;
   cTValue *b, *c;
-  if ((b = str2num(rb, &tempb)) != NULL &&
-      (c = str2num(rc, &tempc)) != NULL) {  /* Try coercion first. */
+  if ((b = str2num(L, rb, &tempb)) != NULL &&
+      (c = str2num(L, rc, &tempc)) != NULL) {  /* Try coercion first. */
     setnumV(ra, lj_vm_foldarith(numV(b), numV(c), (int)mm-MM_add));
     return NULL;
   } else {
@@ -661,7 +661,7 @@ TValue *lj_meta_arith(lua_State *L, TValue *ra, cTValue *rb, cTValue *rc,
     if (tvisnil(mo)) {
       mo = lj_meta_lookup(L, rc, mm);
       if (tvisnil(mo)) {
-	if (str2num(rb, &tempb) == NULL) rc = rb;
+	if (str2num(L, rb, &tempb) == NULL) rc = rb;
 	lj_err_optype(L, rc, LJ_ERR_OPARITH);
 	return NULL;  /* unreachable */
       }
@@ -959,9 +959,9 @@ void lj_meta_call(lua_State *L, TValue *func, TValue *top)
 /* Helper for FORI. Coercion. */
 void LJ_FASTCALL lj_meta_for(lua_State *L, TValue *o)
 {
-  if (!lj_strscan_numberobj(o)) lj_err_msg(L, LJ_ERR_FORINIT);
-  if (!lj_strscan_numberobj(o+1)) lj_err_msg(L, LJ_ERR_FORLIM);
-  if (!lj_strscan_numberobj(o+2)) lj_err_msg(L, LJ_ERR_FORSTEP);
+  if (!lj_strscan_numberobjL(L, o)) lj_err_msg(L, LJ_ERR_FORINIT);
+  if (!lj_strscan_numberobjL(L, o+1)) lj_err_msg(L, LJ_ERR_FORLIM);
+  if (!lj_strscan_numberobjL(L, o+2)) lj_err_msg(L, LJ_ERR_FORSTEP);
   if (LJ_DUALNUM) {
     /* Ensure all slots are integers or all slots are numbers. */
     int32_t k[3];

@@ -16,6 +16,7 @@
 #include "lj_bc.h"
 #ifdef STARVEJIT
 #include "lj_ff.h"
+#include "lj_mjit.h"
 #endif
 #include "lj_strfmt.h"
 #if LJ_HASJIT
@@ -82,6 +83,17 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
   cTValue *frame, *nextframe, *bot = tvref(L->stack)+LJ_FR2;
   int32_t cur_slot = (int32_t)((L->base - 1) - tvref(L->stack));
   if (is_tail) *is_tail = 0;
+  if (LJ_UNLIKELY(level >= 1 &&
+                  (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
+                  G(L)->sj_active_ccall_fn != NULL &&
+                  isluafunc(G(L)->sj_active_ccall_fn))) {
+    funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+        (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+    if (G(L)->sj_recording_ccall)
+      G(L)->sj_ccall_reentered = 1;
+    if (G(L)->sj_ccall_depth > 0)
+      G(L)->sj_ccall_force_exit = 1;
+  }
   /* Prune any stale tail-call entries left above current stack frame (e.g. error unwind). */
   if (L->sj_tc_len > 0) {
     uint32_t old_len = L->sj_tc_len;
@@ -580,6 +592,16 @@ void lj_debug_shortname(char *out, GCstr *str, BCLine line)
 void lj_debug_addloc(lua_State *L, const char *msg,
 		     cTValue *frame, cTValue *nextframe)
 {
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(frame != NULL && nextframe != NULL &&
+                  G(L)->sj_recording_ccall &&
+                  G(L)->sj_active_ccall_fn != NULL &&
+                  isluafunc(G(L)->sj_active_ccall_fn))) {
+    funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+        (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+    G(L)->sj_ccall_reentered = 1;
+  }
+#endif
   if (frame) {
     GCfunc *fn = frame_func(frame);
     if (isluafunc(fn)) {
@@ -802,7 +824,11 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
 	ar->source = strdata(name);
 	lj_debug_shortname(ar->short_src, name, pt->firstline);
 	ar->linedefined = (int)firstline;
+#ifdef STARVEJIT
+	ar->lastlinedefined = (firstline == 0) ? 0 : (int)(firstline + pt->numline);
+#else
 	ar->lastlinedefined = (int)(firstline + pt->numline);
+#endif
 	ar->what = (firstline || !pt->numline) ? "Lua" : "main";
       } else {
 	ar->source = "=[C]";

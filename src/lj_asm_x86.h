@@ -1183,9 +1183,17 @@ static void asm_conv64(ASMState *as, IRIns *ir)
 static void asm_strto(ASMState *as, IRIns *ir)
 {
   /* Force a spill slot for the destination register (if any). */
+#ifdef STARVEJIT
+  CCallInfo ci = lj_ir_callinfo[IRCALL_lj_strscan_num];
+  IRRef args[2];
+  RegSet drop = RSET_SCRATCH;
+  if (LJ_UNLIKELY(J2G(as->J)->sj_msvcr90_strtod))
+    ci.func = (ASMFunction)lj_strscan_num_msvcr90;
+#else
   const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_strscan_num];
   IRRef args[2];
   RegSet drop = RSET_SCRATCH;
+#endif
   if ((drop & RSET_FPR) != RSET_FPR && ra_hasreg(ir->r))
     rset_set(drop, ir->r);  /* WIN64 doesn't spill all FPRs. */
   ra_evictset(as, drop);
@@ -1193,7 +1201,11 @@ static void asm_strto(ASMState *as, IRIns *ir)
   emit_rr(as, XO_TEST, RID_RET, RID_RET);  /* Test return status. */
   args[0] = ir->op1;      /* GCstr *str */
   args[1] = ASMREF_TMP1;  /* TValue *n  */
+#ifdef STARVEJIT
+  asm_gencall(as, &ci, args);
+#else
   asm_gencall(as, ci, args);
+#endif
   /* Store the result to the spill slot or temp slots. */
   emit_rmro(as, XO_LEA, ra_releasetmp(as, ASMREF_TMP1)|REX_64,
 	    RID_ESP, sps_scale(ir->s));
@@ -2846,10 +2858,40 @@ static void asm_intmin_max(ASMState *as, IRIns *ir, int cc)
   ra_left(as, dest, lref);
 }
 
+#ifdef STARVEJIT
+/* Lua 5.1 math.min/max semantics: (op2 < op1) ? op2 : op1 (and > for max).
+** x86 MINSD/MAXSD dst, src computes (dst < src) ? dst : src, so place op2 in
+** dst and op1 in src (0 extra instructions vs asm_fparith). */
+static void asm_fpmin_max(ASMState *as, IRIns *ir, x86Op xo)
+{
+  IRRef lref = ir->op2;
+  IRRef rref = ir->op1;
+  RegSet allow = RSET_FPR;
+  Reg dest;
+  Reg right = IR(rref)->r;
+  if (ra_hasreg(right)) {
+    rset_clear(allow, right);
+    ra_noweak(as, right);
+  }
+  dest = ra_dest(as, ir, allow);
+  if (lref == rref) {
+    right = dest;
+  } else if (ra_noreg(right)) {
+    right = asm_fuseload(as, rref, rset_clear(allow, dest));
+  }
+  emit_mrm(as, xo, dest, right);
+  ra_left(as, dest, lref);
+}
+#endif
+
 static void asm_min(ASMState *as, IRIns *ir)
 {
   if (irt_isnum(ir->t))
+#ifdef STARVEJIT
+    asm_fpmin_max(as, ir, XO_MINSD);
+#else
     asm_fparith(as, ir, XO_MINSD);
+#endif
   else
     asm_intmin_max(as, ir, CC_G);
 }
@@ -2857,7 +2899,11 @@ static void asm_min(ASMState *as, IRIns *ir)
 static void asm_max(ASMState *as, IRIns *ir)
 {
   if (irt_isnum(ir->t))
+#ifdef STARVEJIT
+    asm_fpmin_max(as, ir, XO_MAXSD);
+#else
     asm_fparith(as, ir, XO_MAXSD);
+#endif
   else
     asm_intmin_max(as, ir, CC_L);
 }

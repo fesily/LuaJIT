@@ -97,6 +97,20 @@ typedef struct SJSlabSuper {
 #endif
 #endif
 
+#ifdef STARVEJIT
+typedef struct SJDeferredStackEntry {
+  lua_State *owner_L;
+  TValue *ptr;
+  TValue *baseline;
+  size_t bytes;
+} SJDeferredStackEntry;
+
+typedef struct SJDeferredStack {
+  struct SJDeferredStack *next;
+  SJDeferredStackEntry e;
+} SJDeferredStack;
+#endif
+
 /* Global state, main thread and extra fields are allocated together. */
 typedef struct GG_State {
   lua_State L;				/* Main thread. */
@@ -150,8 +164,22 @@ typedef struct GG_State {
   uint32_t sj_diag_last_trace_no;
   uint32_t sj_diag_last_abort_code;
   char     sj_diag_last_trace_loc[128];
+  /* Cold re-entry diagnostics, Tier-1 error-handler flag, and deferred stack free list
+  ** (kept after bcff so GG_State.J.ksimd stays within the 10-bit lj_ir_ggfload FOLD limit). */
+  void (*sj_direct_reentry_cb)(lua_State *L, void *retaddr);
+  uint8_t sj_direct_reentry_warned;
+  uint8_t sj_err_handled;
+  uint8_t sj_def_stack_n;
+  SJDeferredStackEntry sj_def_stacks[8];
+  SJDeferredStack *sj_def_stack_ovf;
+  SJDeferredStack *sj_def_stack_ovf_tail;
 #endif
 } GG_State;
+
+#if defined(STARVEJIT) && LJ_HASJIT
+/* Guard against global_State growth pushing J.ksimd past lj_ir_ggfload's 10-bit FOLD key limit. */
+LJ_STATIC_ASSERT(offsetof(GG_State, J.ksimd) + sizeof(((GG_State *)0)->J.ksimd) - sizeof(TValue) <= 0x3ff * 4);
+#endif
 
 #define GG_OFS(field)	((int)offsetof(GG_State, field))
 #define G2GG(gl)	((GG_State *)((char *)(gl) - GG_OFS(g)))

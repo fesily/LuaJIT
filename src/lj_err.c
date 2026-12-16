@@ -965,6 +965,12 @@ void LJ_FASTCALL lj_err_stkov(lua_State *L)
 /* Rethrow error after doing a trace exit. */
 LJ_NOINLINE void LJ_FASTCALL lj_err_trace(lua_State *L, int errcode)
 {
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(L2GG(L)->sj_err_handled)) {
+    L2GG(L)->sj_err_handled = 0;
+    lj_err_throw(L, errcode);
+  }
+#endif
   if (errcode == LUA_ERRRUN)
     lj_err_run(L);
   else

@@ -243,11 +243,19 @@ typedef struct SnapShot {
   uint8_t sj_tc_slot[2]; /* Relative baseslots with recorded tail calls. */
   uint8_t sj_tc_cnt[2];  /* Tail call count at each recorded baseslot. */
   uint8_t sj_flags;      /* R30A-P6.1: SJ_SNAP_HAS_SINK etc. */
+  uint8_t sj_tc_ovf_idx; /* 0 = none, 1..255 = 1-based index into T->sj_tc_ovf[]. */
 #endif
 } SnapShot;
 
 #ifdef STARVEJIT
 #define SJ_SNAP_HAS_SINK	0x01u
+
+/* Compact optional tail-call overflow record for snapshots with >2 active entries. */
+typedef struct SJSnapTcOvf {
+  uint8_t len;		/* Number of extra entries (1..6, for indices 2..7). */
+  uint8_t slot[6];	/* Extra relative baseslots (indices 2..7). */
+  uint8_t cnt[6];	/* Extra tail-call counts (indices 2..7). */
+} SJSnapTcOvf;
 #endif
 
 #define SNAPCOUNT_DONE	255	/* Already compiled and linked a side trace. */
@@ -408,6 +416,8 @@ typedef struct GCtrace {
   MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
   MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
   MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
+  SJSnapTcOvf *sj_tc_ovf;	/* Optional tail-call snapshot overflow array (NULL in 99.9%). */
+  uint16_t sj_tc_ovf_len;	/* Entry count in sj_tc_ovf[]. */
 #endif
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
@@ -633,6 +643,10 @@ typedef struct jit_State {
   SnapShot *snapbuf;	/* Temp. snapshot buffer. */
   SnapEntry *snapmapbuf;  /* Temp. snapshot map buffer. */
   MSize sizesnapmap;	/* Size of temp. snapshot map buffer. */
+#ifdef STARVEJIT
+  SJSnapTcOvf *sj_tc_ovfbuf; /* Temp. tail-call overflow snapshot buffer. */
+  MSize sj_sizetcovf;	/* Size of temp. tail-call overflow buffer. */
+#endif
 
   PostProc postproc;	/* Required post-processing after execution. */
 #if LJ_SOFTFP32 || (LJ_32 && LJ_HASFFI)
