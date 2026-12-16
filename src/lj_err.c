@@ -866,17 +866,32 @@ LJ_NOINLINE void lj_err_mem(lua_State *L)
     TValue *base = tvref(G(L)->jit_base);
     if (base) L->base = base;
   }
-  if (curr_funcisL(L)
+  if (curr_funcisL(L)) {
+    TValue *min_top = curr_topL(L);
 #ifdef STARVEJIT
-      && !(L->cframe != NULL && cframe_nres(cframe_raw(L->cframe)) < 0 &&
-           L->base - 1 < restorestack(L, -cframe_nres(cframe_raw(L->cframe))))
+    void *cf = cframe_raw(L->cframe);
+    if (cf != NULL && cframe_nres(cf) < 0 &&
+        cframe_nres(cf) >= -(int32_t)(L->stacksize * (MSize)sizeof(TValue)) &&
+        L->base - 1 < restorestack(L, -cframe_nres(cf))) {
+      TValue *maxst = tvref(L->maxstack);
+      TValue *stlim = tvref(L->stack) + L->stacksize - 1;
+      if (min_top > maxst || L->top > maxst)
+        L->top = maxst;
+      else if (L->top < min_top)
+        L->top = min_top;
+      if (L->top < L->base)
+        L->top = L->base;
+      if (LJ_UNLIKELY(L->top > stlim))
+        L->top = stlim;
+    } else
 #endif
-     ) {
-    L->top = curr_topL(L);
-    if (LJ_UNLIKELY(L->top > tvref(L->maxstack))) {
-      /* The current Lua frame violates the stack. Replace it with a dummy. */
-      L->top = L->base;
-      setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+    {
+      L->top = min_top;
+      if (LJ_UNLIKELY(L->top > tvref(L->maxstack))) {
+        /* The current Lua frame violates the stack. Replace it with a dummy. */
+        L->top = L->base;
+        setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+      }
     }
   }
   setstrV(L, L->top++, lj_err_str(L, LJ_ERR_ERRMEM));

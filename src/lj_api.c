@@ -181,6 +181,56 @@ static LJ_AINLINE int sj_direct_reentry_guard_top_cp(lua_State *L)
   return LUA_OK;
 }
 
+static LJ_NOINLINE void sj_push_err_tv_nothrow(lua_State *api_L, cTValue *err_tv)
+{
+  if (api_L->top >= tvref(api_L->maxstack)) {
+    if (lj_state_cpgrowstack(api_L, 1) != LUA_OK) {
+      api_L->top--;
+      setnilV(api_L->top);
+    }
+  }
+  {
+    TValue *stend = tvref(api_L->stack) + api_L->stacksize;
+    if (LJ_UNLIKELY(api_L->top >= stend))
+      api_L->top = stend - 1;
+  }
+  copyTV(api_L, api_L->top, err_tv);
+  api_L->top++;
+}
+
+static LJ_NOINLINE int sj_direct_reentry_prepare_cur_cp(lua_State *api_L,
+                                                        int pop_slots)
+{
+  global_State *g = G(api_L);
+  lua_State *cur_L;
+  int status;
+  if (g->sj_in_jit_ccall || tvref(g->jit_base) == NULL ||
+      gcref(g->cur_L) == NULL)
+    return LUA_OK;
+  cur_L = gco2th(gcref(g->cur_L));
+  status = sj_direct_reentry_guard_top_cp_slow(cur_L);
+  if (LJ_UNLIKELY(status != LUA_OK)) {
+    if (api_L != cur_L) {
+      TValue err_tv;
+      copyTV(api_L, &err_tv, cur_L->top - 1);
+      if (pop_slots >= 0) {
+        TValue *dst = api_L->top - pop_slots;
+        cur_L->top--;
+        setnilV(cur_L->top);
+        lj_func_closeuv(api_L, dst);
+        copyTV(api_L, dst, &err_tv);
+        api_L->top = dst + 1;
+      } else {
+        sj_push_err_tv_nothrow(api_L, &err_tv);
+        cur_L->top--;
+        setnilV(cur_L->top);
+      }
+    }
+    return status;
+  }
+  return LUA_OK;
+}
+
 static LJ_AINLINE void sj_direct_reentry_guard_top(lua_State *L)
 {
   global_State *g = G(L);
@@ -226,8 +276,15 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st,
   if (LJ_UNLIKELY(g->sj_in_jit_ccall || tvref(g->jit_base) != NULL)) {
     jit_State *J = G2J(g);
     SJDirectReentryCB fire_cb = NULL;
-    if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0 && gcref(g->cur_L) != NULL))
+    if (!g->sj_in_jit_ccall && gcref(g->cur_L) != NULL) {
+      /* Ensure outer trace thread cur_L has raised L->top above live trace
+      ** slots BEFORE capturing st->jit_base and st->saved_stack so both come
+      ** from the same post-growth stack allocation generation. */
+      sj_direct_reentry_guard_top_slow(gco2th(gcref(g->cur_L)));
+    } else if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0 &&
+                           gcref(g->cur_L) != NULL)) {
       sj_state_sync_and_relocate_deferred(gco2th(gcref(g->cur_L)));
+    }
     st->active = 1;
     st->vmstate = g->vmstate;
     st->jit_base = g->jit_base;
@@ -235,6 +292,7 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st,
     st->prev_in_ccall = g->sj_in_jit_ccall;
     st->bumped_depth = 0;
     st->saved_force_exit = 0;
+    st->safe_top_ofs = 0;
     st->saved_active_fn = NULL;
     if (g->sj_in_jit_ccall) {
       st->was_direct = 0;
@@ -256,9 +314,17 @@ static void sj_ccall_reenter_begin(lua_State *L, SJCCallReenterState *st,
       ** GCfunc*, and suppress GC across re-entry.
       */
       TValue *jb = tvref(g->jit_base);
+      MSize safe_slots;
+      TValue *safe_top;
       st->was_direct = 1;
       st->saved_L = gco2th(gcref(g->cur_L));
       st->saved_stack = tvref(st->saved_L->stack);
+      safe_slots = sj_direct_reentry_compute_safe_slots(st->saved_L, g, jb);
+      safe_top = jb + safe_slots;
+      if (safe_top < st->saved_L->base)
+        safe_top = st->saved_L->base;
+      st->safe_top_ofs = (safe_top > st->saved_stack)
+                           ? (MSize)(safe_top - st->saved_stack) : 0;
       st->saved_active_fn = g->sj_active_ccall_fn;
       st->saved_force_exit = g->sj_ccall_force_exit;
       g->sj_active_ccall_fn = NULL;
@@ -308,12 +374,15 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
     {
       TValue *cur_st = tvref(st->saved_L->stack);
       if (st->was_direct) {
-        if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0)) {
+        if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0 &&
+                        sj_state_has_deferred_for(st->saved_L))) {
           TValue *p = st->saved_L->top;
+          TValue *min_p = cur_st + st->safe_top_ofs;
           TValue *pend = cur_st + st->saved_L->stacksize;
-          if (p < cur_st) p = cur_st;
+          if (p < min_p) p = min_p;
           while (p < pend)
             setnilV(p++);
+          sj_state_set_deferred_safe_top(st->saved_L, st->safe_top_ofs);
         }
         setmref(g->jit_base,
                 (TValue *)((char *)tvref(st->jit_base) +
@@ -1841,8 +1910,16 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
   }
 #if defined(STARVEJIT) && LJ_HASJIT
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
-                  tvref(g->jit_base) != NULL))
+                  tvref(g->jit_base) != NULL)) {
+    if (tvref(g->jit_base) != NULL && !g->sj_in_jit_ccall) {
+      status = sj_direct_reentry_prepare_cur_cp(L, nargs + 1);
+      if (LJ_UNLIKELY(status != LUA_OK)) {
+        hook_restore(g, oldh);
+        return status;
+      }
+    }
     sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
+  }
 #endif
   status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
 #if defined(STARVEJIT) && LJ_HASJIT
@@ -1881,14 +1958,17 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
 #if defined(STARVEJIT) && LJ_HASJIT
-  status = sj_direct_reentry_guard_top_cp(L);
-  if (LJ_UNLIKELY(status != LUA_OK)) {
-    hook_restore(g, oldh);
-    return status;
-  }
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
-                  tvref(g->jit_base) != NULL))
+                  tvref(g->jit_base) != NULL)) {
+    if (tvref(g->jit_base) != NULL && !g->sj_in_jit_ccall) {
+      status = sj_direct_reentry_prepare_cur_cp(L, -1);
+      if (LJ_UNLIKELY(status != LUA_OK)) {
+        hook_restore(g, oldh);
+        return status;
+      }
+    }
     sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
+  }
 #endif
   status = lj_vm_cpcall(L, func, ud, cpcall);
 #if defined(STARVEJIT) && LJ_HASJIT
@@ -1980,6 +2060,13 @@ LUA_API int lua_resume(lua_State *L, int nargs)
                     tvref(g->jit_base) != NULL)) {
       SJCCallReenterState sj_st;
       int status;
+      if (tvref(g->jit_base) != NULL && !g->sj_in_jit_ccall) {
+        status = sj_direct_reentry_prepare_cur_cp(L, -1);
+        if (LJ_UNLIKELY(status != LUA_OK)) {
+          L->status = (uint8_t)status;
+          return status;
+        }
+      }
       sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
       status = lj_vm_resume(L,
         L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
@@ -1992,6 +2079,16 @@ LUA_API int lua_resume(lua_State *L, int nargs)
       L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
       0, 0);
   }
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(tvref(G(L)->jit_base) != NULL && !G(L)->sj_in_jit_ccall &&
+                  gcref(G(L)->cur_L) == obj2gco(L))) {
+    TValue err_tv;
+    (void)sj_direct_reentry_guard_top_cp_slow(L);
+    setstrV(L, &err_tv, lj_err_str(L, LJ_ERR_COSUSP));
+    sj_push_err_tv_nothrow(L, &err_tv);
+    return LUA_ERRRUN;
+  }
+#endif
   L->top = L->base;
   setstrV(L, L->top, lj_err_str(L, LJ_ERR_COSUSP));
   incr_top(L);
@@ -2477,6 +2574,7 @@ LUA_API void starvejit_table_gather_ints(lua_State *L, int src_idx,
 ** Returns: 0 = proven nil, 1 = found non-nil (*out_val set), 2 = indeterminate.
 */
 static int sj_probe_table_str_field_ex(GCtab *t, GCstr *key, GCstr *mm_idx,
+                                       GCstr *mm_mt,
                                        GCfunc *prop_index_fn,
                                        GCstr *prop_store_key,
                                        cTValue **out_val)
@@ -2502,9 +2600,13 @@ static int sj_probe_table_str_field_ex(GCtab *t, GCstr *key, GCstr *mm_idx,
       }
       if (prop_index_fn && prop_store_key && !out_val &&
           tvisfunc(idx) && funcV(idx) == prop_index_fn) {
-        cTValue *pstore = lj_tab_getstr(t, prop_store_key);
+        cTValue *mmv = lj_tab_getstr(mt, mm_mt);
+        cTValue *pstore;
         cTValue *mtval;
         GCtab *mtmt;
+        if (mmv && !tvisnil(mmv))
+          return 2;  /* Conservative: __metatable redirects getmetatable(t). */
+        pstore = lj_tab_getstr(t, prop_store_key);
         if (!pstore || !tvistab(pstore))
           return 2;  /* Conservative: missing or non-table property store. */
         {
@@ -2558,7 +2660,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
                                          const char *prop_store_key)
 {
   global_State *g;
-  GCstr *mm_idx, *s_field, *s_child, *s_pstore = NULL;
+  GCstr *mm_idx, *mm_mt, *s_field, *s_child, *s_pstore = NULL;
   GCfunc *prop_fn = NULL;
   cTValue *map_tv, *inst_tv;
   GCtab *map, *inst;
@@ -2566,6 +2668,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
   if (!L || !field) return 1;
   g = G(L);
   mm_idx = mmname_str(g, MM_index);
+  mm_mt = mmname_str(g, MM_metatable);
   s_field = lj_str_newz(L, field);
   s_child = child_table ? lj_str_newz(L, child_table) : NULL;
 
@@ -2592,12 +2695,12 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
   if (!tvistab(inst_tv)) return 1;
   inst = tabV(inst_tv);
 
-  if (sj_probe_table_str_field_ex(inst, s_field, mm_idx, prop_fn, s_pstore, NULL) != 0)
+  if (sj_probe_table_str_field_ex(inst, s_field, mm_idx, mm_mt, prop_fn, s_pstore, NULL) != 0)
     return 1;
 
   if (s_child) {
     cTValue *sub_tv = NULL;
-    int rc = sj_probe_table_str_field_ex(inst, s_child, mm_idx, NULL, NULL, &sub_tv);
+    int rc = sj_probe_table_str_field_ex(inst, s_child, mm_idx, mm_mt, NULL, NULL, &sub_tv);
     if (rc == 0) return 0;
     if (rc != 1 || !sub_tv || !tvistab(sub_tv)) return 1;
     {
@@ -2611,7 +2714,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
           if (!tvisnil(&slots[i])) {
             if (!tvistab(&slots[i])) return 1;
             if (sj_probe_table_str_field_ex(tabV(&slots[i]), s_field, mm_idx,
-                                            prop_fn, s_pstore, NULL) != 0)
+                                            mm_mt, prop_fn, s_pstore, NULL) != 0)
               return 1;
           }
         }
@@ -2624,7 +2727,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
         if (!tvisnil(elem)) {
           if (!tvistab(elem)) return 1;
           if (sj_probe_table_str_field_ex(tabV(elem), s_field, mm_idx,
-                                          prop_fn, s_pstore, NULL) != 0)
+                                          mm_mt, prop_fn, s_pstore, NULL) != 0)
             return 1;
         }
       }
@@ -2633,7 +2736,7 @@ LUA_API int starvejit_has_child_field_ex(lua_State *L, int map_idx,
         if (!tvisnil(elem)) {
           if (!tvistab(elem)) return 1;
           if (sj_probe_table_str_field_ex(tabV(elem), s_field, mm_idx,
-                                          prop_fn, s_pstore, NULL) != 0)
+                                          mm_mt, prop_fn, s_pstore, NULL) != 0)
             return 1;
         }
       }
@@ -2813,6 +2916,7 @@ LUA_API void *starvejit_newuserdata_mt_push(lua_State *L, size_t sz, int mt_ref)
 
 static int sj_check_one_comp_no_field(cTValue *elem, GCstr *s_field,
                                       GCstr *s_under, GCstr *mm_idx,
+                                      GCstr *mm_mt,
                                       const void *class_idx_fn,
                                       const void **mt_ptrs, uint8_t *mt_states,
                                       uint32_t mt_mask)
@@ -2854,8 +2958,11 @@ static int sj_check_one_comp_no_field(cTValue *elem, GCstr *s_field,
             st = (!mv || tvisnil(mv)) ? SJ_COMP_MT_SAFE : SJ_COMP_MT_UNSAFE;
           } else if (class_idx_fn != NULL && tvisfunc(idx_tv) &&
                      (const void *)funcV(idx_tv) == class_idx_fn) {
-            cTValue *mv = lj_tab_getstr(mt, s_field);
-            st = (!mv || tvisnil(mv)) ? SJ_COMP_MT_PROP : SJ_COMP_MT_UNSAFE;
+            cTValue *mtv = lj_tab_getstr(mt, mm_mt);
+            if (!mtv || tvisnil(mtv)) {
+              cTValue *mv = lj_tab_getstr(mt, s_field);
+              st = (!mv || tvisnil(mv)) ? SJ_COMP_MT_PROP : SJ_COMP_MT_UNSAFE;
+            }
           }
         }
       }
@@ -2899,7 +3006,7 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
   global_State *g;
   cTValue *map_tv, *inst_tv, *comps_tv;
   GCtab *inst, *comps;
-  GCstr *s_comps, *s_field, *s_under, *mm_idx;
+  GCstr *s_comps, *s_field, *s_under, *mm_idx, *mm_mt;
   uint32_t i, asize, hmask;
 
   if (LJ_UNLIKELY(!L || !field_name))
@@ -2926,6 +3033,7 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
   s_field = lj_str_new(L, field_name, field_len);
   s_under = lj_str_new(L, "_", 1);
   mm_idx = mmname_str(g, MM_index);
+  mm_mt = mmname_str(g, MM_metatable);
 
   asize = comps->asize;
 #if LJ_GC64
@@ -2935,8 +3043,8 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
     for (i = 0; i < sh->nkeys; i++) {
       if (!tvisnil(&slots[i])) {
         int r = sj_check_one_comp_no_field(&slots[i], s_field, s_under, mm_idx,
-                                           class_idx_fn, mt_ptrs, mt_states,
-                                           mt_mask);
+                                           mm_mt, class_idx_fn, mt_ptrs,
+                                           mt_states, mt_mask);
         if (r <= 0)
           return r;
       }
@@ -2949,8 +3057,8 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
     for (i = 0; i < asize; i++) {
       if (!tvisnil(&arr[i])) {
         int r = sj_check_one_comp_no_field(&arr[i], s_field, s_under, mm_idx,
-                                           class_idx_fn, mt_ptrs, mt_states,
-                                           mt_mask);
+                                           mm_mt, class_idx_fn, mt_ptrs,
+                                           mt_states, mt_mask);
         if (r <= 0)
           return r;
       }
@@ -2962,8 +3070,8 @@ LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
     for (i = 0; i <= hmask; i++) {
       if (!tvisnil(&node[i].val)) {
         int r = sj_check_one_comp_no_field(&node[i].val, s_field, s_under, mm_idx,
-                                           class_idx_fn, mt_ptrs, mt_states,
-                                           mt_mask);
+                                           mm_mt, class_idx_fn, mt_ptrs,
+                                           mt_states, mt_mask);
         if (r <= 0)
           return r;
       }

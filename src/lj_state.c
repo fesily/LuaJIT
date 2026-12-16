@@ -396,13 +396,16 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
     ** instead of unwinding the outer JIT trace via err_unwind_win_jit. */
     lua_State *cur_L = gcref(saved_cur_L) ? gco2th(gcref(saved_cur_L)) : L;
     TValue *saved_cur_st = tvref(cur_L->stack);
+    TValue *saved_cur_base = cur_L->base;
     TValue *saved_jb = tvref(g->jit_base);
+    ptrdiff_t cur_delta;
     int32_t saved_vmstate = g->vmstate;
     uint8_t bumped = 0;
     if (g->sj_ccall_depth < 255u) {
       g->sj_ccall_depth++;
       bumped = 1;
     }
+    cur_L->base = saved_jb;
     setmref(g->jit_base, NULL);
     setvmstate(g, INTERP);
     status = lj_vm_cpcall(L, NULL, &need, cpgrowstack);
@@ -410,9 +413,9 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
       setgcrefr(g->cur_L, saved_cur_L);
     if (bumped && g->sj_ccall_depth > 0)
       g->sj_ccall_depth--;
-    setmref(g->jit_base,
-            (TValue *)((char *)saved_jb +
-                       ((char *)tvref(cur_L->stack) - (char *)saved_cur_st)));
+    cur_delta = (char *)tvref(cur_L->stack) - (char *)saved_cur_st;
+    cur_L->base = (TValue *)((char *)saved_cur_base + cur_delta);
+    setmref(g->jit_base, (TValue *)((char *)saved_jb + cur_delta));
     g->vmstate = saved_vmstate;
     return status;
   }
@@ -514,6 +517,25 @@ void sj_state_set_deferred_safe_top(lua_State *L, MSize safe_top_ofs)
     if (node->e.owner_L == L && node->e.safe_top_ofs < safe_top_ofs)
       node->e.safe_top_ofs = safe_top_ofs;
   }
+}
+
+int sj_state_has_deferred_for(lua_State *L)
+{
+  GG_State *GG;
+  uint8_t i;
+  SJDeferredStack *node;
+  if (LJ_UNLIKELY(L == NULL))
+    return 0;
+  GG = L2GG(L);
+  for (i = 0; i < GG->sj_def_stack_n; i++) {
+    if (GG->sj_def_stacks[i].owner_L == L)
+      return 1;
+  }
+  for (node = GG->sj_def_stack_ovf; node != NULL; node = node->next) {
+    if (node->e.owner_L == L)
+      return 1;
+  }
+  return 0;
 }
 
 static void sj_sync_one_deferred_entry(lua_State *L, global_State *g,
