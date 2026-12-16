@@ -105,9 +105,10 @@ lj_ctype.o: lj_ctype.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
 lj_debug.o: lj_debug.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
  lj_err.h lj_errmsg.h lj_debug.h lj_buf.h lj_gc.h lj_str.h lj_tab.h \
  lj_state.h lj_frame.h lj_bc.h lj_ff.h lj_ffdef.h lj_strfmt.h lj_jit.h lj_ir.h
-sj_luac51.o: sj_luac51.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
+sj_luac51.o sj_luac51_dyn.o: sj_luac51.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
  lj_gc.h lj_err.h lj_errmsg.h lj_buf.h lj_str.h lj_tab.h lj_bc.h lj_lex.h \
- lj_strfmt.h lj_debug.h lj_jit.h lj_ir.h lj_dispatch.h lj_bcdef.h sj_luac51.h
+ lj_strfmt.h lj_debug.h lj_jit.h lj_ir.h lj_dispatch.h lj_bcdef.h sj_luac51.h \
+ luac51/01_format_reader.inc luac51/02_transpiler.inc luac51/03_emitter_dump.inc
 lj_dispatch.o: lj_dispatch.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
  lj_err.h lj_errmsg.h lj_buf.h lj_gc.h lj_str.h lj_func.h lj_tab.h \
  lj_meta.h lj_debug.h lj_state.h lj_frame.h lj_bc.h lj_ff.h lj_ffdef.h \
@@ -155,7 +156,10 @@ lj_mjit.o lj_mjit_dyn.o: lj_mjit.c sj_page_policy.h sj_profiler.h lj_mjit.h lj_o
  lj_def.h lj_arch.h lj_bc.h lj_err.h lj_errmsg.h lj_gc.h lj_func.h \
  lj_tab.h lj_str.h lj_meta.h lj_state.h lj_frame.h lj_dispatch.h lj_ff.h \
  lj_ffdef.h lj_ffrecord.h lj_vm.h lj_debug.h lj_jit.h lj_ir.h lj_trace.h \
- luajit.h
+ luajit.h mjit/01_arena_unwind.inc mjit/02_runtime_helpers.inc \
+ mjit/03_x64_emitter.inc mjit/04_stubs_table_arith.inc \
+ mjit/05_stubs_call_dispatch.inc mjit/06_stubs_iter_alloc_t2.inc \
+ mjit/07_bc_compiler.inc
 lj_meta.o lj_meta_dyn.o: lj_meta.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h lj_gc.h \
  lj_err.h lj_errmsg.h lj_buf.h lj_str.h lj_tab.h lj_meta.h lj_frame.h \
  lj_bc.h lj_vm.h lj_strscan.h lj_strfmt.h lj_lib.h lj_dispatch.h lj_ff.h \
@@ -189,11 +193,13 @@ lj_prng.o: lj_prng.c lj_def.h lua.h luaconf.h lj_arch.h lj_prng.h
 lj_profile.o: lj_profile.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
  lj_buf.h lj_gc.h lj_str.h lj_frame.h lj_bc.h lj_debug.h lj_dispatch.h \
  lj_jit.h lj_ir.h lj_trace.h lj_traceerr.h lj_profile.h luajit.h sj_profiler.h
-sj_profiler.o: sj_profiler.c sj_profiler.h lj_obj.h lua.h luaconf.h \
+sj_profiler.o sj_profiler_dyn.o: sj_profiler.c sj_profiler.h lj_obj.h lua.h luaconf.h \
  lj_def.h lj_arch.h lj_gc.h lj_err.h lj_debug.h lj_frame.h lj_str.h \
  lj_tab.h lj_state.h lj_bc.h lj_bcdef.h lj_ff.h lj_ffdef.h lj_ir.h \
  lj_jit.h lj_trace.h lj_traceerr.h lj_snap.h lj_profile.h luajit.h \
- lauxlib.h
+ lauxlib.h profiler/01_core_platform.inc profiler/02_hooks_zone_gc_jit.inc \
+ profiler/03_samplers_lifecycle.inc profiler/04_writers.inc \
+ profiler/05_lua_api.inc
 sj_dst_core_fast.o sj_dst_core_fast_dyn.o: sj_dst_core_fast.c lua.h luaconf.h luajit.h
 lj_record.o lj_record_dyn.o: lj_record.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
  lj_err.h lj_errmsg.h lj_str.h lj_tab.h lj_meta.h lj_frame.h lj_bc.h \
@@ -246,6 +252,7 @@ ljamalg.o: ljamalg.c lua.h luaconf.h lauxlib.h lj_assert.c lj_obj.h \
  lj_alloc.h luajit.h sj_profiler.h lj_dispatch.c lj_ccallback.h lj_profile.h \
  lj_vmevent.c lj_vmmath.c lj_strscan.c lj_strfmt.c lj_strfmt_num.c \
  lj_serialize.c lj_serialize.h lj_api.c lj_profile.c sj_profiler.c sj_profiler.h sj_dst_core_fast.c lj_lex.c lualib.h \
+ lj_mjit.c mjit/*.inc profiler/*.inc sj_luac51.c luac51/*.inc \
  lj_parse.h lj_parse.c lj_bcread.c lj_bcdump.h lj_bcwrite.c lj_load.c \
  lj_ctype.c lj_cdata.c lj_cconv.h lj_cconv.c lj_ccall.c lj_ccall.h \
  lj_ccallback.c lj_target.h lj_target_*.h lj_mcode.h lj_carith.c \
