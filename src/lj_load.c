@@ -23,6 +23,7 @@
 #include "lj_bcdump.h"
 #include "lj_parse.h"
 #ifdef STARVEJIT
+#include "lj_strfmt.h"
 #include "sj_luac51.h"
 #if LJ_HASJIT
 #include "lj_dispatch.h"
@@ -55,6 +56,17 @@ static TValue *cpparser(lua_State *L, lua_CFunction dummy, void *ud)
       lj_err_throw(L, LUA_ERRSYNTAX);
     }
   }
+#ifdef STARVEJIT
+  if (bc && LJ_UNLIKELY(G(L)->sj_disallow_bytecode)) {
+    const char *name = ls->chunkarg;
+    if (*name == '@' || *name == '=')
+      name++;
+    else if (*name == LUA_SIGNATURE[0])
+      name = "binary string";
+    lj_strfmt_pushf(L, "%s: Disallowed functionality in precompiled chunk", name);
+    lj_err_throw(L, LUA_ERRSYNTAX);
+  }
+#endif
   pt = bc ? lj_bcread(ls) : lj_parse(ls);
   if (ls->fr2 == LJ_FR2) {
     fn = lj_func_newL_empty(L, pt, tabref(L->env));
@@ -157,6 +169,20 @@ LUA_API int lua_load(lua_State *L, lua_Reader reader, void *data,
 {
   return lua_loadx(L, reader, data, chunkname, NULL);
 }
+
+#ifdef STARVEJIT
+LUA_API void starvejit_set_disallow_bytecode(lua_State *L, int enabled)
+{
+  if (!L) return;
+  G(L)->sj_disallow_bytecode = enabled ? 1u : 0u;
+}
+
+LUA_API int starvejit_get_disallow_bytecode(lua_State *L)
+{
+  if (!L) return 0;
+  return (int)G(L)->sj_disallow_bytecode;
+}
+#endif
 
 typedef struct FileReaderCtx {
   FILE *fp;

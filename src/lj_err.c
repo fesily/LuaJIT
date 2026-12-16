@@ -999,9 +999,15 @@ LJ_NOINLINE void lj_err_msg(lua_State *L, ErrMsg em)
 LJ_NOINLINE void lj_err_lex(lua_State *L, GCstr *src, const char *tok,
 			    BCLine line, ErrMsg em, va_list argp)
 {
+#ifdef STARVEJIT
+  char buff[80];  /* PUC-Rio Lua 5.1.4 llex.c MAXSRC = 80 (verified in Klei DST). */
+  const char *msg;
+  lj_debug_shortname_n(buff, src, line, sizeof(buff));
+#else
   char buff[LUA_IDSIZE];
   const char *msg;
   lj_debug_shortname(buff, src, line);
+#endif
   msg = lj_strfmt_pushvf(L, err2msg(em), argp);
   msg = lj_strfmt_pushf(L, "%s:%d: %s", buff, line, msg);
   if (tok)

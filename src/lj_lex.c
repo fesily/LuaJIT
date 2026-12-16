@@ -28,33 +28,7 @@
 #include "lj_strfmt.h"
 #ifdef STARVEJIT
 #include "sj_luac51.h"
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-typedef double (*sj_msvcr90_strtod_fn)(const char *, char **);
-
-static sj_msvcr90_strtod_fn sj_get_msvcr90_strtod(void)
-{
-  static FARPROC cached = NULL;
-  static const uintptr_t k_none = (uintptr_t)1;
-  FARPROC p = cached;
-  if (LJ_UNLIKELY(p == NULL)) {
-    HMODULE h = GetModuleHandleA("MSVCR90.dll");
-    p = h ? GetProcAddress(h, "strtod") : NULL;
-    if (p == NULL) p = (FARPROC)k_none;
-    cached = p;
-  }
-  if (p == (FARPROC)k_none) return NULL;
-  {
-    union { FARPROC fp; sj_msvcr90_strtod_fn fn; } u;
-    u.fp = p;
-    return u.fn;
-  }
-}
-#endif
+#include "sj_msvcr90_strtod.h"
 #endif
 
 /* Lua lexer token names. */
@@ -152,19 +126,29 @@ static void lex_number(LexState *ls, TValue *tv)
     setitype(tv, LJ_TISNUM);
   } else if (fmt == STRSCAN_NUM) {
     /* Already in correct format. */
-#if defined(STARVEJIT) && defined(_WIN32)
-    /* Match Klei Win64 DST's MSVCR90.dll strtod() tie-breaking on long decimal
-    ** float literals (STARVEJIT-62: e.g. 1.3663645140947707e16). Parse-time
-    ** only; skipped for short/hex/binary tokens and when MSVCR90.dll is absent.
+#ifdef STARVEJIT
+    /* Match Klei Win64 DST's MSVCR90.dll strtod() rounding on decimal float
+    ** literals (STARVEJIT-62: e.g. 1.3663645140947707e16, 7e22, 3e-324).
+    ** Pure-C, zero-dependency, parse-time only; gated on global_State flag.
     */
-    if (LJ_UNLIKELY(xp == 'e' && sbuflen(&ls->sb) - 1 >= 16)) {
+    if (LJ_UNLIKELY(G(ls->L)->sj_msvcr90_strtod && xp == 'e')) {
       const char *s = ls->sb.b;
       MSize len = sbuflen(&ls->sb) - 1;
-      if (!(s[0] == '0' && (s[1] | 0x20) == 'b')) {
-        sj_msvcr90_strtod_fn fn = sj_get_msvcr90_strtod();
-        if (fn) {
+      if (!(len >= 2 && s[0] == '0' && (s[1] | 0x20) == 'b')) {
+        int is_dec_float = (len >= 16);
+        if (!is_dec_float) {
+          MSize i;
+          for (i = 0; i < len; i++) {
+            char ch = s[i];
+            if (ch == '.' || ch == 'e' || ch == 'E') {
+              is_dec_float = 1;
+              break;
+            }
+          }
+        }
+        if (is_dec_float) {
           char *endp = NULL;
-          double d = fn(s, &endp);
+          double d = sj_msvcr90_strtod(s, &endp, NULL);
           if (endp == s + len && d == d)
             setnumV(tv, d);
         }
@@ -687,4 +671,18 @@ void lj_lex_init(lua_State *L)
     s->reserved = (uint8_t)(i+1);
   }
 }
+
+#ifdef STARVEJIT
+LUA_API void starvejit_set_msvcr90_strtod(lua_State *L, int enabled)
+{
+  if (!L) return;
+  G(L)->sj_msvcr90_strtod = enabled ? 1u : 0u;
+}
+
+LUA_API int starvejit_get_msvcr90_strtod(lua_State *L)
+{
+  if (!L) return 0;
+  return (int)G(L)->sj_msvcr90_strtod;
+}
+#endif
 

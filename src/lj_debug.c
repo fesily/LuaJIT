@@ -497,6 +497,54 @@ const char *lj_debug_funcname(lua_State *L, cTValue *frame, const char **name)
 /* -- Source code locations ----------------------------------------------- */
 
 /* Generate shortened source name. */
+#ifdef STARVEJIT
+void lj_debug_shortname_n(char *out, GCstr *str, BCLine line, size_t bufflen)
+{
+  const char *src = strdata(str);
+  if (*src == '=') {
+    strncpy(out, src+1, bufflen);  /* Remove first char. */
+    out[bufflen-1] = '\0';  /* Ensures null termination. */
+  } else if (*src == '@') {  /* Output "source", or "...source". */
+    size_t max = bufflen - sizeof(" '...' ");
+    size_t len;
+    src++;  /* Skip the `@' */
+    len = strlen(src);
+    if (len > max) {
+      src += len - max;  /* Get last part of file name. */
+      *out++ = '.'; *out++ = '.'; *out++ = '.';
+    }
+    strcpy(out, src);
+  } else if (line == ~(BCLine)0) {  /* Output [builtin:name]. */
+    size_t len;  /* Length, up to first control char. */
+    for (len = 0; len < bufflen-12; len++)
+      if (((const unsigned char *)src)[len] < ' ') break;
+    strcpy(out, "[builtin:"); out += 9;
+    if (src[len] != '\0') {  /* Must truncate? */
+      if (len > bufflen-15) len = bufflen-15;
+      memcpy(out, src, len); out += len;
+      strcpy(out, "..."); out += 3;
+    } else {
+      memcpy(out, src, len); out += len;
+    }
+    strcpy(out, "]");
+  } else {  /* Output [string "string"] matching PUC-Rio Lua 5.1.4 luaO_chunkid. */
+    size_t max = bufflen - sizeof(" [string \"...\"] ");
+    size_t len = strcspn(src, "\n\r");
+    if (len > max) len = max;
+    memcpy(out, "[string \"", 9); out += 9;
+    memcpy(out, src, len); out += len;
+    if (src[len] != '\0') {  /* Must truncate? */
+      memcpy(out, "...", 3); out += 3;
+    }
+    memcpy(out, "\"]", 3);
+  }
+}
+
+void lj_debug_shortname(char *out, GCstr *str, BCLine line)
+{
+  lj_debug_shortname_n(out, str, line, LUA_IDSIZE);
+}
+#else
 void lj_debug_shortname(char *out, GCstr *str, BCLine line)
 {
   const char *src = strdata(str);
@@ -526,6 +574,7 @@ void lj_debug_shortname(char *out, GCstr *str, BCLine line)
     strcpy(out, line == ~(BCLine)0 ? "]" : "\"]");
   }
 }
+#endif
 
 /* Add current location of a frame to error message. */
 void lj_debug_addloc(lua_State *L, const char *msg,

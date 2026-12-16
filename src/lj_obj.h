@@ -1040,6 +1040,8 @@ typedef struct global_State {
   uint8_t sj_no_shape;            /* R33A: STARVEJIT_NO_SHAPE=1 kill-switch (fills pad). */
 #endif
   uint8_t sj_ffi_lex_allow;       /* Non-zero only during plugin chunk lexing for 1LL/1i literals. */
+  uint8_t sj_disallow_bytecode;   /* Non-zero in DST injection: reject \x1b precompiled chunks. */
+  uint8_t sj_msvcr90_strtod;      /* Non-zero in Win64 DST: match MSVCR90.dll strtod() rounding. */
   GCtab *sj_g_std_env;            /* R31A-P5b: mainthread(g)->env once armed (NULL until armed). */
   uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
   void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */

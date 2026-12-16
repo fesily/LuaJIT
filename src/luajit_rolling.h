@@ -298,5 +298,15 @@ LUA_API int luaSJ_in_jit(lua_State *L);
 #define STARVEJIT_HAS_FFI_LEX_ALLOW 1
 LUA_API int starvejit_set_ffi_lex_allow(lua_State *L, int allow);
 
+/* Reject precompiled (\x1b) bytecode chunks identically to Klei DST. */
+#define STARVEJIT_HAS_DISALLOW_BYTECODE 1
+LUA_API void starvejit_set_disallow_bytecode(lua_State *L, int enabled);
+LUA_API int starvejit_get_disallow_bytecode(lua_State *L);
+
+/* Match Win64 DST's MSVCR90.dll strtod() rounding on decimal float literals. */
+#define STARVEJIT_HAS_MSVCR90_STRTOD 1
+LUA_API void starvejit_set_msvcr90_strtod(lua_State *L, int enabled);
+LUA_API int starvejit_get_msvcr90_strtod(lua_State *L);
+
 #error "DO NOT USE luajit_rolling.h -- only include build-generated luajit.h"
 #endif

@@ -46,6 +46,10 @@ LJ_FUNC const char *lj_debug_slotname(GCproto *pt, const BCIns *pc,
 LJ_FUNC const char *lj_debug_funcname(lua_State *L, cTValue *frame,
 				      const char **name);
 LJ_FUNC void lj_debug_shortname(char *out, GCstr *str, BCLine line);
+#ifdef STARVEJIT
+LJ_FUNC void lj_debug_shortname_n(char *out, GCstr *str, BCLine line,
+				  size_t bufflen);
+#endif
 LJ_FUNC void lj_debug_addloc(lua_State *L, const char *msg,
 			     cTValue *frame, cTValue *nextframe);
 LJ_FUNC void lj_debug_pushloc(lua_State *L, GCproto *pt, BCPos pc);
