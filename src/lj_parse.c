@@ -1920,6 +1920,25 @@ static int sj_slot_unused_after(FuncState *fs, uint8_t slot,
   return 1;
 }
 
+static int sj_uv_survives_loop(FuncState *fs, BCPos fnew_pc,
+                               BCPos startpc, BCPos endpc)
+{
+  BCPos p, lim = endpc < fs->pc ? endpc : fs->pc;
+  for (p = fnew_pc; p < lim; p++) {
+    BCIns ins = fs->bcbase[p].ins;
+    if (bcmode_d(bc_op(ins)) == BCMjump) {
+      ptrdiff_t j = bc_j(ins);
+      if (j < 0) {
+        ptrdiff_t tgt = (ptrdiff_t)p + 1 + j;
+        BCPos ntgt = tgt > 0 ? (BCPos)tgt : 0;
+        if (ntgt <= fnew_pc && startpc <= ntgt)
+          return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
 {
   VarInfo *vstack = fs->ls->vstack;
@@ -1974,7 +1993,10 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
 	  fnew_pc >= vstack[vidx].startpc &&
 	  vstack[vidx].last_write_pc < min_pc) {
 	if (!(vstack[vidx].info & VSTACK_UV_RW)) {
-	  pre = PROTO_UV_PRECLOSE;
+	  if (!in_loop ||
+	      !sj_uv_survives_loop(fs, fnew_pc, vstack[vidx].startpc,
+				   vstack[vidx].endpc))
+	    pre = PROTO_UV_PRECLOSE;
 	} else if (!in_loop &&
 		   sj_slot_unused_after(fs, vstack[vidx].slot,
 					fnew_pc, vstack[vidx].endpc)) {
@@ -1984,7 +2006,10 @@ static void fs_fixup_uv2(FuncState *fs, GCproto *pt, ptrdiff_t kidx)
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | pre;
     } else {
       uint16_t pre = ((vstack[vidx].info & (VSTACK_SELF_FN | VSTACK_UV_CAPM)) ||
-		      (fnew_pc != 0 && fnew_pc < vstack[vidx].startpc))
+		      (fnew_pc != 0 && fnew_pc < vstack[vidx].startpc) ||
+		      (in_loop &&
+		       sj_uv_survives_loop(fs, fnew_pc, vstack[vidx].startpc,
+					   vstack[vidx].endpc)))
 		     ? 0 : PROTO_UV_PRECLOSE;
       uv[i] = vstack[vidx].slot | PROTO_UV_LOCAL | PROTO_UV_IMMUTABLE | pre;
     }

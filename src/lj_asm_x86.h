@@ -914,6 +914,17 @@ static void asm_retf(ASMState *as, IRIns *ir)
 #else
   emit_gmroi(as, XG_ARITHi(XOg_CMP), base, -4, ptr2addr(pc));
 #endif
+#ifdef STARVEJIT
+  if (!rset_test(RSET_SCRATCH, base)) {
+    IRRef ref;
+    for (ref = as->stopins + 1; ref < as->curins; ref++) {
+      if (IR(ref)->o == IR_CALLXS) {
+        ra_rematk(as, REF_BASE);
+        break;
+      }
+    }
+  }
+#endif
 }
 
 /* -- Buffer operations --------------------------------------------------- */
@@ -3419,7 +3430,7 @@ static void asm_stack_check(ASMState *as, BCReg topslot,
   if (!as->parent && exitno < as->T->nsnap)
     as->T->snap[exitno].sj_pic_reg = 0xfe;  /* Root stack check shares exitno; not PIC-exclusive. */
 #endif
-  emit_jcc(as, CC_B, exitstub_addr(as->J, exitno));
+  emit_jcc(as, CC_L, exitstub_addr(as->J, exitno));
   if (allow == RSET_EMPTY)  /* Restore temp. register. */
     emit_rmro(as, XO_MOV, r|REX_64, RID_ESP, 0);
   else

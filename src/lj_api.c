@@ -60,20 +60,10 @@
 ** Advance L->top safely above the live frame & trace topslot ceiling on the
 ** cold path only (zero instructions added to the IR_CALLXS hot path).
 */
-static LJ_NOINLINE void sj_direct_reentry_guard_top_slow(lua_State *L)
+static MSize sj_direct_reentry_compute_safe_slots(lua_State *L,
+                                                  global_State *g, TValue *jb)
 {
-  global_State *g = G(L);
-  TValue *jb;
-  TValue *safe_top;
   MSize safe_slots = 0;
-  /* Only guard the thread currently executing the trace. */
-  if (g->sj_in_jit_ccall || L != gco2th(gcref(g->cur_L)))
-    return;
-  if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
-    sj_state_sync_and_relocate_deferred(L);
-  jb = tvref(g->jit_base);
-  if (!jb)
-    return;
   /* 1. Active Lua frame at jit_base. */
   if (jb > tvref(L->stack) + LJ_FR2) {
     cTValue *frame = jb - 1;
@@ -81,15 +71,20 @@ static LJ_NOINLINE void sj_direct_reentry_guard_top_slow(lua_State *L)
     if (o && o->gch.gct == ~LJ_TFUNC && isluafunc(&o->fn))
       safe_slots = (MSize)funcproto(&o->fn)->framesize;
   }
-  /* 2. Active compiled trace's topslot + startpt framesize (covers inlined frames). */
+  /* 2. Active compiled trace's topslot + all snapshots + startpt framesize. */
   if (g->vmstate > 0) {
     jit_State *J = G2J(g);
     TraceNo tn = (TraceNo)g->vmstate;
     if (tn < J->sizetrace) {
       GCtrace *T = traceref(J, tn);
       if (T) {
+        SnapNo s;
         if ((MSize)T->topslot > safe_slots)
           safe_slots = (MSize)T->topslot;
+        for (s = 0; s < T->nsnap; s++) {
+          if ((MSize)T->snap[s].topslot > safe_slots)
+            safe_slots = (MSize)T->snap[s].topslot;
+        }
         if (gcref(T->startpt)) {
           MSize sfsz = (MSize)gco2pt(gcref(T->startpt))->framesize;
           if (sfsz > safe_slots)
@@ -99,7 +94,24 @@ static LJ_NOINLINE void sj_direct_reentry_guard_top_slow(lua_State *L)
     }
   }
   /* Conservative margin above all live frame/trace slots. */
-  safe_slots += 4u;
+  return safe_slots + 4u;
+}
+
+static LJ_NOINLINE void sj_direct_reentry_guard_top_slow(lua_State *L)
+{
+  global_State *g = G(L);
+  TValue *jb;
+  TValue *safe_top;
+  MSize safe_slots;
+  /* Only guard the thread currently executing the trace. */
+  if (g->sj_in_jit_ccall || L != gco2th(gcref(g->cur_L)))
+    return;
+  if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+    sj_state_sync_and_relocate_deferred(L);
+  jb = tvref(g->jit_base);
+  if (!jb)
+    return;
+  safe_slots = sj_direct_reentry_compute_safe_slots(L, g, jb);
   safe_top = jb + safe_slots;
   if (safe_top < L->base)
     safe_top = L->base;
@@ -115,7 +127,58 @@ static LJ_NOINLINE void sj_direct_reentry_guard_top_slow(lua_State *L)
         safe_top = L->base;
     }
     L->top = safe_top;
+    if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+      sj_state_set_deferred_safe_top(L, (MSize)(safe_top - tvref(L->stack)));
   }
+}
+
+static LJ_NOINLINE int sj_direct_reentry_guard_top_cp_slow(lua_State *L)
+{
+  global_State *g = G(L);
+  TValue *jb;
+  TValue *safe_top;
+  MSize safe_slots;
+  if (g->sj_in_jit_ccall || L != gco2th(gcref(g->cur_L)))
+    return LUA_OK;
+  if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+    sj_state_sync_and_relocate_deferred(L);
+  jb = tvref(g->jit_base);
+  if (!jb)
+    return LUA_OK;
+  safe_slots = sj_direct_reentry_compute_safe_slots(L, g, jb);
+  safe_top = jb + safe_slots;
+  if (safe_top < L->base)
+    safe_top = L->base;
+  g->sj_ccall_need_flush = 1;
+  if (L->top < safe_top) {
+    if (safe_top >= tvref(L->maxstack)) {
+      MSize need = (MSize)(safe_top - tvref(L->maxstack)) + LUA_MINSTACK + 4u;
+      int status;
+      /* Place L->top at the reserved error slot above maxstack so any OOM/stkov
+      ** error pushed by lj_state_cpgrowstack never clobbers live trace slots. */
+      if (L->top < tvref(L->maxstack))
+        L->top = tvref(L->maxstack);
+      status = lj_state_cpgrowstack(L, need);
+      if (LJ_UNLIKELY(status != LUA_OK))
+        return status;
+      jb = tvref(g->jit_base);
+      safe_top = jb + safe_slots;
+      if (safe_top < L->base)
+        safe_top = L->base;
+    }
+    L->top = safe_top;
+    if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+      sj_state_set_deferred_safe_top(L, (MSize)(safe_top - tvref(L->stack)));
+  }
+  return LUA_OK;
+}
+
+static LJ_AINLINE int sj_direct_reentry_guard_top_cp(lua_State *L)
+{
+  global_State *g = G(L);
+  if (LJ_UNLIKELY(tvref(g->jit_base) != NULL && !g->sj_in_jit_ccall))
+    return sj_direct_reentry_guard_top_cp_slow(L);
+  return LUA_OK;
 }
 
 static LJ_AINLINE void sj_direct_reentry_guard_top(lua_State *L)
@@ -245,6 +308,13 @@ static void sj_ccall_reenter_end(lua_State *L, SJCCallReenterState *st)
     {
       TValue *cur_st = tvref(st->saved_L->stack);
       if (st->was_direct) {
+        if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0)) {
+          TValue *p = st->saved_L->top;
+          TValue *pend = cur_st + st->saved_L->stacksize;
+          if (p < cur_st) p = cur_st;
+          while (p < pend)
+            setnilV(p++);
+        }
         setmref(g->jit_base,
                 (TValue *)((char *)tvref(st->jit_base) +
                            ((char *)cur_st - (char *)st->saved_stack)));
@@ -402,14 +472,27 @@ LUA_API int lua_status(lua_State *L)
 
 static LJ_AINLINE int api_checkstack(lua_State *L, int size)
 {
+  if (size > LUAI_MAXCSTACK)
+    return 0;  /* Stack overflow. */
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(sj_direct_reentry_guard_top_cp(L) != LUA_OK)) {
+    L->top--;
+    setnilV(L->top);
+    return 0;
+  }
+#else
   sj_direct_reentry_guard_top(L);
-  if (size > LUAI_MAXCSTACK || (L->top - L->base + size) > LUAI_MAXCSTACK) {
+#endif
+  if ((L->top - L->base + size) > LUAI_MAXCSTACK) {
     return 0;  /* Stack overflow. */
   } else if (size > 0) {
     int avail = (int)(mref(L->maxstack, TValue) - L->top);
     if (LJ_UNLIKELY(size > avail) &&
 	lj_state_cpgrowstack(L, (MSize)(size - avail)) != LUA_OK) {
       L->top--;
+#ifdef STARVEJIT
+      setnilV(L->top);
+#endif
       return 0;  /* Out of memory. */
     }
   }
@@ -728,7 +811,7 @@ LUALIB_API lua_Number luaL_optnumber(lua_State *L, int idx, lua_Number def)
     return numberVnum(o);
   else if (tvisnil(o))
     return def;
-  else if (!(tvisstr(o) && lj_strscan_num(strV(o), &tmp)))
+  else if (!(tvisstr(o) && lj_strscan_numL(L, strV(o), &tmp)))
     lj_err_argt(L, idx, LUA_TNUMBER);
   return numV(&tmp);
 }
@@ -1798,7 +1881,11 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
 #if defined(STARVEJIT) && LJ_HASJIT
-  sj_direct_reentry_guard_top(L);
+  status = sj_direct_reentry_guard_top_cp(L);
+  if (LJ_UNLIKELY(status != LUA_OK)) {
+    hook_restore(g, oldh);
+    return status;
+  }
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
                   tvref(g->jit_base) != NULL))
     sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
@@ -1918,10 +2005,12 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
   global_State *g = G(L);
   int res = 0;
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0)) {
+  if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_ccall_depth > 0 ||
+                  tvref(g->jit_base) != NULL)) {
     if (what == LUA_GCSTOP || what == LUA_GCRESTART ||
         what == LUA_GCCOLLECT || what == LUA_GCSTEP) {
-      sj_ccall_blacklist(L, g->sj_active_ccall_fn);
+      if (g->sj_recording_ccall || g->sj_in_jit_ccall)
+        sj_ccall_blacklist(L, g->sj_active_ccall_fn);
       if (g->sj_recording_ccall)
         g->sj_ccall_reentered = 1;
       if (g->sj_ccall_depth > 0) {
@@ -1930,10 +2019,29 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
           g->sj_saved_gc_threshold = LJ_MAX_MEM;
           return 0;
         } else if (what == LUA_GCRESTART) {
-          g->sj_saved_gc_threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;
+          g->sj_saved_gc_threshold = g->gcgen.auto_gc_disabled
+            ? LJ_MAX_MEM
+            : (data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total);
           return 0;
         }
         return 0;  /* Defer collect/step until trace exits; registers hold live objects. */
+      }
+      if (tvref(g->jit_base) != NULL) {
+        g->sj_ccall_need_flush = 1;
+        if (what == LUA_GCSTOP) {
+          lj_gc_mark_fin_dirty(g);
+          g->gc.threshold = LJ_MAX_MEM;
+          g->gc.genflags &= (uint8_t)~LJ_GC_GEN_MINORPEND;
+          return 0;
+        } else if (what == LUA_GCRESTART) {
+          lj_gc_mark_fin_dirty(g);
+          if (g->gcgen.auto_gc_disabled)
+            g->gc.threshold = LJ_MAX_MEM;
+          else
+            g->gc.threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;
+          return 0;
+        }
+        return 0;  /* Defer collect/step while trace registers hold unanchored GC objects. */
       }
     }
   }

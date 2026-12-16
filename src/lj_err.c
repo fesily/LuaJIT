@@ -828,6 +828,7 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
 #ifdef STARVEJIT
   if (LJ_UNLIKELY(g->sj_in_jit_ccall))
     sj_ccall_abort_cleanup(g);
+  L2GG(L)->sj_err_handled = 0;
 #endif
   setmref(g->jit_base, NULL);
 #endif
@@ -865,7 +866,12 @@ LJ_NOINLINE void lj_err_mem(lua_State *L)
     TValue *base = tvref(G(L)->jit_base);
     if (base) L->base = base;
   }
-  if (curr_funcisL(L)) {
+  if (curr_funcisL(L)
+#ifdef STARVEJIT
+      && !(L->cframe != NULL && cframe_nres(cframe_raw(L->cframe)) < 0 &&
+           L->base - 1 < restorestack(L, -cframe_nres(cframe_raw(L->cframe))))
+#endif
+     ) {
     L->top = curr_topL(L);
     if (LJ_UNLIKELY(L->top > tvref(L->maxstack))) {
       /* The current Lua frame violates the stack. Replace it with a dummy. */

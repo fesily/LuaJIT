@@ -84,15 +84,16 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
   int32_t cur_slot = (int32_t)((L->base - 1) - tvref(L->stack));
   if (is_tail) *is_tail = 0;
   if (LJ_UNLIKELY(level >= 1 &&
-                  (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
-                  G(L)->sj_active_ccall_fn != NULL &&
-                  isluafunc(G(L)->sj_active_ccall_fn))) {
-    funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
-        (uint16_t)SJ_MJIT_F_NO_BRIDGE;
-    if (G(L)->sj_recording_ccall)
+                  (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall))) {
+    if (G(L)->sj_recording_ccall) {
       G(L)->sj_ccall_reentered = 1;
+      if (G(L)->sj_active_ccall_fn != NULL &&
+          isluafunc(G(L)->sj_active_ccall_fn))
+        funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+            (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+    }
     if (G(L)->sj_ccall_depth > 0)
-      G(L)->sj_ccall_force_exit = 1;
+      sj_ccall_mark_no_bridge_chain(G(L));
   }
   /* Prune any stale tail-call entries left above current stack frame (e.g. error unwind). */
   if (L->sj_tc_len > 0) {

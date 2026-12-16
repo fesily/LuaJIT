@@ -25,6 +25,7 @@ LJ_FUNCA void LJ_FASTCALL sj_check_tailcall_depth(lua_State *L);
 LJ_FUNC void LJ_FASTCALL sj_sync_call_budget(lua_State *L);
 LJ_FUNC void sj_state_drain_deferred_stacks(global_State *g);
 LJ_FUNC void sj_state_sync_and_relocate_deferred(lua_State *L);
+LJ_FUNC void sj_state_set_deferred_safe_top(lua_State *L, MSize safe_top_ofs);
 #if LJ_HASJIT
 typedef struct SJCCallReenterState {
   int active;

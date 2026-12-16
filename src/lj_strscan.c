@@ -412,6 +412,7 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     uint32_t dig = 0, hasdig = 0, x = 0;
     int32_t ex = 0;
 #ifdef STARVEJIT
+    int64_t ex64 = 0;
     int ex_sat = 0;
 #endif
 
@@ -454,10 +455,17 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
       if (base == 2) return STRSCAN_ERROR;
       fmt = STRSCAN_NUM;
       if (dig) {
+#ifdef STARVEJIT
+	ex64 = (int64_t)(dp - (p - 1));
+	dp = p - 1;
+	while (ex64 < 0 && *dp-- == '0') ex64++, dig--;  /* Skip trailing zeros. */
+	if (base == 16) ex64 *= 4;
+#else
 	ex = (int32_t)(dp-(p-1)); dp = p-1;
 	while (ex < 0 && *dp-- == '0') ex++, dig--;  /* Skip trailing zeros. */
 	if (ex <= -STRSCAN_MAXEXP) return STRSCAN_ERROR;
 	if (base == 16) ex *= 4;
+#endif
       }
     }
 
@@ -482,21 +490,12 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 	} else {
 	  uint64_t xx64 = xx;
 	  uint64_t cap = (uint64_t)len * 4u + 8192u;
-	  int64_t signed_xx, net_ex;
 	  do {
 	    if (xx64 < cap)
 	      xx64 = xx64 * 10 + (*p & 15);
 	    p++;
 	  } while (lj_char_isdigit(*p));
-	  signed_xx = negx ? -(int64_t)xx64 : (int64_t)xx64;
-	  net_ex = (int64_t)ex + signed_xx +
-		   (base == 16 ? (int64_t)dig * 4 : (int64_t)dig);
-	  if (net_ex > 4096)
-	    ex_sat = 1;
-	  else if (net_ex < -4096)
-	    ex_sat = -1;
-	  else
-	    ex = (int32_t)((int64_t)ex + signed_xx);
+	  ex64 += negx ? -(int64_t)xx64 : (int64_t)xx64;
 	  goto exp_done;
 	}
 #else
@@ -505,9 +504,11 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 	p++;
 #endif
       }
-      ex += negx ? (int32_t)(~xx+1u) : (int32_t)xx;
 #ifdef STARVEJIT
+      ex64 += negx ? -(int64_t)xx : (int64_t)xx;
     exp_done:;
+#else
+      ex += negx ? (int32_t)(~xx+1u) : (int32_t)xx;
 #endif
     }
 
@@ -554,6 +555,17 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 
     /* Dispatch to base-specific parser. */
 #ifdef STARVEJIT
+    if (LJ_UNLIKELY(ex64 <= -STRSCAN_MAXEXP || ex64 >= STRSCAN_MAXEXP)) {
+      int64_t net_ex = ex64 + (base == 16 ? (int64_t)dig * 4 : (int64_t)dig);
+      if (dig == 0 || net_ex < -4096)
+	ex_sat = -1;
+      else if (net_ex > 4096)
+	ex_sat = 1;
+      else
+	ex = (int32_t)ex64;
+    } else {
+      ex = (int32_t)ex64;
+    }
     if (LJ_UNLIKELY(ex_sat != 0)) {
       if (dig == 0 || ex_sat < 0)
 	o->n = neg ? -0.0 : 0.0;

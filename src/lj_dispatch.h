@@ -103,6 +103,7 @@ typedef struct SJDeferredStackEntry {
   TValue *ptr;
   TValue *baseline;
   size_t bytes;
+  MSize safe_top_ofs;
 } SJDeferredStackEntry;
 
 typedef struct SJDeferredStack {

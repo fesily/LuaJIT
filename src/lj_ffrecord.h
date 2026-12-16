@@ -50,12 +50,20 @@ typedef struct RecordFFData {
 LJ_FUNC int32_t lj_ffrecord_select_mode(jit_State *J, TRef tr, TValue *tv);
 LJ_FUNC void lj_ffrecord_func(jit_State *J);
 #ifdef STARVEJIT
-LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig, uint32_t arg_sig);
+#if LJ_64
+typedef uint64_t SJCcallArgSig;
+#else
+typedef uint32_t SJCcallArgSig;
+#endif
+LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig, SJCcallArgSig arg_sig);
 LJ_FUNC void sj_ccall_blacklist(lua_State *L, GCfunc *fn);
+LJ_FUNC void sj_ccall_mark_no_bridge_chain(global_State *g);
 LJ_FUNC void sj_ccall_abort_cleanup(global_State *g);
 LJ_FUNC void lj_ffrecord_post_ccall(jit_State *J);
 LJ_FUNC int lj_ffrecord_mjitcall(jit_State *J);
 #endif
+#elif defined(STARVEJIT)
+#define sj_ccall_mark_no_bridge_chain(g)	UNUSED(g)
 #endif
 
 #endif

@@ -907,7 +907,15 @@ LJFOLDF(kfold_conv_knum_int_num)
     */
     return FAILFOLD;
   } else {
+#ifdef STARVEJIT
+#if LJ_TARGET_X86ORX64
+    return INTFOLD((n > -2147483649.0 && n < 2147483648.0) ? (int32_t)n : (int32_t)0x80000000u);
+#else
+    return INTFOLD((n > -2147483649.0 && n < 2147483648.0) ? (int32_t)n : 0);
+#endif
+#else
     return INTFOLD(lj_num2int(n));
+#endif
   }
 }
 

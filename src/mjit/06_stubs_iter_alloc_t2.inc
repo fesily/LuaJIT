@@ -16,14 +16,14 @@
     e_and32_ri(c, X_R10, 0xffu);
     /* Fast path supports rb == 2 (`for i in ipairs`) and rb == 3 (`for i,v in ipairs`) */
     e_cmp32_ri(c, X_R10, 2);
-    j_ic_s1 = e_jcc_rel32(c, CC_B);
+    j_ic_s1 = e_jcc_rel32(c, MJIT_CC_B);
     e_cmp32_ri(c, X_R10, 3);
-    j_ic_s2 = e_jcc_rel32(c, CC_A);
+    j_ic_s2 = e_jcc_rel32(c, MJIT_CC_A);
     /* Check [BASE + (ra-3)*8] is FF_ipairs_aux */
     e_mov_rm_sib(c, X_RAX, R_BASE, X_RSI, 3, -24);
     j_ic_s3 = e_check_tp_clear(c, X_RAX, X_R11, LJ_TFUNC);
     e_cmp8_mi(c, X_RAX, OFS_FN_FFID, (uint8_t)FF_ipairs_aux);
-    j_ic_s4 = e_jcc_rel32(c, CC_NE);
+    j_ic_s4 = e_jcc_rel32(c, MJIT_CC_NE);
     /* Check [BASE + (ra-2)*8] is GCtab* */
     e_mov_rm_sib(c, X_RCX, R_BASE, X_RSI, 3, -16);
     j_ic_s5 = e_check_tp_clear(c, X_RCX, X_R11, LJ_TTAB);
@@ -34,23 +34,23 @@
     e_cvttsd2si32_rx(c, X_RAX, 0);
     e_cvtsi2sd32_xr(c, 1, X_RAX);
     e_ucomisd_xx(c, 0, 1);
-    j_ic_s7 = e_jcc_rel32(c, CC_NE);
-    j_ic_s8 = e_jcc_rel32(c, CC_P);
+    j_ic_s7 = e_jcc_rel32(c, MJIT_CC_NE);
+    j_ic_s8 = e_jcc_rel32(c, MJIT_CC_P);
     e_test32_rr(c, X_RAX, X_RAX);
-    j_ic_s9 = e_jcc_rel32(c, CC_S);
+    j_ic_s9 = e_jcc_rel32(c, MJIT_CC_S);
     e_add32_ri(c, X_RAX, 1);			/* eax = idx + 1 (>= 1) */
     e_cmp32_rm(c, X_RAX, X_RCX, OFS_TAB_ASIZE);
-    j_ic_oob = e_jcc_rel32(c, CC_AE);
+    j_ic_oob = e_jcc_rel32(c, MJIT_CC_AE);
     e_mov_rm(c, X_R8, X_RCX, OFS_TAB_ARRAY);
     e_mov_rm_sib(c, X_R9, X_R8, X_RAX, 3, 0);
     e_cmp_ri(c, X_R9, -1);
-    j_ic_nil = e_jcc_rel32(c, CC_E);
+    j_ic_nil = e_jcc_rel32(c, MJIT_CC_E);
     /* Found array[idx+1]! Store idx+1 (as double) at BASE[ra] and val at BASE[ra+1]. */
     e_cvtsi2sd32_xr(c, 0, X_RAX);
     e_lea_sib(c, X_R8, R_BASE, X_RSI, 3, 0);
     e_movsd_mx(c, X_R8, 0, 0);
     e_cmp32_ri(c, X_R10, 2);
-    j_ic_rb2_hit = e_jcc_rel32(c, CC_E);
+    j_ic_rb2_hit = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_mr(c, X_R8, 8, X_R9);
     e_patch_here(c, j_ic_rb2_hit);
     e_ret(c);
@@ -58,12 +58,12 @@
     /* idx+1 >= asize: if hmask == 0, guaranteed nil (end of ipairs)! */
     e_patch_here(c, j_ic_oob);
     e_cmp32_mi(c, X_RCX, OFS_TAB_HMASK, 0);
-    j_ic_hmask = e_jcc_rel32(c, CC_NE);
+    j_ic_hmask = e_jcc_rel32(c, MJIT_CC_NE);
     e_patch_here(c, j_ic_nil);
     e_lea_sib(c, X_R8, R_BASE, X_RSI, 3, 0);
     e_mov64_mi32(c, X_R8, 0, -1);
     e_cmp32_ri(c, X_R10, 2);
-    j_ic_rb2_nil = e_jcc_rel32(c, CC_E);
+    j_ic_rb2_nil = e_jcc_rel32(c, MJIT_CC_E);
     e_mov64_mi32(c, X_R8, 8, -1);
     e_patch_here(c, j_ic_rb2_nil);
     e_ret(c);
@@ -105,7 +105,7 @@
     e_mov_rm_sib(c, X_RAX, R_BASE, X_RSI, 3, -8);
     e_shr_ri(c, X_RAX, 32);
     e_cmp32_ri(c, X_RAX, (int32_t)LJ_KEYINDEX);
-    j_not_keyidx = e_jcc_rel32(c, CC_NE);
+    j_not_keyidx = e_jcc_rel32(c, MJIT_CC_NE);
 
     e_mov_rm_sib(c, X_RCX, R_BASE, X_RSI, 3, -16);
     e_cleartp(c, X_RCX);				/* rcx = GCtab *t */
@@ -115,10 +115,10 @@
     {
       uint32_t arr_lp = (uint32_t)c->len;
       e_cmp32_rr(c, X_RDX, X_R8);
-      j_hash_start = e_jcc_rel32(c, CC_AE);
+      j_hash_start = e_jcc_rel32(c, MJIT_CC_AE);
       e_mov_rm_sib(c, X_RAX, X_R9, X_RDX, 3, 0);
       e_cmp_ri(c, X_RAX, -1);
-      j_arr_nil = e_jcc_rel32(c, CC_E);
+      j_arr_nil = e_jcc_rel32(c, MJIT_CC_E);
       e_cvtsi2sd32_xr(c, 0, X_RDX);
       e_lea_sib(c, X_R10, R_BASE, X_RSI, 3, 0);
       e_movsd_mx(c, X_R10, 0, 0);
@@ -136,20 +136,20 @@
     {
       uint32_t j_it_sh = 0, j_sh_done = 0, j_sh_nil = 0;
       e_cmp32_mi(c, X_RCX, OFS_TAB_FREETOP_OFS, 0);
-      j_it_sh = e_jcc_rel32(c, CC_L);
+      j_it_sh = e_jcc_rel32(c, MJIT_CC_L);
       e_mov32_rm(c, X_R10, X_RCX, OFS_TAB_HMASK);
       e_mov_rm(c, X_R11, X_RCX, OFS_TAB_NODE);
       {
         uint32_t hash_lp = (uint32_t)c->len;
         e_cmp32_rr(c, X_RDX, X_R10);
-        j_iter_done = e_jcc_rel32(c, CC_A);
+        j_iter_done = e_jcc_rel32(c, MJIT_CC_A);
         e_mov32_rr(c, X_RAX, X_RDX);
         e_mul3_reg(c, X_RAX);
         e_shl_ri(c, X_RAX, 3);
         e_add_rr(c, X_RAX, X_R11);
         e_mov_rm(c, X_R9, X_RAX, OFS_NODE_VAL);
         e_cmp_ri(c, X_R9, -1);
-        j_hash_nil = e_jcc_rel32(c, CC_E);
+        j_hash_nil = e_jcc_rel32(c, MJIT_CC_E);
         e_mov_rm(c, X_RCX, X_RAX, OFS_NODE_KEY);
         e_mov_mr_sib(c, R_BASE, X_RSI, 3, 0, X_RCX);
         e_mov_mr_sib(c, R_BASE, X_RSI, 3, 8, X_R9);
@@ -171,10 +171,10 @@
       {
         uint32_t sh_lp = (uint32_t)c->len;
         e_cmp32_rr(c, X_RDX, X_R10);
-        j_sh_done = e_jcc_rel32(c, CC_AE);
+        j_sh_done = e_jcc_rel32(c, MJIT_CC_AE);
         e_mov_rm_sib(c, X_R9, X_RCX, X_RDX, 3, 0);
         e_cmp_ri(c, X_R9, -1);
-        j_sh_nil = e_jcc_rel32(c, CC_E);
+        j_sh_nil = e_jcc_rel32(c, MJIT_CC_E);
         e_mov_rm_sib(c, X_RAX, X_R11, X_RDX, 3, 0);
         e_mov_ri64(c, X_R8, (uint64_t)LJ_TSTR << 47);
         e_or_rr(c, X_RAX, X_R8);
@@ -207,7 +207,7 @@
     e_call_c(c, (const void *)mjit_h_iterc);
     e_mov_rm(c, R_BASE, R_L, OFS_L_BASE);
     e_test_rr(c, X_RAX, X_RAX);
-    j_osr = e_jcc_rel32(c, CC_NE);
+    j_osr = e_jcc_rel32(c, MJIT_CC_NE);
     e_mov_ri32(c, X_RAX, 2);
     e_pop(c, R_KBASE);
     e_ret(c);
@@ -235,10 +235,10 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_arr_slow2 = e_jcc_rel32(c, CC_AE);
+    j_arr_slow2 = e_jcc_rel32(c, MJIT_CC_AE);
     e_call_vm_slab(c, (const void *)lj_vm_tnew_arr_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_arr_slow3 = e_jcc_rel32(c, CC_E);
+    j_arr_slow3 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -253,10 +253,10 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_hc_slow1 = e_jcc_rel32(c, CC_AE);
+    j_hc_slow1 = e_jcc_rel32(c, MJIT_CC_AE);
     e_call_vm_slab(c, (const void *)lj_vm_tnew_hcolo_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_hc_slow2 = e_jcc_rel32(c, CC_E);
+    j_hc_slow2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -271,10 +271,10 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_hs_slow1 = e_jcc_rel32(c, CC_AE);
+    j_hs_slow1 = e_jcc_rel32(c, MJIT_CC_AE);
     e_call_vm_slab(c, (const void *)lj_vm_tnew_hash_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_hs_slow2 = e_jcc_rel32(c, CC_E);
+    j_hs_slow2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -291,7 +291,7 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_z_gc = e_jcc_rel32(c, CC_AE);
+    j_z_gc = e_jcc_rel32(c, MJIT_CC_AE);
     e_mov_rm(c, X_RCX, R_BASE, -16);
     e_cleartp(c, X_RCX);				/* rcx = GCfunc *fn */
     e_mov32_rr(c, X_RAX, X_RDI);
@@ -300,7 +300,7 @@
     e_lea_sib(c, X_RDX, X_RDX, X_RAX, 2, 0);		/* rdx = pc_next */
     e_call_vm_slab(c, (const void *)lj_vm_tnew_fb_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_z_null = e_jcc_rel32(c, CC_E);
+    j_z_null = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -341,10 +341,10 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_da_slow1 = e_jcc_rel32(c, CC_AE);
+    j_da_slow1 = e_jcc_rel32(c, MJIT_CC_AE);
     e_call_vm_slab(c, (const void *)lj_vm_tdup_arr_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_da_slow2 = e_jcc_rel32(c, CC_E);
+    j_da_slow2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -359,10 +359,10 @@
     e_push(c, R_KBASE);
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_dh_slow1 = e_jcc_rel32(c, CC_AE);
+    j_dh_slow1 = e_jcc_rel32(c, MJIT_CC_AE);
     e_call_vm_slab(c, (const void *)lj_vm_tdup_hcolo_fast);
     e_test_rr(c, X_RAX, X_RAX);
-    j_dh_slow2 = e_jcc_rel32(c, CC_E);
+    j_dh_slow2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)LJ_TTAB << 47);
     e_or_rr(c, X_RAX, X_RCX);
     e_mov32_rr(c, X_RDX, X_RDI);
@@ -404,9 +404,9 @@
     uint32_t j_uv_done, j_slab_bump, j_slab_got, j_no_clc;
     e_mov_rm(c, X_RAX, R_DISP, OFS_DISP_GC_TOTAL);
     e_cmp_rm(c, X_RAX, R_DISP, OFS_DISP_GC_THRESH);
-    j_fn_s[nfn++] = e_jcc_rel32(c, CC_AE);
+    j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_AE);
     e_cmp8_mi(c, R_DISP, OFS_DISP_PROF_ALLOC, 0);
-    j_fn_s[nfn++] = e_jcc_rel32(c, CC_NE);
+    j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_NE);
 
     /* r8 = child_pt = ((GCRef *)KBASE)[-(rd+1)] */
     e_mov32_rr(c, X_RAX, X_RSI);
@@ -419,7 +419,7 @@
     /* ecx = nuv = child_pt->sizeuv; fast path handles 0..2. */
     e_movzx8_rm(c, X_RCX, X_R8, OFS_PT_SIZEUV);
     e_cmp32_ri(c, X_RCX, 2);
-    j_fn_s[nfn++] = e_jcc_rel32(c, CC_A);
+    j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_A);
 
     /* r9 = parent GCfuncL* from [R_BASE - 16]. */
     e_mov_rm(c, X_R9, R_BASE, -16);
@@ -427,7 +427,7 @@
 
     /* Resolve upvalues 0..nuv-1 BEFORE popping GCfuncL slab: uv0 -> r11, uv1 -> R_KBASE. */
     e_test32_rr(c, X_RCX, X_RCX);
-    j_uv_done = e_jcc_rel32(c, CC_E);
+    j_uv_done = e_jcc_rel32(c, MJIT_CC_E);
     {
       int ui;
       for (ui = 0; ui < 2; ui++) {
@@ -435,12 +435,12 @@
         uint32_t j_skip_u1 = 0, j_loc, j_got;
         if (ui == 1) {
           e_cmp32_ri(c, X_RCX, 2);
-          j_skip_u1 = e_jcc_rel32(c, CC_B);
+          j_skip_u1 = e_jcc_rel32(c, MJIT_CC_B);
         }
         e_mov_rm(c, X_R10, X_R8, OFS_PT_UV);
         e_movzx16_rm(c, X_RAX, X_R10, ui * 2);
         e_cmp32_ri(c, X_RAX, (int32_t)PROTO_UV_LOCAL);
-        j_loc = e_jcc_rel32(c, CC_AE);
+        j_loc = e_jcc_rel32(c, MJIT_CC_AE);
         /* Inherited upvalue from parent->uvptr[v]. */
         e_mov_rm_sib(c, dst_reg, X_R9, X_RAX, 3, OFS_FN_UVPTR);
         j_got = e_jmp_rel32(c);
@@ -457,10 +457,10 @@
           uint32_t j_hit, j_miss1, j_miss2, j_uv_bump, j_uv_got, j_got_exist;
           e_mov_rm(c, dst_reg, X_R10, 0);		/* dst_reg = *pp */
           e_test_rr(c, dst_reg, dst_reg);
-          j_miss1 = e_jcc_rel32(c, CC_E);
+          j_miss1 = e_jcc_rel32(c, MJIT_CC_E);
           e_cmp_rm(c, X_RDX, dst_reg, OFS_UV_V);
-          j_hit = e_jcc_rel32(c, CC_E);
-          j_miss2 = e_jcc_rel32(c, CC_A);
+          j_hit = e_jcc_rel32(c, MJIT_CC_E);
+          j_miss2 = e_jcc_rel32(c, MJIT_CC_A);
           e_lea(c, X_R10, dst_reg, OFS_GCH_NEXTGC);	/* pp = &p->nextgc */
           { uint32_t j = e_jmp_rel32(c); e_patch_rel32(c, j, lp); }
 
@@ -470,21 +470,21 @@
           e_and32_ri(c, X_RAX, 1u);
           e_movzx8_rm(c, X_RDX, dst_reg, OFS_UV_IMMUTABLE);
           e_cmp32_rr(c, X_RAX, X_RDX);
-          j_fn_s[nfn++] = e_jcc_rel32(c, CC_NE);
+          j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_NE);
           e_mov_rm(c, X_R10, X_R8, OFS_PT_UV);
           e_movzx16_rm(c, X_RAX, X_R10, ui * 2);
           e_shl_ri(c, X_RAX, 24);
           e_mov32_rm(c, X_RDX, X_R9, OFS_FN_PC);
           e_xor32_rr(c, X_RAX, X_RDX);
           e_cmp32_rm(c, X_RAX, dst_reg, OFS_UV_DHASH);
-          j_fn_s[nfn++] = e_jcc_rel32(c, CC_NE);
+          j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_NE);
           e_movzx8_rm(c, X_RDX, R_DISP, OFS_DISP_GC_WHITE);
           e_mov_ri32(c, X_RAX, (int32_t)LJ_GC_WHITES);
           e_xor32_rr(c, X_RDX, X_RAX);
           e_and32_rr(c, X_RDX, X_RAX);
           e_movzx8_rm(c, X_RAX, dst_reg, OFS_GCH_MARKED);
           e_test32_rr(c, X_RAX, X_RDX);
-          j_fn_s[nfn++] = e_jcc_rel32(c, CC_NE);
+          j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_NE);
           j_got_exist = e_jmp_rel32(c);
 
           /* Miss: allocate fresh 48B open GCupval from sj_slab.bins[4] (r10=pp, rdx=slot)! */
@@ -494,7 +494,7 @@
             int32_t bin4_ofs = OFS_DISP_SLAB_BINS + 4 * (int32_t)sizeof(SJSlabBin);
             e_mov_rm(c, dst_reg, R_DISP, bin4_ofs);
             e_test_rr(c, dst_reg, dst_reg);
-            j_uv_bump = e_jcc_rel32(c, CC_E);
+            j_uv_bump = e_jcc_rel32(c, MJIT_CC_E);
             e_mov_rm(c, X_RAX, dst_reg, 0);
             e_mov_mr(c, R_DISP, bin4_ofs, X_RAX);
             e_prefetch_t0(c, X_RAX);
@@ -506,7 +506,7 @@
             e_patch_here(c, j_uv_bump);
             e_mov_rm(c, dst_reg, R_DISP, bin4_ofs + OFS_SBIN_BUMP);
             e_cmp_rm(c, dst_reg, R_DISP, bin4_ofs + OFS_SBIN_BUMPEND);
-            j_fn_s[nfn++] = e_jcc_rel32(c, CC_AE);
+            j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_AE);
             e_lea(c, X_RAX, dst_reg, (int32_t)sizeof(GCupval));
             e_mov_mr(c, R_DISP, bin4_ofs + OFS_SBIN_BUMP, X_RAX);
 
@@ -565,7 +565,7 @@
     e_add_ri(c, X_R10, OFS_DISP_SLAB_BINS);
     e_mov_rm(c, X_RAX, X_R10, 0);
     e_test_rr(c, X_RAX, X_RAX);
-    j_slab_bump = e_jcc_rel32(c, CC_E);
+    j_slab_bump = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_rm(c, X_RDX, X_RAX, 0);
     e_mov_mr(c, X_R10, 0, X_RDX);
     e_prefetch_t0(c, X_RDX);
@@ -577,7 +577,7 @@
     e_patch_here(c, j_slab_bump);
     e_mov_rm(c, X_RAX, X_R10, OFS_SBIN_BUMP);
     e_cmp_rm(c, X_RAX, X_R10, OFS_SBIN_BUMPEND);
-    j_fn_s[nfn++] = e_jcc_rel32(c, CC_AE);
+    j_fn_s[nfn++] = e_jcc_rel32(c, MJIT_CC_AE);
     e_lea_sib(c, X_RDX, X_RAX, X_RCX, 3, 40);
     e_mov_mr(c, X_R10, OFS_SBIN_BUMP, X_RDX);
 
@@ -611,11 +611,11 @@
 
     e_test32_rr(c, X_RCX, X_RCX);
     {
-      uint32_t j_nu0 = e_jcc_rel32(c, CC_E);
+      uint32_t j_nu0 = e_jcc_rel32(c, MJIT_CC_E);
       e_mov_mr(c, X_RAX, OFS_FN_UVPTR, X_R11);
       e_cmp32_ri(c, X_RCX, 2);
       {
-        uint32_t j_nu1 = e_jcc_rel32(c, CC_B);
+        uint32_t j_nu1 = e_jcc_rel32(c, MJIT_CC_B);
         e_mov_mr(c, X_RAX, OFS_FN_UVPTR + 8, R_KBASE);
         e_patch_here(c, j_nu1);
       }
@@ -627,7 +627,7 @@
     e_mov32_rr(c, X_R10, X_RDX);
     e_and32_ri(c, X_R10, 0xe0u);
     e_cmp32_ri(c, X_R10, 0xe0u);
-    j_no_clc = e_jcc_rel32(c, CC_E);
+    j_no_clc = e_jcc_rel32(c, MJIT_CC_E);
     e_add32_ri(c, X_RDX, (int32_t)PROTO_CLCOUNT);
     e_mov8_mr(c, X_R8, OFS_PT_FLAGS, X_RDX);
     e_patch_here(c, j_no_clc);
@@ -687,7 +687,7 @@
     e_movzx8_rm(c, X_R8, X_RAX, OFS_GCH_MARKED);
     e_and32_ri(c, X_R8, (uint32_t)(LJ_GC_WHITES | LJ_GC_BLACK));
     e_cmp32_rr(c, X_R8, X_RCX);
-    j_slow = e_jcc_rel32(c, CC_NE);
+    j_slow = e_jcc_rel32(c, MJIT_CC_NE);
     /* Pop from L->openupval into r10. */
     e_mov_rm(c, X_R10, X_RAX, OFS_GCH_NEXTGC);
     e_mov_mr(c, R_L, OFS_L_OPENUV, X_R10);
@@ -713,9 +713,9 @@
     /* Next open UV in r10. */
     e_mov_rr(c, X_RAX, X_R10);
     e_test_rr(c, X_RAX, X_RAX);
-    j_done = e_jcc_rel32(c, CC_E);
+    j_done = e_jcc_rel32(c, MJIT_CC_E);
     e_cmp_rm(c, X_RDX, X_RAX, OFS_UV_V);
-    { uint32_t j = e_jcc_rel32(c, CC_BE); e_patch_rel32(c, j, lp); }
+    { uint32_t j = e_jcc_rel32(c, MJIT_CC_BE); e_patch_rel32(c, j, lp); }
     e_patch_here(c, j_done);
     e_ret(c);
 
@@ -746,7 +746,7 @@
     e_lea_sib(c, X_RCX, X_RCX, X_RAX, 3, 0);		/* rcx = src = base - delta + numparams*8 */
     e_lea(c, X_RDX, R_BASE, -16);			/* rdx = src_end = base - 2 */
     e_sub_rr(c, X_RDX, X_RCX);				/* rdx = (src_end - src) bytes */
-    j_nv0 = e_jcc_rel32(c, CC_LE);
+    j_nv0 = e_jcc_rel32(c, MJIT_CC_LE);
     e_shr_ri(c, X_RDX, 3);				/* rdx = nvarg > 0 */
     j_nv_done = e_jmp_rel32(c);
     e_patch_here(c, j_nv0);
@@ -760,38 +760,38 @@
     e_mov32_rr(c, X_R10, X_RDI);
     e_shr32_ri(c, X_R10, 24);				/* r10d = nres1 */
     e_test32_rr(c, X_R10, X_R10);
-    j_multret = e_jcc_rel32(c, CC_E);
+    j_multret = e_jcc_rel32(c, MJIT_CC_E);
 
     /* Fixed nres1 > 0: copy min(nvarg, want) and nil-fill remainder! */
     e_sub32_ri(c, X_R10, 1);				/* r10d = want */
     e_mov32_rr(c, X_RAX, X_RDX);
     e_cmp32_rr(c, X_RAX, X_R10);
     {
-      uint32_t j_le = e_jcc_rel32(c, CC_BE);
+      uint32_t j_le = e_jcc_rel32(c, MJIT_CC_BE);
       e_mov32_rr(c, X_RAX, X_R10);
       e_patch_here(c, j_le);
     }
     e_sub32_rr(c, X_R10, X_RAX);			/* r10d = nfill */
     e_test32_rr(c, X_RAX, X_RAX);
     {
-      uint32_t j_cd = e_jcc_rel32(c, CC_E);
+      uint32_t j_cd = e_jcc_rel32(c, MJIT_CC_E);
       uint32_t lp = (uint32_t)c->len;
       e_mov_rm(c, X_R11, X_RCX, 0);
       e_mov_mr(c, X_R9, 0, X_R11);
       e_add_ri(c, X_RCX, 8);
       e_add_ri(c, X_R9, 8);
       e_sub32_ri(c, X_RAX, 1);
-      { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      { uint32_t j = e_jcc_rel32(c, MJIT_CC_NE); e_patch_rel32(c, j, lp); }
       e_patch_here(c, j_cd);
     }
     e_test32_rr(c, X_R10, X_R10);
     {
-      uint32_t j_fd = e_jcc_rel32(c, CC_E);
+      uint32_t j_fd = e_jcc_rel32(c, MJIT_CC_E);
       uint32_t lp = (uint32_t)c->len;
       e_mov64_mi32(c, X_R9, 0, -1);
       e_add_ri(c, X_R9, 8);
       e_sub32_ri(c, X_R10, 1);
-      { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      { uint32_t j = e_jcc_rel32(c, MJIT_CC_NE); e_patch_rel32(c, j, lp); }
       e_patch_here(c, j_fd);
     }
     e_ret(c);
@@ -800,21 +800,21 @@
     e_patch_here(c, j_multret);
     e_lea_sib(c, X_R11, X_R9, X_RDX, 3, 0);		/* dst + nvarg */
     e_cmp_rm(c, X_R11, R_L, OFS_L_MAXSTACK);
-    j_varg_slow = e_jcc_rel32(c, CC_A);
+    j_varg_slow = e_jcc_rel32(c, MJIT_CC_A);
     e_mov_rm(c, X_R10, R_L, OFS_L_CFRAME);
     e_alu64_ri(c, 4, X_R10, (int32_t)CFRAME_RAWMASK);
     e_lea(c, X_RAX, X_RDX, 1);
     e_mov32_mr(c, X_R10, CFRAME_OFS_MULTRES, X_RAX);
     e_test32_rr(c, X_RDX, X_RDX);
     {
-      uint32_t j_md = e_jcc_rel32(c, CC_E);
+      uint32_t j_md = e_jcc_rel32(c, MJIT_CC_E);
       uint32_t lp = (uint32_t)c->len;
       e_mov_rm(c, X_R11, X_RCX, 0);
       e_mov_mr(c, X_R9, 0, X_R11);
       e_add_ri(c, X_RCX, 8);
       e_add_ri(c, X_R9, 8);
       e_sub32_ri(c, X_RDX, 1);
-      { uint32_t j = e_jcc_rel32(c, CC_NE); e_patch_rel32(c, j, lp); }
+      { uint32_t j = e_jcc_rel32(c, MJIT_CC_NE); e_patch_rel32(c, j, lp); }
       e_patch_here(c, j_md);
     }
     e_ret(c);
@@ -877,20 +877,20 @@
     e_and32_ri(c, X_R8, HOTCOUNT_PCMASK);
 
     e_cmp8_mi(c, R_DISP, OFS_DISP_ACTIVE, 0);
-    j_osr1 = e_jcc_rel32(c, CC_E);
+    j_osr1 = e_jcc_rel32(c, MJIT_CC_E);
 
     /* CRITICAL (18A-1): NEVER re-enter Tier-2 inside BRIDGE_ME or PROTO_NOJIT. */
     e_test8_mi(c, X_R9, OFS_PC2PT_MFLAGS, (uint8_t)SJ_MJIT_F_BRIDGE_ME);
-    j_bridged = e_jcc_rel32(c, CC_NE);
+    j_bridged = e_jcc_rel32(c, MJIT_CC_NE);
     e_test8_mi(c, X_R9, OFS_PC2PT_FLAGS, (uint8_t)PROTO_NOJIT);
-    j_nojit = e_jcc_rel32(c, CC_NE);
+    j_nojit = e_jcc_rel32(c, MJIT_CC_NE);
 
     e_movzx8_rm(c, X_RCX, X_RAX, 0);		/* ecx = live bc_op(*pc_ptr) */
     e_mov32_rr(c, X_RDX, X_RDI);
     e_shr32_ri(c, X_RDX, 16);
     e_and32_ri(c, X_RDX, 0xffu);		/* edx = orig_op */
     e_cmp32_rr(c, X_RCX, X_RDX);
-    j_not_orig = e_jcc_rel32(c, CC_NE);
+    j_not_orig = e_jcc_rel32(c, MJIT_CC_NE);
 
     /* orig_op (hotcount just borrowed!): set slot=0 so interpreter fires lj_trace_hot! */
     e_mov16_mi_sib(c, R_DISP, X_R8, 0, OFS_DISP_HOT, 0);
@@ -902,7 +902,7 @@
     e_mov32_rr(c, X_RDX, X_RDI);
     e_shr32_ri(c, X_RDX, 24);			/* edx = interp_op */
     e_cmp32_rr(c, X_RCX, X_RDX);
-    j_is_interp = e_jcc_rel32(c, CC_E);
+    j_is_interp = e_jcc_rel32(c, MJIT_CC_E);
     {
       uint32_t j_osr_j = e_jmp_rel32(c);
       /* Inactive MJIT: restore neutral hotcount (112) and OSR-exit cleanly. */
@@ -938,12 +938,12 @@
     e_shr_ri(c, X_RCX, 3);				/* ecx = slot */
     e_mov32_rm(c, X_RDX, R_L, OFS_L_SJTC_LEN);
     e_test32_rr(c, X_RDX, X_RDX);
-    j_empty = e_jcc_rel32(c, CC_E);
+    j_empty = e_jcc_rel32(c, MJIT_CC_E);
     e_mov_rm(c, X_R9, R_L, OFS_L_SJTC);
     e_mov32_rm_sib(c, X_RAX, X_R9, X_RDX, 3, -8);	/* eax = sj_tc[len-1].frame_slot */
     e_cmp32_rr(c, X_RAX, X_RCX);
-    j_slow1 = e_jcc_rel32(c, CC_G);			/* stale entries > slot -> C prune */
-    j_push_new = e_jcc_rel32(c, CC_L);			/* nested tailcall -> push */
+    j_slow1 = e_jcc_rel32(c, MJIT_CC_G);			/* stale entries > slot -> C prune */
+    j_push_new = e_jcc_rel32(c, MJIT_CC_L);			/* nested tailcall -> push */
     /* Same frame_slot: increment count in place (0 pushes, 0 C calls, X_R8 intact!). */
     e_add32_mi_sib(c, X_R9, X_RDX, 3, -4, 1);
     e_ret(c);
@@ -951,7 +951,7 @@
     e_patch_here(c, j_empty);
     e_patch_here(c, j_push_new);
     e_cmp32_rm(c, X_RDX, R_L, OFS_L_SJTC_CAP);
-    j_slow2 = e_jcc_rel32(c, CC_AE);			/* need realloc -> C helper */
+    j_slow2 = e_jcc_rel32(c, MJIT_CC_AE);			/* need realloc -> C helper */
     e_mov_rm(c, X_R9, R_L, OFS_L_SJTC);
     e_mov32_mr_sib(c, X_R9, X_RDX, 3, 0, X_RCX);	/* sj_tc[len].frame_slot = slot */
     e_mov32_mi_sib(c, X_R9, X_RDX, 3, 4, 1u);		/* sj_tc[len].count = 1 */
@@ -996,7 +996,7 @@
   e_call_c(c, (const void *)mjit_h_predicate);
   e_test_rr(c, X_RAX, X_RAX);
   {
-    uint32_t ok = e_branch8(c, CC_E);
+    uint32_t ok = e_branch8(c, MJIT_CC_E);
     e_mov_ri64(c, X_RCX, (uint64_t)(uintptr_t)&lj_vm_mjit_osr_exit);
     e_jmp_reg(c, X_RCX);
     e_patch8_here(c, ok);

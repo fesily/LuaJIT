@@ -38,6 +38,7 @@
 #include "lj_lib.h"
 #ifdef STARVEJIT
 #include "lj_mjit.h"
+#include "lj_ffrecord.h"
 #endif
 
 /* -- Base library: checks ------------------------------------------------ */
@@ -166,15 +167,16 @@ LJLIB_CF(getfenv)		LJLIB_REC(.)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
 #ifdef STARVEJIT
     if (LJ_UNLIKELY(level >= 1 &&
-                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
-                    G(L)->sj_active_ccall_fn != NULL &&
-                    isluafunc(G(L)->sj_active_ccall_fn))) {
-      funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
-          (uint16_t)SJ_MJIT_F_NO_BRIDGE;
-      if (G(L)->sj_recording_ccall)
+                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall))) {
+      if (G(L)->sj_recording_ccall) {
         G(L)->sj_ccall_reentered = 1;
+        if (G(L)->sj_active_ccall_fn != NULL &&
+            isluafunc(G(L)->sj_active_ccall_fn))
+          funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+              (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+      }
       if (G(L)->sj_ccall_depth > 0)
-        G(L)->sj_ccall_force_exit = 1;
+        sj_ccall_mark_no_bridge_chain(G(L));
     }
     {
       int size, is_tail = 0;
@@ -214,15 +216,16 @@ LJLIB_CF(setfenv)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
 #ifdef STARVEJIT
     if (LJ_UNLIKELY(level >= 1 &&
-                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall) &&
-                    G(L)->sj_active_ccall_fn != NULL &&
-                    isluafunc(G(L)->sj_active_ccall_fn))) {
-      funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
-          (uint16_t)SJ_MJIT_F_NO_BRIDGE;
-      if (G(L)->sj_recording_ccall)
+                    (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall))) {
+      if (G(L)->sj_recording_ccall) {
         G(L)->sj_ccall_reentered = 1;
+        if (G(L)->sj_active_ccall_fn != NULL &&
+            isluafunc(G(L)->sj_active_ccall_fn))
+          funcproto(G(L)->sj_active_ccall_fn)->sj_mjit_flags |=
+              (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+      }
       if (G(L)->sj_ccall_depth > 0)
-        G(L)->sj_ccall_force_exit = 1;
+        sj_ccall_mark_no_bridge_chain(G(L));
     }
     {
       int size, is_tail = 0;

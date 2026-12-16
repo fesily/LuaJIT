@@ -326,6 +326,21 @@ static LJ_AINLINE uint8_t sj_ccall_frame_pop(global_State *g, uint8_t extra_forc
   return my_force;
 }
 
+void sj_ccall_mark_no_bridge_chain(global_State *g)
+{
+  SJCCallFrame *p;
+  g->sj_ccall_need_flush = 1;
+  g->sj_ccall_force_exit = 1;
+  if (g->sj_active_ccall_fn && isluafunc(g->sj_active_ccall_fn))
+    funcproto(g->sj_active_ccall_fn)->sj_mjit_flags |=
+        (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+  for (p = g->sj_ccall_prev; p != NULL; p = p->prev) {
+    if (p->active_fn && isluafunc(p->active_fn))
+      funcproto(p->active_fn)->sj_mjit_flags |=
+          (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+  }
+}
+
 void sj_ccall_abort_cleanup(global_State *g)
 {
   g->sj_ccall_poly_flag = 0;
@@ -408,7 +423,7 @@ static int sj_irt_is_ccall_supported(IRType t)
 **      side trace can compile the alternate branch cleanly.
 */
 int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
-                     uint32_t type_sig, uint32_t arg_sig)
+                     uint32_t type_sig, SJCcallArgSig arg_sig)
 {
   global_State *g = G(L);
   uint32_t nargs = meta & 0xfu;
@@ -434,12 +449,22 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
     GCproto *pt = funcproto(fn);
     uint32_t fsz = nargs > pt->framesize ? nargs : pt->framesize;
     uint32_t need = (1u + LJ_FR2) + fsz + LUA_MINSTACK + 16u;
+#if LJ_64
+    uint32_t ret_ofs = (uint32_t)(arg_sig >> 32);
+#else
+    uint32_t ret_ofs = 0;
+#endif
+    void *outer_cf = NULL;
+    const BCIns *saved_cf_pc = NULL;
     int32_t saved_vmstate;
     uint8_t grew = 0;
     int err;
     if (LJ_UNLIKELY(g->sj_ccall_depth >= SJ_CCALL_MAX_DEPTH || !g->sj_mjit_active ||
-                    !pt->sj_mjit_entry || cframe_canyield(L->cframe) ||
+                    !pt->sj_mjit_entry || (pt->sj_mjit_flags & SJ_MJIT_F_NO_BRIDGE) ||
+                    cframe_canyield(L->cframe) ||
                     cframe + need >= tvref(L->maxstack))) {
+      if (pt->sj_mjit_flags & SJ_MJIT_F_NO_BRIDGE)
+        g->sj_ccall_need_flush = 1;
       if (g->sj_ccall_depth < SJ_CCALL_MAX_DEPTH && cframe + need >= tvref(L->maxstack))
         g->sj_ccall_grow_need = safe_ofs + need + 8u;
       return -1;
@@ -452,7 +477,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
     setfuncV(L, cframe, fn);
     c_base = cframe + 1 + LJ_FR2;
     for (i = 0; i < nargs; i++) {
-      uint32_t at = (arg_sig >> (i * 4)) & 0xfu;
+      uint32_t at = ((uint32_t)arg_sig >> (i * 4)) & 0xfu;
       uint64_t mask = (uint64_t)-(int64_t)(at > IRT_TRUE);
       c_base[i].u64 = (g->sj_ccall_raw[i] & mask) | sj_irt_tag64[at];
 #ifdef LUA_USE_ASSERT
@@ -461,6 +486,17 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
     }
     L->base = jit_base;
     L->top = c_base + nargs;
+
+    if (ret_ofs != 0 && L->cframe != NULL &&
+        jit_base > tvref(L->stack) + LJ_FR2 &&
+        isluafunc(frame_func(jit_base - 1))) {
+      GCproto *caller_pt = funcproto(frame_func(jit_base - 1));
+      if (LJ_LIKELY(ret_ofs <= caller_pt->sizebc)) {
+        outer_cf = cframe_raw(L->cframe);
+        saved_cf_pc = cframe_pc(outer_cf);
+        setcframe_pc(outer_cf, proto_bc(caller_pt) + ret_ofs);
+      }
+    }
 
     sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 0);
     setvmstate(g, INTERP);
@@ -495,6 +531,9 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
     } else {
       err = lj_vm_pcall(L, c_base, is_multres ? 0 : (int)(nwant + 1u), -1);
     }
+
+    if (outer_cf != NULL)
+      setcframe_pc(outer_cf, saved_cf_pc);
 
     cur_stack = tvref(L->stack);
     res_top = L->top;
@@ -580,7 +619,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   /* Box unboxed arguments from g->sj_ccall_raw[0..nargs-1] + arg_sig onto Lua stack. */
 #if LJ_GC64
   for (i = 0; i < nargs; i++) {
-    uint32_t at = (arg_sig >> (i * 4)) & 0xfu;
+    uint32_t at = ((uint32_t)arg_sig >> (i * 4)) & 0xfu;
     uint64_t mask = (uint64_t)-(int64_t)(at > IRT_TRUE);
     c_base[i].u64 = (g->sj_ccall_raw[i] & mask) | sj_irt_tag64[at];
 #ifdef LUA_USE_ASSERT
@@ -589,7 +628,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   }
 #else
   for (i = 0; i < nargs; i++) {
-    uint32_t at = (arg_sig >> (i * 4)) & 0xfu;
+    uint32_t at = ((uint32_t)arg_sig >> (i * 4)) & 0xfu;
     TValue *argd = c_base + i;
     if (at == IRT_NUM) {
       argd->u64 = g->sj_ccall_raw[i];
@@ -934,6 +973,20 @@ static int sj_direct_check_pre(jit_State *J, RecordFFData *rd,
   return 1;
 }
 
+static LJ_AINLINE TRef sj_record_num_i32(jit_State *J, TRef tr)
+{
+  if (tref_isinteger(tr))
+    return tr;
+#if LJ_64
+  tr = emitir(IRT(IR_CONV, IRT_I64), tr,
+              (IRT_I64 << IRCONV_DSH) | IRT_NUM | IRCONV_ANY);
+  return emitir(IRTI(IR_CONV), tr,
+                (IRT_INT << IRCONV_DSH) | IRT_I64 | IRCONV_NONE);
+#else
+  return emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM | IRCONV_ANY);
+#endif
+}
+
 /* Emit direct IR_CALLXS inside LJ_POST_CCALL. Returns 1 if emitted, 0 to fall back. */
 static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
 {
@@ -1131,9 +1184,7 @@ static int sj_record_direct_ccall(jit_State *J, const SJDirectEntry *de)
       nargs_tr[i] = tr;
       break;
     case SJ_DARG_INT32:
-      if (!tref_isinteger(tr))
-        tr = emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
-      nargs_tr[i] = tr;
+      nargs_tr[i] = sj_record_num_i32(J, tr);
       break;
     case SJ_DARG_BOOL:
       nargs_tr[i] = lj_ir_kint(J, (tref_isnil(tr) || tref_isfalse(tr)) ? 0 : 1);
@@ -1728,10 +1779,24 @@ void lj_ffrecord_post_ccall(jit_State *J)
   }
 
   fn_tr = saved_fn_tr ? saved_fn_tr : lj_ir_kfunc(J, fn);
-  status = lj_ir_call(J, IRCALL_sj_jit_ccall, fn_tr,
-                      lj_ir_kint(J, (int32_t)meta),
-                      lj_ir_kint(J, (int32_t)type_sig),
-                      lj_ir_kint(J, (int32_t)arg_sig));
+  {
+    SJCcallArgSig arg_sig_full = (SJCcallArgSig)arg_sig;
+#if LJ_64 && SJ_HAS_MJIT
+    if (isluafunc(fn) && J->framedepth == 1 &&
+        J->sj_ccall_caller_pt != NULL &&
+        J->sj_ccall_retpc >= proto_bc(J->sj_ccall_caller_pt) &&
+        (uintptr_t)(J->sj_ccall_retpc - proto_bc(J->sj_ccall_caller_pt)) <=
+            (uintptr_t)J->sj_ccall_caller_pt->sizebc) {
+      uint32_t ret_ofs = (uint32_t)(J->sj_ccall_retpc -
+                                    proto_bc(J->sj_ccall_caller_pt));
+      arg_sig_full |= ((uint64_t)ret_ofs << 32);
+    }
+#endif
+    status = lj_ir_call(J, IRCALL_sj_jit_ccall, fn_tr,
+                        lj_ir_kint(J, (int32_t)meta),
+                        lj_ir_kint(J, (int32_t)type_sig),
+                        lj_ir_kintp(J, (intptr_t)arg_sig_full));
+  }
 
   /* Guard stack headroom BEFORE popping frame: -1 cleanly retries BC_FUNCC. */
   emitir(IRTGI(IR_NE), status, lj_ir_kint(J, -1));
@@ -2650,14 +2715,19 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
       {
         lua_Number nl = numberVnum(&rd->argv[0]);
         lua_Number nu = numberVnum(&rd->argv[1]);
-        int64_t il = (int64_t)nl, iu = (int64_t)nu;
+        int64_t il, iu;
+        if (!(nl > -2147483649.0 && nl < 2147483648.0 &&
+              nu > -2147483649.0 && nu < 2147483648.0))
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+        il = (int64_t)nl;
+        iu = (int64_t)nu;
         if (il < -2147483648LL || il > 2147483647LL ||
             iu < -2147483648LL || iu > 2147483647LL ||
             il > iu || (iu - il + 1LL) > 2147483647LL)
           lj_trace_err(J, LJ_TRERR_NYIFFU);
       }
-      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM|IRCONV_ANY);
-      tr2 = emitir(IRTI(IR_CONV), tr2, IRCONV_INT_NUM|IRCONV_ANY);
+      tr1 = sj_record_num_i32(J, tr1);
+      tr2 = sj_record_num_i32(J, tr2);
       emitir(IRTGI(IR_LE), tr1, tr2);
       trspan = emitir(IRTGI(IR_SUBOV), tr2, tr1);
       trspan = emitir(IRTGI(IR_ADDOV), trspan, lj_ir_kint(J, 1));
@@ -2671,11 +2741,15 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
       if (!tvisnumber(&rd->argv[0]))
         lj_trace_err(J, LJ_TRERR_NYIFFU);
       {
-        int64_t iu = (int64_t)numberVnum(&rd->argv[0]);
+        lua_Number nu = numberVnum(&rd->argv[0]);
+        int64_t iu;
+        if (!(nu > -2147483649.0 && nu < 2147483648.0))
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+        iu = (int64_t)nu;
         if (iu < 1 || iu > 2147483647LL)
           lj_trace_err(J, LJ_TRERR_NYIFFU);
       }
-      tr1 = emitir(IRTI(IR_CONV), tr1, IRCONV_INT_NUM|IRCONV_ANY);
+      tr1 = sj_record_num_i32(J, tr1);
       emitir(IRTGI(IR_GE), tr1, lj_ir_kint(J, 1));
       tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
       tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));

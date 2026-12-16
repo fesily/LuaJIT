@@ -332,7 +332,7 @@ LJLIB_CF(io_method_seek)
   else if (opt == 2) opt = SEEK_END;
   o = L->base+2;
   if (o < L->top) {
-    if (tvisstr(o)) lj_strscan_num(strV(o), o);
+    if (tvisstr(o)) lj_strscan_numL(L, strV(o), o);
     if (tvisint(o))
       ofs = (int64_t)intV(o);
     else if (tvisnum(o))

@@ -100,6 +100,8 @@ static void resizestack(lua_State *L, MSize n)
       ** discards new allocations and leaves oldst/L->stack untouched. */
       size_t oldbytes = (size_t)oldsize * sizeof(TValue);
       MSize copy_n = oldsize < realsize ? oldsize : realsize;
+      MSize top_ofs = (L->top > oldst) ? (MSize)(L->top - oldst) : 0;
+      uint8_t was_empty = (GG->sj_def_stack_n == 0);
       TValue *baseline;
       SJDeferredStack *node = NULL;
       st = (TValue *)lj_mem_realloc_nosample(L, NULL, 0,
@@ -126,18 +128,24 @@ static void resizestack(lua_State *L, MSize n)
         e->ptr = oldst;
         e->baseline = baseline;
         e->bytes = oldbytes;
+        e->safe_top_ofs = top_ofs;
       } else {
         node->next = NULL;
         node->e.owner_L = L;
         node->e.ptr = oldst;
         node->e.baseline = baseline;
         node->e.bytes = oldbytes;
+        node->e.safe_top_ofs = top_ofs;
         if (GG->sj_def_stack_ovf_tail)
           GG->sj_def_stack_ovf_tail->next = node;
         else
           GG->sj_def_stack_ovf = node;
         GG->sj_def_stack_ovf_tail = node;
       }
+#if LJ_HASJIT
+      if (was_empty)
+        sj_trace_unpatch_all_exits(G2J(g));
+#endif
       g->sj_ccall_need_flush = 1;
     } else {
       st = (TValue *)lj_mem_realloc_nosample(L, tvref(L->stack),
@@ -156,8 +164,14 @@ static void resizestack(lua_State *L, MSize n)
   while (oldsize < realsize)  /* Clear new slots. */
     setnilV(st + oldsize++);
   L->stacksize = realsize;
+#ifdef STARVEJIT
+  if (obj2gco(L) == gcref(G(L)->cur_L) &&
+      (size_t)(mref(G(L)->jit_base, char) - (char *)oldst) < (size_t)origsize * sizeof(TValue))
+    setmref(G(L)->jit_base, mref(G(L)->jit_base, char) + delta);
+#else
   if ((size_t)(mref(G(L)->jit_base, char) - (char *)oldst) < (size_t)oldsize * sizeof(TValue))
     setmref(G(L)->jit_base, mref(G(L)->jit_base, char) + delta);
+#endif
   L->base = (TValue *)((char *)L->base + delta);
   L->top = (TValue *)((char *)L->top + delta);
   for (up = gcref(L->openupval); up != NULL; up = gcnext(up))
@@ -372,7 +386,43 @@ static TValue *cpgrowstack(lua_State *co, lua_CFunction dummy, void *ud)
 
 int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
 {
+#if defined(STARVEJIT) && LJ_HASJIT
+  global_State *g = G(L);
+  GCRef saved_cur_L = g->cur_L;
+  int status;
+  if (LJ_UNLIKELY(tvref(g->jit_base) != NULL)) {
+    /* Temporarily transition jit_base -> sj_ccall_depth so resizestack keeps
+    ** oldst deferred while DWARF/Win64 SEH catches OOM/stkov at lj_vm_cpcall
+    ** instead of unwinding the outer JIT trace via err_unwind_win_jit. */
+    lua_State *cur_L = gcref(saved_cur_L) ? gco2th(gcref(saved_cur_L)) : L;
+    TValue *saved_cur_st = tvref(cur_L->stack);
+    TValue *saved_jb = tvref(g->jit_base);
+    int32_t saved_vmstate = g->vmstate;
+    uint8_t bumped = 0;
+    if (g->sj_ccall_depth < 255u) {
+      g->sj_ccall_depth++;
+      bumped = 1;
+    }
+    setmref(g->jit_base, NULL);
+    setvmstate(g, INTERP);
+    status = lj_vm_cpcall(L, NULL, &need, cpgrowstack);
+    if (gcref(saved_cur_L) != NULL)
+      setgcrefr(g->cur_L, saved_cur_L);
+    if (bumped && g->sj_ccall_depth > 0)
+      g->sj_ccall_depth--;
+    setmref(g->jit_base,
+            (TValue *)((char *)saved_jb +
+                       ((char *)tvref(cur_L->stack) - (char *)saved_cur_st)));
+    g->vmstate = saved_vmstate;
+    return status;
+  }
+  status = lj_vm_cpcall(L, NULL, &need, cpgrowstack);
+  if (gcref(saved_cur_L) != NULL)
+    setgcrefr(g->cur_L, saved_cur_L);
+  return status;
+#else
   return lj_vm_cpcall(L, NULL, &need, cpgrowstack);
+#endif
 }
 
 /* Allocate basic stack for new state. */
@@ -433,6 +483,7 @@ void sj_state_drain_deferred_stacks(global_State *g)
     e->ptr = NULL;
     e->baseline = NULL;
     e->bytes = 0;
+    e->safe_top_ofs = 0;
   }
   GG->sj_def_stack_n = 0;
   node = GG->sj_def_stack_ovf;
@@ -449,9 +500,25 @@ void sj_state_drain_deferred_stacks(global_State *g)
   }
 }
 
+void sj_state_set_deferred_safe_top(lua_State *L, MSize safe_top_ofs)
+{
+  GG_State *GG = L2GG(L);
+  uint8_t i;
+  SJDeferredStack *node;
+  for (i = 0; i < GG->sj_def_stack_n; i++) {
+    SJDeferredStackEntry *e = &GG->sj_def_stacks[i];
+    if (e->owner_L == L && e->safe_top_ofs < safe_top_ofs)
+      e->safe_top_ofs = safe_top_ofs;
+  }
+  for (node = GG->sj_def_stack_ovf; node != NULL; node = node->next) {
+    if (node->e.owner_L == L && node->e.safe_top_ofs < safe_top_ofs)
+      node->e.safe_top_ofs = safe_top_ofs;
+  }
+}
+
 static void sj_sync_one_deferred_entry(lua_State *L, global_State *g,
                                        TValue *cur_st, MSize cur_sz,
-                                       SJDeferredStackEntry *e)
+                                       SJDeferredStackEntry *e, int is_final)
 {
   MSize nslots, k;
   uintptr_t lo, hi, bp;
@@ -460,7 +527,8 @@ static void sj_sync_one_deferred_entry(lua_State *L, global_State *g,
   nslots = (MSize)(e->bytes / sizeof(TValue));
   if (nslots > cur_sz) nslots = cur_sz;
   for (k = 0; k < nslots; k++) {
-    if (e->ptr[k].u64 != e->baseline[k].u64) {
+    if (e->ptr[k].u64 != e->baseline[k].u64 ||
+        (is_final && k >= e->safe_top_ofs)) {
       cur_st[k].u64 = e->ptr[k].u64;
       e->baseline[k].u64 = e->ptr[k].u64;
     }
@@ -486,14 +554,16 @@ void sj_state_sync_and_relocate_deferred(lua_State *L)
   GG_State *GG = G2GG(g);
   TValue *cur_st = tvref(L->stack);
   MSize cur_sz = L->stacksize;
+  int is_final;
   uint8_t i;
   SJDeferredStack *node;
   if (GG->sj_def_stack_n == 0 || !cur_st)
     return;
+  is_final = (g->sj_ccall_depth == 0 && tvref(g->jit_base) == NULL);
   for (i = 0; i < GG->sj_def_stack_n; i++)
-    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &GG->sj_def_stacks[i]);
+    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &GG->sj_def_stacks[i], is_final);
   for (node = GG->sj_def_stack_ovf; node != NULL; node = node->next)
-    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &node->e);
+    sj_sync_one_deferred_entry(L, g, cur_st, cur_sz, &node->e, is_final);
 }
 #endif
 
@@ -834,11 +904,6 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
     lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
     L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
     L->sj_tc_top = NULL;
-  }
-  if (g->sj_ccall_poly_ext) {
-    lj_mem_freevec(g, g->sj_ccall_poly_ext, g->sj_ccall_poly_ext_cap, TValue);
-    g->sj_ccall_poly_ext = NULL;
-    g->sj_ccall_poly_ext_cap = 0;
   }
 #endif
   lj_mem_freet(g, L);

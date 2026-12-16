@@ -2872,7 +2872,11 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
 {
   GCtrace *P = traceref(J, J->parent);
   SnapShot *snap = &P->snap[J->exitno];
-  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0
+#ifdef STARVEJIT
+                  || J2GG(J)->sj_def_stack_n != 0
+#endif
+     ))
     return;
 #ifdef STARVEJIT
   if (snap->count == SNAPCOUNT_DONE) {
@@ -3046,6 +3050,55 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
 
 
 #ifdef STARVEJIT
+/* Unpatch all active PIC hubs and direct side-trace exits back to exit stubs
+** when deferred resizestack transitions 0 -> 1, making T_parent -> T_side
+** unreachable while a suspended trace may still hold REF_BASE in oldst.
+*/
+void sj_trace_unpatch_all_exits(jit_State *J)
+{
+#if LJ_TARGET_X86ORX64
+  MSize N = J->sizetrace;
+  TraceNo i;
+  for (i = 1; i < N; i++) {
+    GCtrace *P = traceref(J, i);
+    if (!P || P == &J->cur || !P->mcode)
+      continue;
+#if LJ_TARGET_X64 && LJ_GC64
+    {
+      SJPIC *pic;
+      for (pic = P->sj_pic; pic != NULL; pic = pic->next) {
+        if (pic->exitno < P->nsnap) {
+          MCode *oldtarget = pic->stub ? pic->stub : pic->first_mcode;
+          if (oldtarget)
+            lj_asm_repatchexit(J, P, oldtarget, exitstub_addr(J, pic->exitno));
+        }
+      }
+    }
+#endif
+  }
+  for (i = 1; i < N; i++) {
+    GCtrace *C = traceref(J, i);
+    if (C && C != &J->cur && C->root != 0 && C->mcode) {
+      TraceNo pno = (TraceNo)C->ir[REF_BASE].op1;
+      ExitNo exitno = (ExitNo)C->ir[REF_BASE].op2;
+      if (pno && pno < N) {
+        GCtrace *P = traceref(J, pno);
+        if (P && P != &J->cur && P->mcode && exitno < P->nsnap) {
+#if LJ_TARGET_X64 && LJ_GC64
+          SJPIC *pic = sj_pic_find(P, exitno);
+          if (pic && (pic->stub || pic->first_mcode))
+            continue;
+#endif
+          lj_asm_repatchexit(J, P, C->mcode, exitstub_addr(J, exitno));
+        }
+      }
+    }
+  }
+#else
+  UNUSED(J);
+#endif
+}
+
 /* Execute deferred lj_trace_flushall once safely back in the interpreter.
 ** vm_exit_interp does not maintain L->top, so raise L->top safely above the
 ** caller frame and any live multres values before lj_trace_flushall (which

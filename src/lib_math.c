@@ -6,6 +6,9 @@
 #include <math.h>
 #ifdef STARVEJIT
 #include <stdlib.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #endif
 
 #define lib_math_c
@@ -132,6 +135,19 @@ static void random_seed(PRNGState *rs, double d)
 }
 #endif
 
+#ifdef STARVEJIT
+static LJ_AINLINE int32_t sj_math_num2i32(double d)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+  return (int32_t)_mm_cvttsd_si64(_mm_set_sd(d));
+#else
+  if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+    return 0;
+  return (int32_t)(int64_t)d;
+#endif
+}
+#endif
+
 /* PRNG extract function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_random)		LJLIB_REC(.)
@@ -144,14 +160,14 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
     setnumV(L->top++, d);
     return 1;
   case 1: {
-    int32_t u = (int32_t)(int64_t)lj_lib_checknum(L, 1);
+    int32_t u = sj_math_num2i32(lj_lib_checknum(L, 1));
     luaL_argcheck(L, 1 <= u, 1, "interval is empty");
     setnumV(L->top++, lj_vm_floor(d * (double)u) + 1.0);
     return 1;
   }
   case 2: {
-    int32_t l = (int32_t)(int64_t)lj_lib_checknum(L, 1);
-    int32_t u = (int32_t)(int64_t)lj_lib_checknum(L, 2);
+    int32_t l = sj_math_num2i32(lj_lib_checknum(L, 1));
+    int32_t u = sj_math_num2i32(lj_lib_checknum(L, 2));
     int32_t span = (int32_t)((uint32_t)u - (uint32_t)l + 1u);
     luaL_argcheck(L, l <= u, 2, "interval is empty");
     setnumV(L->top++, lj_vm_floor(d * (double)span) + (double)l);

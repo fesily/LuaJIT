@@ -414,6 +414,11 @@ TRef LJ_FASTCALL lj_opt_narrow_convert(jit_State *J)
       nc.mode = IRCONV_TOBIT;  /* Used only in the backpropagation cache. */
     } else {
       nc.mode = fins->op2;
+#ifdef STARVEJIT
+      if (fins->o == IR_CONV && !irt_isguard(fins->t) &&
+          (nc.mode & IRCONV_CONVMASK) == IRCONV_ANY)
+        return NEXTFOLD;
+#endif
     }
     if (narrow_conv_backprop(&nc, fins->op1, 0) <= 1)
       return narrow_conv_emit(J, &nc);

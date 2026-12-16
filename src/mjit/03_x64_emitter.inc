@@ -10,14 +10,14 @@ enum {
 };
 
 enum {
-  CC_O  = 0x0, CC_NO = 0x1,
-  CC_B  = 0x2, CC_AE = 0x3,
-  CC_E  = 0x4, CC_NE = 0x5,
-  CC_BE = 0x6, CC_A  = 0x7,
-  CC_S  = 0x8, CC_NS = 0x9,
-  CC_P  = 0xa, CC_NP = 0xb,
-  CC_L  = 0xc, CC_GE = 0xd,
-  CC_LE = 0xe, CC_G  = 0xf
+  MJIT_CC_O  = 0x0, MJIT_CC_NO = 0x1,
+  MJIT_CC_B  = 0x2, MJIT_CC_AE = 0x3,
+  MJIT_CC_E  = 0x4, MJIT_CC_NE = 0x5,
+  MJIT_CC_BE = 0x6, MJIT_CC_A  = 0x7,
+  MJIT_CC_S  = 0x8, MJIT_CC_NS = 0x9,
+  MJIT_CC_P  = 0xa, MJIT_CC_NP = 0xb,
+  MJIT_CC_L  = 0xc, MJIT_CC_GE = 0xd,
+  MJIT_CC_LE = 0xe, MJIT_CC_G  = 0xf
 };
 
 #define R_DISP		X_R14	/* GG->dispatch */
@@ -869,7 +869,7 @@ static uint32_t e_check_num_reg(MjitCtx *c, int reg, int tmp)
   e_mov_rr(c, tmp, reg);
   e_sar_ri(c, tmp, 47);
   e_cmp32_ri(c, tmp, (int32_t)LJ_TISNUM);
-  return e_jcc_rel32(c, CC_AE);
+  return e_jcc_rel32(c, MJIT_CC_AE);
 }
 
 static uint32_t e_check_num_slot(MjitCtx *c, uint32_t slot, int tmp)
@@ -877,7 +877,7 @@ static uint32_t e_check_num_slot(MjitCtx *c, uint32_t slot, int tmp)
   e_mov_rm(c, tmp, R_BASE, (int32_t)(slot * 8u));
   e_sar_ri(c, tmp, 47);
   e_cmp32_ri(c, tmp, (int32_t)LJ_TISNUM);
-  return e_jcc_rel32(c, CC_AE);
+  return e_jcc_rel32(c, MJIT_CC_AE);
 }
 
 static uint32_t e_check_tp_clear(MjitCtx *c, int reg, int tmp, uint32_t tp)
@@ -886,7 +886,7 @@ static uint32_t e_check_tp_clear(MjitCtx *c, int reg, int tmp, uint32_t tp)
   e_cleartp(c, reg);
   e_sar_ri(c, tmp, 47);
   e_cmp32_ri(c, tmp, (int32_t)tp);
-  return e_jcc_rel32(c, CC_NE);
+  return e_jcc_rel32(c, MJIT_CC_NE);
 }
 
 /* Compute `dst = cleartp([R_BASE-16])->pc + (pc_idx_reg * 4)` where pc_idx_reg is 32-bit zero-ext! */
@@ -904,7 +904,7 @@ static void e_stub_ret_osr(MjitCtx *c)
   uint32_t j_osr;
   e_mov_rm(c, R_BASE, R_L, OFS_L_BASE);
   e_test_rr(c, X_RAX, X_RAX);
-  j_osr = e_jcc_rel32(c, CC_NE);
+  j_osr = e_jcc_rel32(c, MJIT_CC_NE);
   e_pop(c, R_KBASE);
   e_ret(c);
   e_patch_here(c, j_osr);
@@ -931,19 +931,19 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
 {
   uint32_t j_notenv, j_m1, j_m2, j_nomatch, j_nomt;
   e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)(SJ_TAB_IS_MT2 | SJ_TAB_EVER_MT));
-  j_nomt = e_jcc_rel32(c, CC_E);
+  j_nomt = e_jcc_rel32(c, MJIT_CC_E);
   {
     uint32_t j_no_mt2, j_no_emt;
     e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_IS_MT2);
-    j_no_mt2 = e_jcc_rel32(c, CC_E);
+    j_no_mt2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov8_mi(c, R_DISP, OFS_DISP_MT2_EPOCH, 1);
     e_patch_here(c, j_no_mt2);
     e_test8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)SJ_TAB_EVER_MT);
-    j_no_emt = e_jcc_rel32(c, CC_E);
+    j_no_emt = e_jcc_rel32(c, MJIT_CC_E);
     e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_MT);
     e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_MM_MODE);
     {
-      uint32_t j_not_mode = e_jcc_rel32(c, CC_NE);
+      uint32_t j_not_mode = e_jcc_rel32(c, MJIT_CC_NE);
       e_and8_mi(c, tab_reg, OFS_TAB_SJFLAGS, (uint8_t)~SJ_TAB_NO_WEAK_MT);
       e_patch_here(c, j_not_mode);
     }
@@ -953,14 +953,14 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
   {
     uint32_t j_already_oop, j_no_meta, j_no_oop, j_done;
     e_test8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_OOP_INST);
-    j_already_oop = e_jcc_rel32(c, CC_NE);
+    j_already_oop = e_jcc_rel32(c, MJIT_CC_NE);
     e_mov_rm(c, X_R11, tab_reg, OFS_TAB_MT);
     e_test_rr(c, X_R11, X_R11);
-    j_no_meta = e_jcc_rel32(c, CC_E);
+    j_no_meta = e_jcc_rel32(c, MJIT_CC_E);
     e_movzx8_rm(c, X_R11, X_R11, OFS_TAB_SJFLAGS);
     e_and32_ri(c, X_R11, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT));
     e_cmp32_ri(c, X_R11, (int32_t)(SJ_TAB_EVER_MT | SJ_TAB_OOP_MT));
-    j_no_oop = e_jcc_rel32(c, CC_NE);
+    j_no_oop = e_jcc_rel32(c, MJIT_CC_NE);
     e_or8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_IN_OOP_INST);
     j_done = e_jmp_rel32(c);
     e_patch_here(c, j_no_meta);
@@ -970,13 +970,13 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     e_patch_here(c, j_done);
   }
   e_cmp_rm(c, tab_reg, R_DISP, OFS_DISP_PROP_ENV);
-  j_notenv = e_jcc_rel32(c, CC_NE);
+  j_notenv = e_jcc_rel32(c, MJIT_CC_NE);
   e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_PROP_SRG);
-  j_m1 = e_jcc_rel32(c, CC_E);
+  j_m1 = e_jcc_rel32(c, MJIT_CC_E);
   e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_PROP_SRS);
-  j_m2 = e_jcc_rel32(c, CC_E);
+  j_m2 = e_jcc_rel32(c, MJIT_CC_E);
   e_cmp_rm(c, str_reg, R_DISP, OFS_DISP_PROP_SGM);
-  j_nomatch = e_jcc_rel32(c, CC_NE);
+  j_nomatch = e_jcc_rel32(c, MJIT_CC_NE);
   e_patch_here(c, j_m1);
   e_patch_here(c, j_m2);
   e_mov8_mi(c, R_DISP, OFS_DISP_PROP_OK, 0);
@@ -986,9 +986,9 @@ static void e_check_prop_env_inval(MjitCtx *c, int tab_reg, int str_reg)
     /* R31A-P5b: Invalidate sj_g_std_epoch when writing a watched stdlib key on _G. */
     uint32_t j_ng1, j_ng2;
     e_cmp_rm(c, tab_reg, R_DISP, OFS_DISP_G_STD_ENV);
-    j_ng1 = e_jcc_rel32(c, CC_NE);
+    j_ng1 = e_jcc_rel32(c, MJIT_CC_NE);
     e_test8_mi(c, str_reg, OFS_STR_HASHALG, (uint8_t)SJ_STR_STD_GKEY);
-    j_ng2 = e_jcc_rel32(c, CC_E);
+    j_ng2 = e_jcc_rel32(c, MJIT_CC_E);
     e_mov8_mi(c, R_DISP, OFS_DISP_G_STD_EPOCH, 1);
     e_patch_here(c, j_ng1);
     e_patch_here(c, j_ng2);

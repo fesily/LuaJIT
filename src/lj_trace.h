@@ -32,6 +32,7 @@ LJ_FUNC int lj_trace_evict_cold(jit_State *J, int need_mcode);
 #ifdef STARVEJIT
 LJ_FUNC int lj_trace_is_clean_live(global_State *g, const GCtrace *T);
 LJ_FUNC void lj_trace_gc_evict_dead(global_State *g);
+LJ_FUNC void sj_trace_unpatch_all_exits(jit_State *J);
 LJ_FUNCA void LJ_FASTCALL sj_trace_flush_deferred(lua_State *L, int32_t multres);
 #endif
 LJ_FUNC int lj_trace_flushall(lua_State *L);

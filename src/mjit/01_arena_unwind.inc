@@ -21,8 +21,10 @@
 extern void __register_frame(const void *);
 extern void __deregister_frame(const void *);
 #ifdef LUA_USE_ASSERT
-struct mjit_dwarf_eh_bases { void *tbase, *dbase, *func; };
-extern const void *_Unwind_Find_FDE(void *pc, struct mjit_dwarf_eh_bases *bases);
+#ifndef lj_err_c
+struct dwarf_eh_bases { void *tbase, *dbase, *func; };
+extern const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
+#endif
 #endif
 #endif
 
@@ -368,7 +370,7 @@ static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
   a->eh_registered = 1;
 #ifdef LUA_USE_ASSERT
   {
-    struct mjit_dwarf_eh_bases ehb;
+    struct dwarf_eh_bases ehb;
     lj_assertX(_Unwind_Find_FDE(mem + MJIT_EH_HEADER_SIZE + 1, &ehb),
                "bad MJIT DWARF unwind table registration");
   }
