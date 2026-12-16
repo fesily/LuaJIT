@@ -62,7 +62,7 @@ LJ_ASMF void lj_vm_IITERN(void);
 /* Trace exit handling. */
 LJ_ASMF char lj_vm_exit_handler[];
 LJ_ASMF char lj_vm_exit_interp[];
-#if defined(STARVEJIT) && LJ_TARGET_X64 && LJ_GC64 && !LJ_ABI_WIN
+#if defined(STARVEJIT) && LJ_TARGET_X64 && LJ_GC64
 LJ_ASMF void lj_vm_mjit_osr_exit(void);
 #if !LJ_DUALNUM
 LJ_ASMF int lj_vm_mjit_direct_call(lua_State *L, TValue *base, int nres1, void *entry);

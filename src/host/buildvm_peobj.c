@@ -94,7 +94,11 @@ typedef struct PEsymaux {
 #define PEOBJ_RELOC_OFS		0
 #define PEOBJ_TEXT_FLAGS	0x60500020  /* 60=r+x, 50=align16, 20=code. */
 #define PEOBJ_PDATA_NRELOC	6
+#if LJ_GC64
+#define PEOBJ_XDATA_SIZE	(10*2+4+6*2)
+#else
 #define PEOBJ_XDATA_SIZE	(8*2+4+6*2)
+#endif
 #elif LJ_TARGET_ARM64
 #define PEOBJ_ARCH_TARGET	0xaa64
 #define PEOBJ_RELOC_REL32	0x03  /* MS: BRANCH26. */
@@ -277,7 +281,11 @@ void emit_peobj(BuildCtx *ctx)
     PEreloc reloc;
     pdata[0] = 0; pdata[1] = fcofs; pdata[2] = 0;
     owrite(ctx, &pdata, sizeof(pdata));
+#if LJ_GC64
+    pdata[0] = fcofs; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 24;
+#else
     pdata[0] = fcofs; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 20;
+#endif
     owrite(ctx, &pdata, sizeof(pdata));
     reloc.vaddr = 0; reloc.symidx = 1+2+nrsym+2+2+1;
     reloc.type = PEOBJ_RELOC_ADDR32NB;
@@ -299,6 +307,31 @@ void emit_peobj(BuildCtx *ctx)
     owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
   }
   { /* Write .xdata section. */
+#if LJ_GC64
+    uint16_t xdata[10+2+6];
+    PEreloc reloc;
+    xdata[0] = 0x01|0x08|0x10;  /* Ver. 1, uhandler/ehandler, prolog size 0. */
+    xdata[1] = 0x0007;  /* Number of unwind codes, no frame pointer. */
+    xdata[2] = 0x4200;  /* Stack offset 4*8+8 = aword*5. */
+    xdata[3] = 0xf000;  /* Push r15. */
+    xdata[4] = 0xe000;  /* Push r14. */
+    xdata[5] = 0x3000;  /* Push rbx. */
+    xdata[6] = 0x6000;  /* Push rsi. */
+    xdata[7] = 0x7000;  /* Push rdi. */
+    xdata[8] = 0x5000;  /* Push rbp. */
+    xdata[9] = 0;  /* Alignment. */
+    xdata[10] = xdata[11] = 0;  /* Relocated address of exception handler. */
+    xdata[12] = 0x01;  /* Ver. 1, no handler, prolog size 0. */
+    xdata[13] = 0x1504;  /* Number of unwind codes, fp = rbp, fpofs = 16. */
+    xdata[14] = 0x0300;  /* set_fpreg. */
+    xdata[15] = 0x0200;  /* stack offset 0*8+8 = aword*1. */
+    xdata[16] = 0x3000;  /* Push rbx. */
+    xdata[17] = 0x5000;  /* Push rbp. */
+    owrite(ctx, &xdata, sizeof(xdata));
+    reloc.vaddr = 2*10; reloc.symidx = 1+2+nrsym+2+2;
+    reloc.type = PEOBJ_RELOC_ADDR32NB;
+    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+#else
     uint16_t xdata[8+2+6];
     PEreloc reloc;
     xdata[0] = 0x01|0x08|0x10;  /* Ver. 1, uhandler/ehandler, prolog size 0. */
@@ -320,6 +353,7 @@ void emit_peobj(BuildCtx *ctx)
     reloc.vaddr = 2*8; reloc.symidx = 1+2+nrsym+2+2;
     reloc.type = PEOBJ_RELOC_ADDR32NB;
     owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+#endif
   }
 #elif LJ_TARGET_ARM64
   /* https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling */

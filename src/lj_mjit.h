@@ -1,5 +1,5 @@
 /*
-** StarveJIT Tier-1 Baseline Method JIT (x64 System V, LJ_GC64).
+** StarveJIT Tier-1 Baseline Method JIT (x64 SysV & Win64, LJ_GC64).
 ** Single-pass bytecode-to-x64 compiler with Inline Caches, direct native
 ** Lua-to-Lua calls, diamond control-flow merge, and Tier-2 Tracing JIT OSR.
 */
@@ -9,7 +9,7 @@
 
 #include "lj_obj.h"
 
-#if defined(STARVEJIT) && LJ_TARGET_X64 && LJ_GC64 && !LJ_ABI_WIN && !LJ_DUALNUM
+#if defined(STARVEJIT) && LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM
 #define SJ_HAS_MJIT	1
 #else
 #define SJ_HAS_MJIT	0

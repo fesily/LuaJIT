@@ -102,7 +102,7 @@
 |
 |.define CFRAME_SPACE,	aword*5			// Delta for rsp (see <--).
 |.macro saveregs_
-|  push rdi; push rsi; push rbx
+|  push rdi; push rsi; push rbx; push r14; push r15
 |  sub rsp, CFRAME_SPACE
 |.endmacro
 |.macro saveregs
@@ -110,16 +110,18 @@
 |.endmacro
 |.macro restoreregs
 |  add rsp, CFRAME_SPACE
-|  pop rbx; pop rsi; pop rdi; pop rbp
+|  pop r15; pop r14; pop rbx; pop rsi; pop rdi; pop rbp
 |.endmacro
 |
-|.define SAVE_CFRAME,	aword [rsp+aword*13]
-|.define SAVE_PC,	aword [rsp+aword*12]
-|.define SAVE_L,	aword [rsp+aword*11]
-|.define SAVE_ERRF,	dword [rsp+dword*21]
-|.define SAVE_NRES,	dword [rsp+dword*20]
+|.define SAVE_CFRAME,	aword [rsp+aword*15]
+|.define SAVE_PC,	aword [rsp+aword*14]
+|.define SAVE_L,	aword [rsp+aword*13]
+|.define SAVE_ERRF,	dword [rsp+dword*25]
+|.define SAVE_NRES,	dword [rsp+dword*24]
 |//----- 16 byte aligned, ^^^ 32 byte register save area, owned by interpreter
-|.define SAVE_RET,	aword [rsp+aword*9]	//<-- rsp entering interpreter.
+|.define SAVE_RET,	aword [rsp+aword*11]	//<-- rsp entering interpreter.
+|.define SAVE_R6,	aword [rsp+aword*10]
+|.define SAVE_R5,	aword [rsp+aword*9]
 |.define SAVE_R4,	aword [rsp+aword*8]
 |.define SAVE_R3,	aword [rsp+aword*7]
 |.define SAVE_R2,	aword [rsp+aword*6]
@@ -2845,14 +2847,17 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |
 #ifdef STARVEJIT
-  |.if not X64WIN and not DUALNUM
+  |.if not DUALNUM
   |//-----------------------------------------------------------------------
   |//-- Tier-1 Baseline Method JIT trampolines -----------------------------
   |//-----------------------------------------------------------------------
   |
   |->vm_mjit_enter:
-  |  // BASE (rdx) = callee base, RC (rax) = sj_mjit_entry, DISPATCH (r14) set, rsp = cframe.
-  |  // Tier-1 ABI: r14=DISPATCH, r15=L, rbx=BASE, rbp=KBASE (callee-saved via push/pop rbp).
+  |  // BASE (rdx) = callee base, RC (rax) = sj_mjit_entry, DISPATCH set, rsp = cframe.
+  |  // Tier-1 ABI (unified SysV & Win64): r14=DISPATCH, r15=L, rbx=BASE, rbp=KBASE.
+  |.if X64WIN
+  |  mov r14, DISPATCH			// Copy DISPATCH (rbx) -> r14 before setting rbx = BASE.
+  |.endif
   |  mov rbx, BASE
   |  mov r15, SAVE_L
   |  mov L:r15->base, rbx
@@ -2860,6 +2865,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  call RC
   |  // Return from Tier-1: rbx=callee BASE, rcx=resultofs (>=0), eax=nres+1 (MULTRES).
   |  mov BASE, rbx
+  |.if X64WIN
+  |  mov DISPATCH, r14			// Restore interpreter DISPATCH (rbx) from r14.
+  |.endif
   |  mov PC, [BASE-8]			// Caller PC / frame marker (untouched).
   |  mov MULTRES, RDd
   |  test PCd, FRAME_TYPE
@@ -2882,6 +2890,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov rsp, L:r15->cframe
   |  and rsp, CFRAME_RAWMASK
   |  mov BASE, rbx
+  |.if X64WIN
+  |  mov DISPATCH, r14			// Restore interpreter DISPATCH (rbx) from r14.
+  |.endif
   |  mov PC, rax
   |  mov L:r15->base, BASE
   |  mov SAVE_PC, 0			// Invalidate SAVE_PC for subsequent line hooks.
@@ -2896,6 +2907,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  // Direct native Tier-2 -> Tier-1 bridge trampoline (bypasses vm_pcall + BC_JFUNCF!).
   |  // (lua_State *L, TValue *base, int nres1, void *entry)
   |  // POSIX x64: CARG1=rdi (L), CARG2=rsi (c_base), CARG3=edx (nres1), CARG4=rcx (entry)
+  |  // Win64 x64: CARG1=rcx (L), CARG2=rdx (c_base), CARG3=r8d (nres1), CARG4=r9 (entry)
   |  endbr
   |  saveregs
   |  mov SAVE_ERRF, 0
@@ -2910,7 +2922,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  add r14, GG_G2DISP
   |  mov L:r15->cframe, rsp
   |  mov [r14+DISPATCH_GL(cur_L)], r15
-  |  set_vmstate INTERP
+  |  mov dword [r14+DISPATCH_GL(vmstate)], ~LJ_VMST_INTERP
   |  // Frame marker: [c_base - 8] = (c_base - L->base) + FRAME_CP
   |  mov rax, rbx
   |  sub rax, L:r15->base
@@ -2925,6 +2937,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  call CARG4				// Direct native call to pt->sj_mjit_entry!
   |  // Return from Tier-1: rbx=callee BASE, rcx(RA)=resultofs (>=0), eax(RDd)=nres+1.
   |  mov BASE, rbx
+  |.if X64WIN
+  |  mov DISPATCH, r14			// Restore interpreter DISPATCH (rbx) for vm_return.
+  |.endif
   |  mov L:r15->base, BASE
   |  mov PC, [BASE-8]			// Fetch FRAME_CP + delta!
   |  mov MULTRES, RDd
@@ -2947,12 +2962,15 @@ static void build_subroutines(BuildCtx *ctx)
   |  add r14, GG_G2DISP
   |  mov L:r15->cframe, rsp
   |  mov [r14+DISPATCH_GL(cur_L)], r15
-  |  set_vmstate INTERP
+  |  mov dword [r14+DISPATCH_GL(vmstate)], ~LJ_VMST_INTERP
   |  mov L:r15->base, rbx
   |  mov edx, 256			// Fixargs already copied + HASARG nil slot set!
   |  call CARG4				// Direct native call to vararg pt->sj_mjit_entry!
   |  // e_emit_return(is_vararg=1) already stripped FRAME_VARG -> rbx=c_base, [rbx-8]=FRAME_CP!
   |  mov BASE, rbx
+  |.if X64WIN
+  |  mov DISPATCH, r14			// Restore interpreter DISPATCH (rbx) for vm_return.
+  |.endif
   |  mov L:r15->base, BASE
   |  mov PC, [BASE-8]
   |  mov MULTRES, RDd
@@ -8665,7 +8683,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_FUNCF:
 #ifdef STARVEJIT
-    |.if not X64WIN and not DUALNUM
+    |.if not DUALNUM
     |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
     |  jne =>BC_IFUNCF			// Tier-1 handles hotfunc; avoid Tier-2 func-root explosion.
     |.endif
@@ -8697,7 +8715,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  jmp =>BC_JLOOP
     } else {
 #ifdef STARVEJIT
-      |.if not X64WIN and not DUALNUM
+      |.if not DUALNUM
       |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
       |  je >4
       |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]
@@ -8786,7 +8804,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 #endif
       |  mov KBASE, [PC-4+PC2PROTO(k)]
 #ifdef STARVEJIT
-      |.if not X64WIN and not DUALNUM
+      |.if not DUALNUM
       |  cmp byte [DISPATCH+DISPATCH_GL(sj_mjit_active)], 0
       |  je >7
       |  mov RC, [PC-4+PC2PROTO(sj_mjit_entry)]

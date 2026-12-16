@@ -138,21 +138,23 @@ enum { LJ_CONT_TAILCALL, LJ_CONT_FFI_CALLBACK };  /* Special continuations. */
 #endif
 #elif LJ_TARGET_X64
 #if LJ_ABI_WIN
-#define CFRAME_OFS_PREV		(13*8)
 #if LJ_GC64
-#define CFRAME_OFS_PC		(12*8)
-#define CFRAME_OFS_L		(11*8)
-#define CFRAME_OFS_ERRF		(21*4)
-#define CFRAME_OFS_NRES		(20*4)
+#define CFRAME_OFS_PREV		(15*8)
+#define CFRAME_OFS_PC		(14*8)
+#define CFRAME_OFS_L		(13*8)
+#define CFRAME_OFS_ERRF		(25*4)
+#define CFRAME_OFS_NRES		(24*4)
 #define CFRAME_OFS_MULTRES	(8*4)
+#define CFRAME_SIZE		(12*8)
 #else
+#define CFRAME_OFS_PREV		(13*8)
 #define CFRAME_OFS_PC		(25*4)
 #define CFRAME_OFS_L		(24*4)
 #define CFRAME_OFS_ERRF		(23*4)
 #define CFRAME_OFS_NRES		(22*4)
 #define CFRAME_OFS_MULTRES	(21*4)
-#endif
 #define CFRAME_SIZE		(10*8)
+#endif
 #define CFRAME_SIZE_JIT		(CFRAME_SIZE + 9*16 + 4*8)
 #define CFRAME_SHIFT_MULTRES	0
 #else
