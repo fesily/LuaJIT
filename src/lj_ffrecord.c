@@ -724,7 +724,7 @@ poly_exit:
   return 1;
 }
 
-#if LJ_GC64 && LJ_TARGET_X64 && !LJ_ABI_WIN
+#if LJ_GC64 && LJ_TARGET_X64
 /* Cold post-call handler for lj_vm_jit_ccall_c (stack growth, unexpected
 ** re-entry/vmstate/jit_base mutation, forced exit, or polymorphic result). */
 int32_t sj_jit_ccall_post_slow(lua_State *L, uint32_t meta, uint32_t type_sig,

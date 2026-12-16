@@ -93,11 +93,23 @@ typedef struct PEsymaux {
 #define PEOBJ_RELOC_ADDR32NB	0x03
 #define PEOBJ_RELOC_OFS		0
 #define PEOBJ_TEXT_FLAGS	0x60500020  /* 60=r+x, 50=align16, 20=code. */
+#if LJ_GC64 && defined(STARVEJIT) && LJ_HASJIT
+#define PEOBJ_HAS_JIT_CCALL	1
+#if LJ_HASFFI
+#define PEOBJ_PDATA_NRELOC	9
+#define PEOBJ_XDATA_SIZE	(10*2+4+6*2+10*2)
+#else
+#define PEOBJ_PDATA_NRELOC	6
+#define PEOBJ_XDATA_SIZE	(10*2+4+10*2)
+#endif
+#else
+#define PEOBJ_HAS_JIT_CCALL	0
 #define PEOBJ_PDATA_NRELOC	6
 #if LJ_GC64
 #define PEOBJ_XDATA_SIZE	(10*2+4+6*2)
 #else
 #define PEOBJ_XDATA_SIZE	(8*2+4+6*2)
+#endif
 #endif
 #elif LJ_TARGET_ARM64
 #define PEOBJ_ARCH_TARGET	0xaa64
@@ -182,6 +194,19 @@ static void emit_peobj_sym_sect(BuildCtx *ctx, PEsection *pesect, int sect)
   owrite(ctx, &aux, PEOBJ_SYM_SIZE);
 }
 
+#if defined(PEOBJ_HAS_JIT_CCALL) && PEOBJ_HAS_JIT_CCALL
+static uint32_t find_glob_ofs(BuildCtx *ctx, const char *name)
+{
+  int i;
+  for (i = 0; i < ctx->nglob; i++) {
+    if (!strcmp(ctx->globnames[i], name))
+      return (uint32_t)((uint8_t *)ctx->glob[i] - ctx->code);
+  }
+  fprintf(stderr, "Error: missing global label %s for PE .pdata\n", name);
+  exit(1);
+}
+#endif
+
 /* Emit Windows PE object file. */
 void emit_peobj(BuildCtx *ctx)
 {
@@ -190,7 +215,21 @@ void emit_peobj(BuildCtx *ctx)
   uint32_t sofs;
   int i, nrsym;
   union { uint8_t b; uint32_t u; } host_endian;
-#ifdef PEOBJ_PDATA_NRELOC
+#if defined(PEOBJ_HAS_JIT_CCALL) && PEOBJ_HAS_JIT_CCALL
+  uint32_t fcofs = find_glob_ofs(ctx, "vm_ffi_call");
+  uint32_t jcfbofs = find_glob_ofs(ctx, "vm_jit_ccall_fallback");
+  uint32_t jcprolog = find_glob_ofs(ctx, "vm_jit_ccall_c_prolog_Z");
+  uint32_t jcbody = find_glob_ofs(ctx, "vm_jit_ccall_c_body_Z");
+  if (jcbody - jcprolog != 14u) {
+    fprintf(stderr, "Error: vm_jit_ccall_c Win64 prolog size %u != 14\n",
+            (unsigned)(jcbody - jcprolog));
+    exit(1);
+  }
+  if (fcofs > jcfbofs || jcfbofs > jcprolog || jcbody >= (uint32_t)ctx->codesz) {
+    fprintf(stderr, "Error: invalid vm_jit_ccall_c PE .pdata layout\n");
+    exit(1);
+  }
+#elif defined(PEOBJ_PDATA_NRELOC)
   uint32_t fcofs = (uint32_t)ctx->sym[ctx->nsym-1].ofs;
 #endif
 
@@ -281,52 +320,79 @@ void emit_peobj(BuildCtx *ctx)
     PEreloc reloc;
     pdata[0] = 0; pdata[1] = fcofs; pdata[2] = 0;
     owrite(ctx, &pdata, sizeof(pdata));
-#if LJ_GC64
+#if PEOBJ_HAS_JIT_CCALL
+#if LJ_HASFFI
+    pdata[0] = fcofs; pdata[1] = jcfbofs; pdata[2] = 24;
+    owrite(ctx, &pdata, sizeof(pdata));
+    pdata[0] = jcprolog; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 36;
+    owrite(ctx, &pdata, sizeof(pdata));
+#else
+    pdata[0] = jcprolog; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 24;
+    owrite(ctx, &pdata, sizeof(pdata));
+#endif
+#elif LJ_GC64
     pdata[0] = fcofs; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 24;
+    owrite(ctx, &pdata, sizeof(pdata));
 #else
     pdata[0] = fcofs; pdata[1] = (uint32_t)ctx->codesz; pdata[2] = 20;
-#endif
     owrite(ctx, &pdata, sizeof(pdata));
-    reloc.vaddr = 0; reloc.symidx = 1+2+nrsym+2+2+1;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
-    reloc.vaddr = 4; reloc.symidx = 1+2+nrsym+2+2+1;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
-    reloc.vaddr = 8; reloc.symidx = 1+2+nrsym+2;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
-    reloc.vaddr = 12; reloc.symidx = 1+2+nrsym+2+2+1;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
-    reloc.vaddr = 16; reloc.symidx = 1+2+nrsym+2+2+1;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
-    reloc.vaddr = 20; reloc.symidx = 1+2+nrsym+2;
-    reloc.type = PEOBJ_RELOC_ADDR32NB;
-    owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+#endif
+    for (i = 0; i < PEOBJ_PDATA_NRELOC; i += 3) {
+      reloc.vaddr = (uint32_t)(i * 4); reloc.symidx = 1+2+nrsym+2+2+1;
+      reloc.type = PEOBJ_RELOC_ADDR32NB;
+      owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+      reloc.vaddr = (uint32_t)((i + 1) * 4); reloc.symidx = 1+2+nrsym+2+2+1;
+      reloc.type = PEOBJ_RELOC_ADDR32NB;
+      owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+      reloc.vaddr = (uint32_t)((i + 2) * 4); reloc.symidx = 1+2+nrsym+2;
+      reloc.type = PEOBJ_RELOC_ADDR32NB;
+      owrite(ctx, &reloc, PEOBJ_RELOC_SIZE);
+    }
   }
   { /* Write .xdata section. */
 #if LJ_GC64
-    uint16_t xdata[10+2+6];
+    uint16_t xdata[PEOBJ_XDATA_SIZE / 2];
     PEreloc reloc;
-    xdata[0] = 0x01|0x08|0x10;  /* Ver. 1, uhandler/ehandler, prolog size 0. */
-    xdata[1] = 0x0007;  /* Number of unwind codes, no frame pointer. */
-    xdata[2] = 0x4200;  /* Stack offset 4*8+8 = aword*5. */
-    xdata[3] = 0xf000;  /* Push r15. */
-    xdata[4] = 0xe000;  /* Push r14. */
-    xdata[5] = 0x3000;  /* Push rbx. */
-    xdata[6] = 0x6000;  /* Push rsi. */
-    xdata[7] = 0x7000;  /* Push rdi. */
-    xdata[8] = 0x5000;  /* Push rbp. */
-    xdata[9] = 0;  /* Alignment. */
-    xdata[10] = xdata[11] = 0;  /* Relocated address of exception handler. */
-    xdata[12] = 0x01;  /* Ver. 1, no handler, prolog size 0. */
-    xdata[13] = 0x1504;  /* Number of unwind codes, fp = rbp, fpofs = 16. */
-    xdata[14] = 0x0300;  /* set_fpreg. */
-    xdata[15] = 0x0200;  /* stack offset 0*8+8 = aword*1. */
-    xdata[16] = 0x3000;  /* Push rbx. */
-    xdata[17] = 0x5000;  /* Push rbp. */
+    int xi = 0;
+    /* UNWIND_INFO #0: interpreter/VM core with lj_err_unwind_win handler. */
+    xdata[xi++] = 0x01|0x08|0x10;  /* Ver. 1, uhandler/ehandler, prolog size 0. */
+    xdata[xi++] = 0x0007;  /* Number of unwind codes, no frame pointer. */
+    xdata[xi++] = 0x4200;  /* Stack offset 4*8+8 = aword*5. */
+    xdata[xi++] = 0xf000;  /* Push r15. */
+    xdata[xi++] = 0xe000;  /* Push r14. */
+    xdata[xi++] = 0x3000;  /* Push rbx. */
+    xdata[xi++] = 0x6000;  /* Push rsi. */
+    xdata[xi++] = 0x7000;  /* Push rdi. */
+    xdata[xi++] = 0x5000;  /* Push rbp. */
+    xdata[xi++] = 0;  /* Alignment. */
+    xdata[xi++] = 0; xdata[xi++] = 0;  /* Relocated address of exception handler. */
+#if !PEOBJ_HAS_JIT_CCALL || LJ_HASFFI
+    /* UNWIND_INFO #1: vm_ffi_call (no handler). */
+    xdata[xi++] = 0x01;  /* Ver. 1, no handler, prolog size 0. */
+    xdata[xi++] = 0x1504;  /* Number of unwind codes, fp = rbp, fpofs = 16. */
+    xdata[xi++] = 0x0300;  /* set_fpreg. */
+    xdata[xi++] = 0x0200;  /* stack offset 0*8+8 = aword*1. */
+    xdata[xi++] = 0x3000;  /* Push rbx. */
+    xdata[xi++] = 0x5000;  /* Push rbp. */
+#endif
+#if PEOBJ_HAS_JIT_CCALL
+    /* UNWIND_INFO #2: lj_vm_jit_ccall_c (personality-free; 14-byte prolog). */
+    xdata[xi++] = 0x0e01;  /* Ver. 1, no handler, prolog size 14. */
+    xdata[xi++] = 0x0007;  /* Number of unwind codes (7), no frame pointer. */
+    xdata[xi++] = 0x620e;  /* +14: UWOP_ALLOC_SMALL 6*8+8 = 56. */
+    xdata[xi++] = 0xf00a;  /* +10: UWOP_PUSH_NONVOL r15. */
+    xdata[xi++] = 0xe008;  /* +8:  UWOP_PUSH_NONVOL r14. */
+    xdata[xi++] = 0xd006;  /* +6:  UWOP_PUSH_NONVOL r13. */
+    xdata[xi++] = 0xc004;  /* +4:  UWOP_PUSH_NONVOL r12. */
+    xdata[xi++] = 0x5002;  /* +2:  UWOP_PUSH_NONVOL rbp. */
+    xdata[xi++] = 0x3001;  /* +1:  UWOP_PUSH_NONVOL rbx. */
+    xdata[xi++] = 0;       /* Alignment padding (odd code count -> 4B align). */
+#endif
+    if (xi != (int)(PEOBJ_XDATA_SIZE / 2)) {
+      fprintf(stderr, "Error: PE .xdata size mismatch (%d != %d)\n",
+              xi, (int)(PEOBJ_XDATA_SIZE / 2));
+      exit(1);
+    }
     owrite(ctx, &xdata, sizeof(xdata));
     reloc.vaddr = 2*10; reloc.symidx = 1+2+nrsym+2+2;
     reloc.type = PEOBJ_RELOC_ADDR32NB;

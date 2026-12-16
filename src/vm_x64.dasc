@@ -5934,17 +5934,63 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |
 #if defined(STARVEJIT) && LJ_HASJIT
-  |.if not X64WIN
-  |// P5: Lean DynASM C-call trampoline for IRCALL_sj_jit_ccall (POSIX x64).
-  |// Placed AFTER vm_ffi_call with its own personality-free .eh_frame FDE so
-  |// DWARF unwinding through throwing C functions restores callee-saved regs
-  |// cleanly into lj_err_unwind_dwarf_jit instead of interpreter lj_err_unwind_dwarf!
+  |// P5: Lean DynASM C-call trampoline for IRCALL_sj_jit_ccall (POSIX x64 + Win64).
+  |// Placed AFTER vm_ffi_call with its own personality-free unwind entry
+  |// (.eh_frame FDE on POSIX; .pdata/.xdata RUNTIME_FUNCTION on Win64) so
+  |// unwinding through throwing C functions restores callee-saved regs cleanly
+  |// into lj_err_unwind_dwarf_jit / err_unwind_win_jit instead of the interpreter!
   |// Fast path: iscfunc && depth==0 && nargs<=4 && nwant<=1 && !is_multres && headroom ok.
-  |// Input: rdi=L, rsi=fn, edx=meta, ecx=type_sig, r8d=arg_sig.
+  |// POSIX input: rdi=L, rsi=fn, edx=meta, ecx=type_sig, r8d=arg_sig.
+  |// Win64 input: rcx=L, rdx=fn, r8d=meta, r9d=type_sig, dword [rsp+40]=arg_sig.
   |->vm_jit_ccall_fallback:
   |  jmp extern sj_jit_ccall
   |->vm_jit_ccall_c:
   |  endbr
+  |.if X64WIN
+  |  cmp byte [rdx+(int)offsetof(GCfuncC, ffid)], FF_C
+  |  jne ->vm_jit_ccall_fallback
+  |  mov r11, L:rcx->glref
+  |  cmp byte [r11+(int)offsetof(global_State, sj_ccall_depth)], 0
+  |  jne ->vm_jit_ccall_fallback
+  |  mov eax, r8d
+  |  and eax, 0xf
+  |  cmp eax, 4
+  |  ja ->vm_jit_ccall_fallback
+  |  test r8d, (1 << 16)		// is_multres?
+  |  jnz ->vm_jit_ccall_fallback
+  |  mov r10d, r8d
+  |  shr r10d, 4
+  |  and r10d, 0xf
+  |  cmp r10d, 1			// nwant <= 1?
+  |  ja ->vm_jit_ccall_fallback
+  |  mov r10d, r8d
+  |  shr r10d, 18
+  |  and r10d, 0xfff			// safe_ofs
+  |  shl r10, 3				// r10 = safe_ofs * 8
+  |  lea rax, [r10+rax*8+(2+LUA_MINSTACK)*8]
+  |  add rax, [r11+(int)offsetof(global_State, jit_base)]
+  |  cmp rax, L:rcx->maxstack
+  |  jae ->vm_jit_ccall_fallback
+  |  // Fast path committed! 6 pushes (48B) + 56B frame (32B shadow + 16B stack
+  |  // args 5&6 + 8B align) + 8B retaddr = 112B (rsp % 16 == 0).
+  |  // Prologue MUST stay 14 bytes (verified by buildvm_peobj.c UNWIND_INFO)!
+  |->vm_jit_ccall_c_prolog_Z:
+  |  push rbx; push rbp; push r12; push r13; push r14; push r15
+  |  sub rsp, 56
+  |->vm_jit_ccall_c_body_Z:
+  |  mov rbx, rcx			// rbx = L
+  |  mov rbp, r11			// rbp = g
+  |  mov r12, L:rbx->top		// r12 = saved_top
+  |  mov r11, [rbp+(int)offsetof(global_State, jit_base)]
+  |  lea r13, [r11+r10+16]		// r13 = c_base = jit_base + (safe_ofs + 2)*8
+  |  mov eax, r9d
+  |  shl rax, 32
+  |  mov r14d, r8d
+  |  or r14, rax			// r14 = (type_sig << 32) | meta
+  |  mov r15d, [rbp+(int)offsetof(global_State, vmstate)]
+  |  mov r10, rdx			// r10 = fn (only needed until call fn->c.f)
+  |  mov r8d, dword [rsp+144]		// r8d = arg_sig (entry [rsp+40] + 104B frame)
+  |.else
   |  cmp byte [rsi+(int)offsetof(GCfuncC, ffid)], FF_C
   |  jne ->vm_jit_ccall_fallback
   |  mov r9, L:rdi->glref
@@ -5970,8 +6016,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp rax, L:rdi->maxstack
   |  jae ->vm_jit_ccall_fallback
   |  // Fast path committed! 6 pushes + 8B pad -> CFA = rsp + 64 (rsp % 16 == 0).
+  |->vm_jit_ccall_c_prolog_Z:
   |  push rbx; push rbp; push r12; push r13; push r14; push r15
   |  sub rsp, 8
+  |->vm_jit_ccall_c_body_Z:
   |  mov rbx, rdi			// rbx = L
   |  mov rbp, r9			// rbp = g
   |  mov r12, L:rbx->top		// r12 = saved_top
@@ -5981,9 +6029,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov r14d, edx
   |  or r14, rax			// r14 = (type_sig << 32) | meta
   |  mov r15d, [rbp+(int)offsetof(global_State, vmstate)]
+  |.endif
   |  // Build valid FRAME_C at cframe = c_base - 16
   |  mov64 rax, ((uint64_t)LJ_TFUNC << 47)
+  |.if X64WIN
+  |  or rax, r10
+  |.else
   |  or rax, rsi
+  |.endif
   |  mov [r13-16], rax
   |  mov rax, r13
   |  sub rax, r11
@@ -6036,14 +6089,22 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov rax, L:rbx->stack
   |  mov [rbp+(int)offsetof(global_State, sj_saved_stack)], rax
   |  mov [rbp+(int)offsetof(global_State, sj_saved_jit_base)], r11
+  |.if X64WIN
+  |  mov [rbp+(int)offsetof(global_State, sj_active_ccall_fn)], r10
+  |.else
   |  mov [rbp+(int)offsetof(global_State, sj_active_ccall_fn)], rsi
+  |.endif
   |  mov [rbp+(int)offsetof(global_State, sj_active_ccall_L)], rbx
   |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)], 0
   |  mov byte [rbp+(int)offsetof(global_State, sj_in_jit_ccall)], 1
   |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_depth)], 1
   |  // Direct call to fn->c.f(L)!
   |  mov CARG1, rbx
+  |.if X64WIN
+  |  call qword [r10+(int)offsetof(GCfuncC, f)]
+  |.else
   |  call qword [rsi+(int)offsetof(GCfuncC, f)]
+  |.endif
   |  // Post-call safety checks (eax = nres)
   |  mov rdx, L:rbx->stack
   |  cmp rdx, [rbp+(int)offsetof(global_State, sj_saved_stack)]
@@ -6074,7 +6135,11 @@ static void build_subroutines(BuildCtx *ctx)
   |->vm_jit_ccall_ret0:
   |  mov L:rbx->top, r12
   |  xor eax, eax
+  |.if X64WIN
+  |  add rsp, 56
+  |.else
   |  add rsp, 8
+  |.endif
   |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
   |  ret
   |6:
@@ -6083,6 +6148,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  jns >7
   |  xor eax, eax
   |7:
+  |  mov eax, eax			// zero-extend 32-bit non-negative nres to rax
   |  mov rcx, L:rbx->top		// res_top
   |  mov rdx, rcx
   |  sub rdx, r13
@@ -6135,13 +6201,29 @@ static void build_subroutines(BuildCtx *ctx)
   |  jne ->vm_jit_ccall_post_slow
   |  mov L:rbx->top, r12
   |  mov eax, 2
+  |.if X64WIN
+  |  add rsp, 56
+  |.else
   |  add rsp, 8
+  |.endif
   |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
   |  ret
   |->vm_jit_ccall_vmstate_changed:
   |  mov [rbp+(int)offsetof(global_State, vmstate)], r15d
   |  mov byte [rbp+(int)offsetof(global_State, sj_ccall_force_exit)], 1
   |->vm_jit_ccall_post_slow:
+  |.if X64WIN
+  |  mov CARG1, rbx			// L
+  |  mov CARG2d, r14d			// meta
+  |  mov CARG3, r14
+  |  shr CARG3, 32			// type_sig
+  |  mov CARG4d, eax			// nres
+  |  mov qword [rsp+32], r13		// c_base
+  |  mov qword [rsp+40], r12		// saved_top
+  |  call extern sj_jit_ccall_post_slow
+  |  nop				// Win64 SEH: return address must not land on epilog
+  |  add rsp, 56
+  |.else
   |  mov CARG1, rbx			// L
   |  mov CARG2d, r14d			// meta
   |  mov rdx, r14
@@ -6151,9 +6233,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov CARG6, r12			// saved_top
   |  call extern sj_jit_ccall_post_slow
   |  add rsp, 8
+  |.endif
   |  pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx
   |  ret
-  |.endif
 #endif
   |// Note: vm_ffi_call / vm_jit_ccall_c must be the last functions in this object file!
   |

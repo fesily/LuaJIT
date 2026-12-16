@@ -111,6 +111,8 @@ LJ_ASMF int lj_vm_errno(void);
 LJ_ASMF TValue *lj_vm_next(GCtab *t, uint32_t idx);
 #if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
 LJ_ASMF void lj_vm_sj_tc_prune(void);
+LJ_ASMF int32_t lj_vm_jit_ccall_c(lua_State *L, GCfunc *fn, uint32_t meta,
+				  uint32_t type_sig, uint32_t arg_sig);
 #endif
 #if defined(SJ_USE_SLAB) && LJ_GC64 && LJ_TARGET_X64
 LJ_ASMF void lj_vm_tnew_slow(void);
@@ -136,10 +138,6 @@ LJ_ASMF void lj_vm_href_str_nil_fast(void);
 LJ_ASMF void lj_vm_href_str_nil_probe(void);
 LJ_ASMF void lj_vm_href_str_shape_fast(void);
 LJ_ASMF void lj_vm_fnew_imm_fast(void);
-#if !LJ_ABI_WIN
-LJ_ASMF int32_t lj_vm_jit_ccall_c(lua_State *L, GCfunc *fn, uint32_t meta,
-				  uint32_t type_sig, uint32_t arg_sig);
-#endif
 #endif
 #endif
 

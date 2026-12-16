@@ -1543,7 +1543,7 @@ static void asm_call(ASMState *as, IRIns *ir)
 {
   IRRef args[CCI_NARGS_MAX];
   const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
-#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64 && !LJ_ABI_WIN
+#if defined(STARVEJIT) && LJ_GC64 && LJ_TARGET_X64
   CCallInfo ci_fast;
   if (ir->o == IR_CALLS && ir->op2 == IRCALL_sj_jit_ccall) {
     ci_fast = *ci;
