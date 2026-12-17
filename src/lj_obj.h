@@ -996,6 +996,7 @@ typedef struct global_State {
   uint8_t sj_ccall_poly_multres;  /* Whether to set L->top = L->base + cbase + nwant. */
   uint32_t sj_ccall_poly_nwant;   /* Number of results to copy in lj_trace_exit. */
   uint32_t sj_ccall_grow_need;    /* Stack headroom needed after -1 exit in lj_trace_exit. */
+  uint32_t sj_ccall_traceno;      /* Active trace number across sj_ccall_reenter_begin. */
   struct SJCCallFrame *sj_ccall_prev; /* C-stack saved outer sj_jit_ccall frame (depth >= 2). */
   GCfunc *sj_active_ccall_fn;     /* Active C function being recorded or executed. */
   GCRef sj_active_ccall_L;        /* Active lua_State executing sj_jit_ccall. */

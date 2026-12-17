@@ -432,6 +432,43 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
   }
 }
 
+#ifdef STARVEJIT
+/* Zero-allocation, zero-GC, zero-throw read-only lookup in g->str.tab.
+** Resurrects dead interned strings in place; returns NULL if not interned. */
+GCstr *lj_str_find_interned(lua_State *L, const char *str, size_t lenx)
+{
+  global_State *g = G(L);
+  if (lenx - 1 < LJ_MAX_STR - 1) {
+    MSize len = (MSize)lenx;
+    StrHash hash = hash_sparse(g->str.seed, str, len);
+    GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
+#if LUAJIT_SECURITY_STRHASH
+    if (LJ_UNLIKELY((uintptr_t)o & 1)) {
+      hash = hash_dense(g->str.seed, hash, str, len);
+      o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
+    }
+#endif
+    while (o != NULL) {
+      GCstr *sx = gco2str(o);
+      if (sx->hash == hash && sx->len == len &&
+          memcmp(str, strdata(sx), len) == 0) {
+        if (isdead(g, o)) {
+          flipwhite(o);
+          lj_gc_strdirty(g, hash & g->str.mask);
+        }
+        return sx;
+      }
+      o = gcnext(o);
+    }
+    return NULL;
+  } else {
+    if (lenx)
+      return NULL;
+    return &g->strempty;
+  }
+}
+#endif
+
 void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s)
 {
 #ifdef STARVEJIT

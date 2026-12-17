@@ -731,6 +731,7 @@ typedef struct jit_State {
   uint8_t sj_ccall_nargs;
   int8_t sj_ccall_nwant;              /* -1 for MULTRES, 0..7 for fixed. */
   uint8_t sj_ccall_cbase;
+  uint16_t sj_ccall_last_safe_ofs;    /* Monotonic safe_ofs disambiguator per recorded trace. */
   ptrdiff_t sj_mjit_caller_ofs;       /* Stack-relative caller L->base offset for LJ_POST_MJITCALL. */
   uint16_t sj_mjit_bridge_steps;      /* Step budget while callee executes in LJ_POST_MJITCALL. */
   GCproto *sj_ret_pt;                 /* Lowest active returned-to proto (IR_RETF). */

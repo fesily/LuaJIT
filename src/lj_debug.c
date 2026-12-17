@@ -78,11 +78,14 @@ static int32_t sj_tailcall_count(lua_State *L, cTValue *frame)
   return 0;
 }
 
-cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
+static cTValue *sj_debug_frame_walk(lua_State *L, int level, int *size,
+                                    int *is_tail, int *virt_ci)
 {
   cTValue *frame, *nextframe, *bot = tvref(L->stack)+LJ_FR2;
   int32_t cur_slot = (int32_t)((L->base - 1) - tvref(L->stack));
+  int32_t extra_root_tc = 0;
   if (is_tail) *is_tail = 0;
+  if (virt_ci) *virt_ci = 0;
   if (LJ_UNLIKELY(level >= 1 &&
                   (G(L)->sj_ccall_depth > 0 || G(L)->sj_recording_ccall))) {
     if (G(L)->sj_recording_ccall) {
@@ -103,8 +106,43 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
     if (L->sj_tc_len != old_len)
       sj_tc_sync_top(L);
   }
-  /* Traverse frames backwards, accounting for collapsed Lua 5.1 tail-call frames. */
+  /* Traverse frames backwards, accounting for collapsed Lua 5.1 tail-call frames
+  ** and any Tier-2 trace-inlined Lua frames below a synthetic sj_jit_ccall FRAME_C. */
   for (nextframe = frame = L->base-1; frame > bot; ) {
+#if LJ_HASJIT
+    if (LJ_UNLIKELY(nextframe != frame &&
+                    sj_ccall_is_synthetic_cframe(L, nextframe))) {
+      SJCCallInlineFrame iframes[SJ_CCALL_MAX_INLINE];
+      int n_inl = sj_ccall_recover_frames(L, nextframe, iframes,
+                                          SJ_CCALL_MAX_INLINE);
+      if (n_inl >= 1)
+        extra_root_tc = (int32_t)iframes[n_inl - 1].tc_cnt;
+      if (n_inl >= 2) {
+        int syn_idx = sj_ccall_find_synthetic_index(L, nextframe);
+        int k;
+        for (k = 0; k < n_inl - 1; k++) {
+          if (level-- == 0) {
+            if (virt_ci && syn_idx >= 0 && syn_idx < 8 && k < 64) {
+              uint32_t vcode = 1u + (((uint32_t)syn_idx & 7u) << 6) +
+                               ((uint32_t)k & 63u);
+              *virt_ci = (int)(vcode << SJ_CI_OFF_BITS);
+            }
+            *size = 0;
+            return NULL;
+          }
+          if (iframes[k].tc_cnt > 0) {
+            int32_t itc = (int32_t)iframes[k].tc_cnt;
+            if (level >= 0 && level < itc) {
+              if (is_tail) *is_tail = 1;
+              *size = 0;
+              return NULL;
+            }
+            level -= itc;
+          }
+        }
+      }
+    }
+#endif
     int skip = (frame_gc(frame) == obj2gco(L));
     if (skip)
       level++;  /* Skip dummy frames. See lj_err_optype_call(). */
@@ -113,7 +151,7 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
       return frame;  /* Level found. */
     }
     if (!skip && !frame_isvarg(frame)) {
-      int32_t tc = sj_tailcall_count(L, frame);
+      int32_t tc = sj_tailcall_count(L, frame) + extra_root_tc;
       if (tc > 0) {
         if (level >= 0 && level < tc) {
           if (is_tail) *is_tail = 1;
@@ -123,6 +161,7 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
         level -= tc;
       }
     }
+    extra_root_tc = 0;
     nextframe = frame;
     if (frame_islua(frame)) {
       frame = frame_prevl(frame);
@@ -134,6 +173,11 @@ cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
   }
   *size = level;
   return NULL;  /* Level not found. */
+}
+
+cTValue *lj_debug_frame_ex(lua_State *L, int level, int *size, int *is_tail)
+{
+  return sj_debug_frame_walk(L, level, size, is_tail, NULL);
 }
 #endif
 
@@ -189,6 +233,15 @@ static BCPos debug_framepc(lua_State *L, GCfunc *fn, cTValue *nextframe)
       ins = frame_pc(nextframe);
     } else if (frame_iscont(nextframe)) {
       ins = frame_contpc(nextframe);
+#if defined(STARVEJIT) && LJ_HASJIT
+    } else if (LJ_UNLIKELY(sj_ccall_is_synthetic_cframe(L, nextframe))) {
+      SJCCallInlineFrame iframes[SJ_CCALL_MAX_INLINE];
+      int n_inl = sj_ccall_recover_frames(L, nextframe, iframes,
+                                          SJ_CCALL_MAX_INLINE);
+      if (n_inl >= 1 && iframes[n_inl - 1].pt == funcproto(fn))
+        return proto_bcpos(iframes[n_inl - 1].pt, iframes[n_inl - 1].retpc) - 1;
+      return NO_BCPOS;
+#endif
     } else {
       /* Lua function below errfunc/gc/hook: find cframe to get the PC. */
       void *cf = cframe_raw(L->cframe);
@@ -208,7 +261,11 @@ static BCPos debug_framepc(lua_State *L, GCfunc *fn, cTValue *nextframe)
 	if (frame_islua(f)) {
 	  f = frame_prevl(f);
 	} else {
-	  if (frame_isc(f) || (frame_iscont(f) && frame_iscont_fficb(f)))
+	  if ((frame_isc(f)
+#if defined(STARVEJIT) && LJ_HASJIT
+	       && !sj_ccall_is_synthetic_cframe(L, f)
+#endif
+	      ) || (frame_iscont(f) && frame_iscont_fficb(f)))
 	    cf = cframe_raw(cframe_prev(cf));
 	  f = frame_prevd(f);
 	}
@@ -358,7 +415,9 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
 {
 #ifdef STARVEJIT
   TValue *frame, *nextframe;
-  if (ar->i_ci == SJ_TAILCALL_CI) return NULL;
+  if (ar->i_ci == SJ_TAILCALL_CI ||
+      ((uint32_t)ar->i_ci & SJ_CI_OFF_MASK) == 0)
+    return NULL;
   sj_debug_decode_ci(L, ar->i_ci, &frame, &nextframe);
 #else
   uint32_t offset = (uint32_t)ar->i_ci & 0xffff;
@@ -482,6 +541,24 @@ const char *lj_debug_funcname(lua_State *L, cTValue *frame, const char **name)
   BCPos pc;
   if (frame <= tvref(L->stack)+LJ_FR2)
     return NULL;
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(sj_ccall_is_synthetic_cframe(L, frame))) {
+    SJCCallInlineFrame ifr;
+    if (sj_ccall_recover_frames(L, frame, &ifr, 1) >= 1 && ifr.pt != NULL) {
+      const BCIns *ip = ifr.retpc - 1;
+      MMS mm = bcmode_mm(bc_op(*ip));
+      if (mm == MM_call) {
+        BCReg slot = bc_a(*ip);
+        if (bc_op(*ip) == BC_ITERC) slot -= 3;
+        return lj_debug_slotname(ifr.pt, ip, slot, name);
+      } else if (mm != MM__MAX) {
+        *name = strdata(mmname_str(G(L), mm));
+        return "metamethod";
+      }
+    }
+    return NULL;
+  }
+#endif
   if (frame_isvarg(frame))
     frame = frame_prevd(frame);
   pframe = frame_prev(frame);
@@ -695,7 +772,8 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
     /* Mutating an active local via debug.setlocal breaks immutability and
     ** pre-closing assumptions on child protos capturing that slot.
     */
-    if (ar->i_ci != SJ_TAILCALL_CI && n > 0) {
+    if (ar->i_ci != SJ_TAILCALL_CI &&
+        ((uint32_t)ar->i_ci & SJ_CI_OFF_MASK) != 0 && n > 0) {
       TValue *frame = tvref(L->stack) + ((uint32_t)ar->i_ci & SJ_CI_OFF_MASK);
       GCfunc *fn = frame_func(frame);
       if (isluafunc(fn)) {
@@ -794,6 +872,94 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
     if (opt_f) { setnilV(L->top); incr_top(L); }
     if (opt_L) { setnilV(L->top); incr_top(L); }
     return 1;
+#if LJ_HASJIT
+  } else if (ar->i_ci != 0 && ((uint32_t)ar->i_ci & SJ_CI_OFF_MASK) == 0) {
+    /* Virtual Tier-2 trace-inlined Lua frame below a synthetic FRAME_C. */
+    uint32_t vcode = ((uint32_t)ar->i_ci >> SJ_CI_OFF_BITS) - 1u;
+    int syn_idx = (int)((vcode >> 6) & 7u);
+    int ik = (int)(vcode & 63u);
+    cTValue *syn_frame = NULL;
+    SJCCallInlineFrame iframes[SJ_CCALL_MAX_INLINE];
+    int n_inl = 0;
+    GCproto *pt;
+    if (!sj_ccall_nth_synthetic_cframe(L, syn_idx, &syn_frame))
+      return 0;
+    n_inl = sj_ccall_recover_frames(L, syn_frame, iframes, SJ_CCALL_MAX_INLINE);
+    if (ik < 0 || ik >= n_inl - 1 || !iframes[ik].pt)
+      return 0;
+    pt = iframes[ik].pt;
+    fn = iframes[ik].fn;
+    for (; *what; what++) {
+      if (*what == 'S') {
+        BCLine firstline = pt->firstline;
+        GCstr *cname = proto_chunkname(pt);
+        ar->source = strdata(cname);
+        lj_debug_shortname(ar->short_src, cname, firstline);
+        ar->linedefined = (int)firstline;
+        ar->lastlinedefined = (firstline == 0) ? 0 : (int)(firstline + pt->numline);
+        ar->what = (firstline || !pt->numline) ? "Lua" : "main";
+      } else if (*what == 'l') {
+        BCPos pc = proto_bcpos(pt, iframes[ik].retpc) - 1;
+        ar->currentline = (int)lj_debug_line(pt, pc);
+      } else if (*what == 'u') {
+        ar->nups = pt->sizeuv;
+        if (ext) {
+          ar->nparams = pt->numparams;
+          ar->isvararg = !!(pt->flags & PROTO_VARARG);
+        }
+      } else if (*what == 'n') {
+        const char *nw = NULL;
+        if (iframes[ik].tc_cnt == 0 && ik + 1 < n_inl && iframes[ik + 1].pt) {
+          const BCIns *cip = iframes[ik + 1].retpc - 1;
+          MMS mm = bcmode_mm(bc_op(*cip));
+          if (mm == MM_call) {
+            BCReg slot = bc_a(*cip);
+            if (bc_op(*cip) == BC_ITERC) slot -= 3;
+            nw = lj_debug_slotname(iframes[ik + 1].pt, cip, slot, &ar->name);
+          } else if (mm != MM__MAX) {
+            ar->name = strdata(mmname_str(G(L), mm));
+            nw = "metamethod";
+          }
+        }
+        if (nw == NULL) {
+          ar->namewhat = "";
+          ar->name = NULL;
+        } else {
+          ar->namewhat = nw;
+        }
+      } else if (*what == 'f') {
+        opt_f = 1;
+      } else if (*what == 'L') {
+        opt_L = 1;
+      } else {
+        return 0;
+      }
+    }
+    if (opt_f) {
+      if (fn) setfuncV(L, L->top, fn);
+      else setnilV(L->top);
+      incr_top(L);
+    }
+    if (opt_L) {
+      GCtab *t = lj_tab_new(L, 0, 0);
+      const void *lineinfo = proto_lineinfo(pt);
+      if (lineinfo) {
+        BCLine first = pt->firstline;
+        int sz = pt->numline < 256 ? 1 : pt->numline < 65536 ? 2 : 4;
+        MSize i, szl = pt->sizebc - 1;
+        for (i = 0; i < szl; i++) {
+          BCLine line = first +
+            (sz == 1 ? (BCLine)((const uint8_t *)lineinfo)[i] :
+             sz == 2 ? (BCLine)((const uint16_t *)lineinfo)[i] :
+             (BCLine)((const uint32_t *)lineinfo)[i]);
+          setboolV(lj_tab_setint(L, t, line), 1);
+        }
+      }
+      settabV(L, L->top, t);
+      incr_top(L);
+    }
+    return 1;
+#endif
 #endif
   } else {
 #ifdef STARVEJIT
@@ -930,10 +1096,14 @@ LUA_API int lua_getstack(lua_State *L, int level, lua_Debug *ar)
   }
 #endif
 #ifdef STARVEJIT
-  int is_tail = 0;
-  cTValue *frame = lj_debug_frame_ex(L, level, &size, &is_tail);
+  int is_tail = 0, virt_ci = 0;
+  cTValue *frame = sj_debug_frame_walk(L, level, &size, &is_tail, &virt_ci);
   if (is_tail) {
     ar->i_ci = SJ_TAILCALL_CI;
+    return 1;
+  }
+  if (virt_ci != 0) {
+    ar->i_ci = virt_ci;
     return 1;
   }
 #else

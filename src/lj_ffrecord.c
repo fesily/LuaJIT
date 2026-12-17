@@ -250,12 +250,17 @@ static SJCCallEntry *sj_ccall_lookup(jit_State *J, GCfunc *fn, int create)
 
 void sj_ccall_blacklist(lua_State *L, GCfunc *fn)
 {
+  global_State *g = G(L);
   if (fn && iscfunc(fn)) {
-    jit_State *J = L2J(L);
+    jit_State *J = G2J(g);
     SJCCallEntry *e = sj_ccall_lookup(J, fn, 1);
     if (e) e->flags |= SJ_CCALL_BLACKLIST;
+    if (g->sj_ccall_depth > 0 || !g->sj_recording_ccall)
+      g->sj_ccall_need_flush = 1;
   } else if (fn && isluafunc(fn)) {
     funcproto(fn)->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_NO_BRIDGE;
+    if (g->sj_ccall_depth > 0 || !g->sj_recording_ccall)
+      g->sj_ccall_need_flush = 1;
   }
 }
 
@@ -268,13 +273,14 @@ typedef struct SJCCallFrame {
   TValue *saved_stack;
   TValue *saved_base;
   TValue *saved_jit_base;
+  uint32_t traceno;
   uint8_t in_jit_ccall;
   uint8_t force_exit;
 } SJCCallFrame;
 
 static LJ_AINLINE void sj_ccall_frame_push(global_State *g, lua_State *L,
   SJCCallFrame *save, GCfunc *fn, TValue *saved_stack, TValue *saved_base,
-  TValue *jit_base, uint8_t is_c)
+  TValue *jit_base, int32_t saved_vmstate, uint8_t is_c)
 {
   if (LJ_LIKELY(g->sj_ccall_depth == 0)) {
     g->sj_saved_gc_threshold = g->gc.threshold;
@@ -286,10 +292,14 @@ static LJ_AINLINE void sj_ccall_frame_push(global_State *g, lua_State *L,
     save->saved_stack = g->sj_saved_stack;
     save->saved_base = g->sj_saved_base;
     save->saved_jit_base = g->sj_saved_jit_base;
+    save->traceno = (g->sj_in_jit_ccall && saved_vmstate > 0 &&
+                     g->sj_ccall_traceno == 0)
+                      ? (uint32_t)saved_vmstate : g->sj_ccall_traceno;
     save->in_jit_ccall = g->sj_in_jit_ccall;
     save->force_exit = g->sj_ccall_force_exit;
     g->sj_ccall_prev = save;
   }
+  g->sj_ccall_traceno = (saved_vmstate > 0) ? (uint32_t)saved_vmstate : 0u;
   g->sj_saved_stack = saved_stack;
   g->sj_saved_base = saved_base;
   g->sj_saved_jit_base = jit_base;
@@ -308,6 +318,7 @@ static LJ_AINLINE uint8_t sj_ccall_frame_pop(global_State *g, uint8_t extra_forc
     g->sj_ccall_prev = NULL;
     g->sj_in_jit_ccall = 0;
     g->sj_ccall_force_exit = 0;
+    g->sj_ccall_traceno = 0;
     setgcrefnull(g->sj_active_ccall_L);
     g->gc.threshold = g->sj_saved_gc_threshold;
   } else {
@@ -318,6 +329,7 @@ static LJ_AINLINE uint8_t sj_ccall_frame_pop(global_State *g, uint8_t extra_forc
     g->sj_saved_stack = p->saved_stack;
     g->sj_saved_base = p->saved_base;
     g->sj_saved_jit_base = p->saved_jit_base;
+    g->sj_ccall_traceno = p->traceno;
     g->sj_in_jit_ccall = p->in_jit_ccall;
     /* Propagate global invalidations (flush/hook/GC/stack-grow) outward to outer T2 frames. */
     g->sj_ccall_force_exit = (uint8_t)(p->force_exit | my_force);
@@ -353,13 +365,14 @@ void sj_ccall_abort_cleanup(global_State *g)
     TValue *cur_stack = tvref(L->stack);
     uint8_t grew = 0;
     setgcref(g->cur_L, obj2gco(L));
+    sj_ccall_blacklist(L, g->sj_active_ccall_fn);
     if (LJ_UNLIKELY(cur_stack != g->sj_saved_stack)) {
       ptrdiff_t delta = (char *)cur_stack - (char *)g->sj_saved_stack;
       setmref(g->jit_base, (TValue *)((char *)g->sj_saved_jit_base + delta));
       L->base = (TValue *)((char *)g->sj_saved_base + delta);
-      sj_ccall_blacklist(L, g->sj_active_ccall_fn);
       grew = 1;
     } else {
+      setmref(g->jit_base, g->sj_saved_jit_base);
       L->base = g->sj_saved_base;
     }
     g->sj_ccall_grow_need = 0;
@@ -369,11 +382,284 @@ void sj_ccall_abort_cleanup(global_State *g)
     } else {
       g->sj_in_jit_ccall = 0;
       g->sj_ccall_force_exit = 0;
+      g->sj_ccall_traceno = 0;
       setgcrefnull(g->sj_active_ccall_L);
       g->gc.threshold = g->sj_saved_gc_threshold;
     }
     /* Leave L->top intact so lj_trace_exit can copy L->top[-1] (error obj). */
   }
+}
+
+static int sj_ccall_match_entry(lua_State *L, cTValue *frame, GCRef active_L,
+                                TValue *saved_stack, TValue *saved_jb,
+                                cTValue **out_jb)
+{
+  uintptr_t jb_ofs;
+  cTValue *jb;
+  if (gcref(active_L) != obj2gco(L) || !saved_jb || !saved_stack)
+    return 0;
+  jb_ofs = (uintptr_t)saved_jb - (uintptr_t)saved_stack;
+  jb = (cTValue *)((const char *)tvref(L->stack) + jb_ofs);
+  if (frame > jb - 1 && frame_prevd(frame) == jb - 1) {
+    if (out_jb) *out_jb = jb;
+    return 1;
+  }
+  return 0;
+}
+
+int sj_ccall_is_synthetic_cframe(lua_State *L, cTValue *frame)
+{
+  global_State *g = G(L);
+  SJCCallFrame *p;
+  if (g->sj_ccall_depth == 0 || !frame || !frame_isc(frame))
+    return 0;
+  if (sj_ccall_match_entry(L, frame, g->sj_active_ccall_L,
+                           g->sj_saved_stack, g->sj_saved_jit_base, NULL))
+    return 1;
+  for (p = g->sj_ccall_prev; p != NULL; p = p->prev) {
+    if (sj_ccall_match_entry(L, frame, p->active_L,
+                             p->saved_stack, p->saved_jit_base, NULL))
+      return 1;
+  }
+  return 0;
+}
+
+int sj_ccall_find_synthetic_index(lua_State *L, cTValue *frame)
+{
+  cTValue *f = L->base - 1, *bot = tvref(L->stack) + LJ_FR2;
+  int idx = 0;
+  while (f > bot) {
+    if (sj_ccall_is_synthetic_cframe(L, f)) {
+      if (f == frame)
+        return idx;
+      idx++;
+    }
+    f = frame_prev(f);
+  }
+  return -1;
+}
+
+int sj_ccall_nth_synthetic_cframe(lua_State *L, int idx, cTValue **out_frame)
+{
+  cTValue *f = L->base - 1, *bot = tvref(L->stack) + LJ_FR2;
+  int cur = 0;
+  while (f > bot) {
+    if (sj_ccall_is_synthetic_cframe(L, f)) {
+      if (cur == idx) {
+        *out_frame = f;
+        return 1;
+      }
+      cur++;
+    }
+    f = frame_prev(f);
+  }
+  return 0;
+}
+
+#if LJ_FR2
+static int sj_snap_find_slot(SnapEntry *map, MSize nent, uint32_t slot,
+                             SnapEntry *out_sn)
+{
+  MSize i;
+  for (i = 0; i < nent; i++) {
+    if ((uint32_t)snap_slot(map[i]) == slot) {
+      *out_sn = map[i];
+      return 1;
+    }
+  }
+  return 0;
+}
+#endif
+
+int sj_ccall_recover_frames(lua_State *L, cTValue *syn_frame,
+                            SJCCallInlineFrame *out, int max_out)
+{
+#if LJ_FR2
+  global_State *g = G(L);
+  jit_State *J = G2J(g);
+  cTValue *jb = NULL;
+  TraceNo tr = 0;
+  GCtrace *T;
+  uint32_t live_safe_ofs;
+  IRRef ref, match_ref = 0;
+  SnapNo sno;
+  SnapShot *snap = NULL;
+  SnapEntry *map;
+  MSize nent;
+  const BCIns *cur_retpc;
+  uint32_t cur_bs;
+  cTValue *root_slot0;
+  int n = 0, guard = 0;
+
+  if (g->sj_ccall_depth == 0 || !syn_frame || !frame_isc(syn_frame) ||
+      !out || max_out <= 0)
+    return 0;
+
+  if (sj_ccall_match_entry(L, syn_frame, g->sj_active_ccall_L,
+                           g->sj_saved_stack, g->sj_saved_jit_base, &jb)) {
+    tr = (g->sj_in_jit_ccall && g->vmstate > 0)
+           ? (TraceNo)g->vmstate : (TraceNo)g->sj_ccall_traceno;
+  } else {
+    SJCCallFrame *p;
+    for (p = g->sj_ccall_prev; p != NULL; p = p->prev) {
+      if (sj_ccall_match_entry(L, syn_frame, p->active_L,
+                               p->saved_stack, p->saved_jit_base, &jb)) {
+        tr = (TraceNo)p->traceno;
+        break;
+      }
+    }
+  }
+  if (!jb || tr == 0 || tr >= J->sizetrace)
+    return 0;
+  T = traceref(J, tr);
+  if (!T || !T->ir || !T->snap || !T->snapmap)
+    return 0;
+
+  live_safe_ofs = (uint32_t)((size_t)frame_sized(syn_frame) / sizeof(TValue)) -
+                  (1u + LJ_FR2);
+  for (ref = REF_BIAS; ref < T->nins; ref++) {
+    IRIns *ir = &T->ir[ref];
+    if (ir->o == IR_CALLS && ir->op2 == IRCALL_sj_jit_ccall) {
+      IRIns *c3 = &T->ir[ir->op1];
+      if (c3->o == IR_CARG) {
+        IRIns *c2 = &T->ir[c3->op1];
+        if (c2->o == IR_CARG) {
+          IRIns *c1 = &T->ir[c2->op1];
+          if (c1->o == IR_CARG && T->ir[c1->op2].o == IR_KINT) {
+            uint32_t meta = (uint32_t)T->ir[c1->op2].i;
+            if (((meta >> 18) & 0xfffu) == live_safe_ofs) {
+              match_ref = ref;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!match_ref)
+    return 0;
+
+  for (sno = 0; sno < T->nsnap; sno++) {
+    if (T->snap[sno].ref > match_ref) {
+      snap = &T->snap[sno];
+      break;
+    }
+  }
+  if (!snap)
+    return 0;
+
+  map = &T->snapmap[snap->mapofs];
+  nent = snap->nent;
+  cur_retpc = snap_pc(&map[nent]);
+  cur_bs = 2u + (uint32_t)(map[nent + LJ_BE] & 0xffu);
+  root_slot0 = jb - 2;
+
+  while (cur_bs >= 2u && n < max_out && ++guard <= 64) {
+    GCfunc *fn = NULL;
+    GCproto *pt = NULL;
+    SnapEntry sn;
+    uint32_t s_fn;
+    uint8_t tc_cnt = 0;
+    int k;
+
+    if (cur_bs > 2u && sj_snap_find_slot(map, nent, cur_bs - 1u, &sn)) {
+      IRRef rpc = snap_ref(sn);
+      if (rpc != REF_NIL && T->ir[rpc].o == IR_KNUM) {
+        TValue ftv;
+        ftv.u64 = ir_k64(&T->ir[rpc])->u64;
+        if (frame_isvarg(&ftv)) {
+          uint32_t vd = (uint32_t)((size_t)frame_sized(&ftv) / sizeof(TValue));
+          if (vd == 0 || vd > cur_bs - 2u)
+            break;
+          cur_bs -= vd;
+        }
+      }
+    }
+
+    s_fn = cur_bs - 2u;
+    if (sj_snap_find_slot(map, nent, s_fn, &sn) && snap_ref(sn) != REF_NIL) {
+      IRIns *ir_fn = &T->ir[snap_ref(sn)];
+      if (ir_fn->o == IR_KGC && irt_type(ir_fn->t) == IRT_FUNC) {
+        fn = ir_kfunc(ir_fn);
+        if (isluafunc(fn)) pt = funcproto(fn);
+      } else if (ir_fn->o == IR_SLOAD) {
+        cTValue *tv = &root_slot0[ir_fn->op1];
+        if (tv < syn_frame && tvisfunc(tv) && isluafunc(funcV(tv))) {
+          fn = funcV(tv);
+          pt = funcproto(fn);
+        }
+      } else if (ir_fn->o == IR_CALLA &&
+                 ir_fn->op2 == IRCALL_sj_func_newL_imm) {
+        IRIns *ca = &T->ir[ir_fn->op1];
+        if (ca->o == IR_CARG && T->ir[ca->op1].o == IR_KGC)
+          pt = gco2pt(ir_kgc(&T->ir[ca->op1]));
+      }
+    }
+    if (!pt && s_fn == 0 &&
+        tvisfunc(&root_slot0[0]) && isluafunc(funcV(&root_slot0[0]))) {
+      fn = funcV(&root_slot0[0]);
+      pt = funcproto(fn);
+    }
+    if (!pt || !cur_retpc ||
+        cur_retpc <= proto_bc(pt) || cur_retpc > proto_bc(pt) + pt->sizebc)
+      break;
+
+    for (k = 0; k < 2 && snap->sj_tc_cnt[k] != 0; k++) {
+      if (snap->sj_tc_slot[k] == cur_bs)
+        tc_cnt = snap->sj_tc_cnt[k];
+    }
+    if (snap->sj_tc_ovf_idx != 0 && T->sj_tc_ovf != NULL) {
+      const SJSnapTcOvf *ovf = &T->sj_tc_ovf[snap->sj_tc_ovf_idx - 1];
+      for (k = 0; k < (int)ovf->len; k++) {
+        if (ovf->slot[k] == cur_bs)
+          tc_cnt = ovf->cnt[k];
+      }
+    }
+
+    out[n].fn = fn;
+    out[n].pt = pt;
+    out[n].retpc = cur_retpc;
+    out[n].baseslot = (uint8_t)(cur_bs <= 255u ? cur_bs : 255u);
+    out[n].tc_cnt = tc_cnt;
+    n++;
+
+    if (cur_bs == 2u)
+      break;
+    if (!sj_snap_find_slot(map, nent, cur_bs - 1u, &sn))
+      break;
+    {
+      IRRef rpc = snap_ref(sn);
+      TValue ftv;
+      if (rpc == REF_NIL || T->ir[rpc].o != IR_KNUM)
+        break;
+      ftv.u64 = ir_k64(&T->ir[rpc])->u64;
+      if (frame_islua(&ftv)) {
+        const BCIns *next_retpc = frame_pc(&ftv);
+        uint32_t ld = 1u + LJ_FR2 + bc_a(next_retpc[-1]);
+        if (ld > cur_bs - 2u)
+          break;
+        cur_bs -= ld;
+        cur_retpc = next_retpc;
+      } else if (frame_iscont(&ftv) && cur_bs >= 4u &&
+                 sj_snap_find_slot(map, nent, cur_bs - 3u, &sn) &&
+                 snap_ref(sn) != REF_NIL && T->ir[snap_ref(sn)].o == IR_KNUM) {
+        const BCIns *next_retpc =
+          (const BCIns *)(uintptr_t)ir_k64(&T->ir[snap_ref(sn)])->u64;
+        uint32_t cd = (uint32_t)((size_t)frame_sized(&ftv) / sizeof(TValue));
+        if (cd == 0 || cd > cur_bs - 2u)
+          break;
+        cur_bs -= cd;
+        cur_retpc = next_retpc;
+      } else {
+        break;
+      }
+    }
+  }
+  return n;
+#else
+  UNUSED(L); UNUSED(syn_frame); UNUSED(out); UNUSED(max_out);
+  return 0;
+#endif
 }
 
 #if LJ_GC64
@@ -498,7 +784,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
       }
     }
 
-    sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 0);
+    sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, saved_vmstate, 0);
     setvmstate(g, INTERP);
     setmref(g->jit_base, NULL);
 
@@ -650,7 +936,7 @@ int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta,
   /* Push active C-call frame & suppress incremental GC while outer/current trace regs hold unanchored objects. */
   {
     int32_t saved_vmstate = g->vmstate;
-    sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, 1);
+    sj_ccall_frame_push(g, L, &prev_frame, fn, saved_stack, saved_base, jit_base, saved_vmstate, 1);
 
     nres = fn->c.f(L);
 
@@ -1748,8 +2034,11 @@ void lj_ffrecord_post_ccall(jit_State *J)
     if (safe_ofs < fsz) safe_ofs = fsz;
   }
   safe_ofs += 4u;
+  if (safe_ofs <= (uint32_t)J->sj_ccall_last_safe_ofs)
+    safe_ofs = (uint32_t)J->sj_ccall_last_safe_ofs + 1u;
   if (safe_ofs >= 4096u)
     lj_trace_err(J, LJ_TRERR_STACKOV);
+  J->sj_ccall_last_safe_ofs = (uint16_t)safe_ofs;
 
   meta = (nargs & 0xfu) |
          ((nwant & 0xfu) << 4) |

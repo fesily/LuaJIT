@@ -4906,6 +4906,7 @@ void lj_record_setup(jit_State *J)
   J->sj_pic_entry_fn_ref = 0;
   J->sj_ccall_fn = NULL;
   J->sj_ccall_fn_tr = 0;
+  J->sj_ccall_last_safe_ofs = 0;
   J->sj_ret_pt = NULL;
   J->sj_last_ccall_ref = 0;
   J->sj_last_callxs_mut_ref = 0;

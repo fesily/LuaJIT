@@ -355,17 +355,14 @@
       e_mov8_mi(c, X_RCX, OFS_TAB_NOMM, 0);
       e_test8_mi(c, X_RCX, OFS_TAB_MARKED, (uint8_t)LJ_GC_BLACK);
       j_rs_ret1 = e_jcc_rel32(c, MJIT_CC_E);
-      e_sar_ri(c, X_RDX, 47);
-      e_add32_ri(c, X_RDX, 13);
-      e_cmp32_ri(c, X_RDX, 8);
+      e_cmp_ri(c, X_RDX, -1);
       {
-        uint32_t j_ngc = e_jcc_rel32(c, MJIT_CC_A);
+        uint32_t j_ngc = e_jcc_rel32(c, MJIT_CC_E);
         e_push(c, X_R8);
         e_push(c, X_R10);
         e_mov_rr(c, R_ARG1, R_L);
         e_mov_rr(c, R_ARG2, X_RCX);
-        e_lea_sib(c, R_ARG3, R_BASE, X_R8, 3, 32);
-        e_call_c(c, (const void *)mjit_h_barriert);
+        e_call_c(c, (const void *)mjit_h_anybarriert);
         e_pop(c, X_R10);
         e_pop(c, X_R8);
         e_patch_here(c, j_ngc);
@@ -875,6 +872,8 @@
       e_sub_ri(c, X_RSP, DC_FRAME_SZ);
 #if LJ_ABI_WIN
       a->win64_dc_start = (uint32_t)(a->used + c->len);
+#else
+      a->sysv_dc_start = (uint32_t)(a->used + c->len);
 #endif
       e_mov_mr(c, X_RSP, DC_OFS_RDI, X_RDI);
       e_mov_mr(c, X_RSP, DC_OFS_RSI, X_RSI);
@@ -1166,6 +1165,9 @@
       a->win64_dc_end = (uint32_t)(a->used + c->len);
 #endif
       e_add_ri(c, X_RSP, DC_FRAME_SZ);
+#if !LJ_ABI_WIN
+      a->sysv_dc_end = (uint32_t)(a->used + c->len);
+#endif
       e_pop(c, R_KBASE);
       e_ret(c);
 

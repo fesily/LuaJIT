@@ -55,15 +55,30 @@ typedef uint64_t SJCcallArgSig;
 #else
 typedef uint32_t SJCcallArgSig;
 #endif
+#define SJ_CCALL_MAX_INLINE	32
+typedef struct SJCCallInlineFrame {
+  GCfunc *fn;
+  GCproto *pt;
+  const BCIns *retpc;
+  uint8_t baseslot;
+  uint8_t tc_cnt;
+} SJCCallInlineFrame;
+
 LJ_FUNC int32_t sj_jit_ccall(lua_State *L, GCfunc *fn, uint32_t meta, uint32_t type_sig, SJCcallArgSig arg_sig);
 LJ_FUNC void sj_ccall_blacklist(lua_State *L, GCfunc *fn);
 LJ_FUNC void sj_ccall_mark_no_bridge_chain(global_State *g);
 LJ_FUNC void sj_ccall_abort_cleanup(global_State *g);
+LJ_FUNC int sj_ccall_is_synthetic_cframe(lua_State *L, cTValue *frame);
+LJ_FUNC int sj_ccall_nth_synthetic_cframe(lua_State *L, int idx, cTValue **out_frame);
+LJ_FUNC int sj_ccall_find_synthetic_index(lua_State *L, cTValue *frame);
+LJ_FUNC int sj_ccall_recover_frames(lua_State *L, cTValue *syn_frame,
+                                    SJCCallInlineFrame *out, int max_out);
 LJ_FUNC void lj_ffrecord_post_ccall(jit_State *J);
 LJ_FUNC int lj_ffrecord_mjitcall(jit_State *J);
 #endif
 #elif defined(STARVEJIT)
 #define sj_ccall_mark_no_bridge_chain(g)	UNUSED(g)
+#define sj_ccall_is_synthetic_cframe(L, f)	(UNUSED(L), UNUSED(f), 0)
 #endif
 
 #endif

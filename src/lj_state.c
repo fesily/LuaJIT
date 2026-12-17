@@ -447,7 +447,10 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
     if (bumped && g->sj_ccall_depth > 0)
       g->sj_ccall_depth--;
     cur_delta = (char *)tvref(cur_L->stack) - (char *)saved_cur_st;
-    cur_L->base = (TValue *)((char *)saved_cur_base + cur_delta);
+    if (g->sj_in_jit_ccall || saved_jb == NULL)
+      cur_L->base = (TValue *)((char *)saved_cur_base + cur_delta);
+    else
+      cur_L->base = (TValue *)((char *)saved_jb + cur_delta);
     setmref(g->jit_base, (TValue *)((char *)saved_jb + cur_delta));
     g->vmstate = saved_vmstate;
     return status;

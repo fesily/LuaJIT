@@ -28,10 +28,11 @@ extern const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
 #endif
 #endif
 
-/* DWARF2 CIE + FDE template for fixed Tier-1 frame (applies to BOTH functions & stubs!):
+/* DWARF2 CIE + FDE template for Tier-1 functions & shared stubs:
 **   Every Tier-1 function AND every shared stub executes `push rbp` on entry
-**   and `pop rbp; ret` on exit, so at EVERY throwing call site in the arena:
-**     CFA = rsp + 16
+**   and `pop rbp; ret` on exit (CFA = rsp + 16), EXCEPT the Direct-Bridge
+**   scratch-frame region [sysv_dc_start, sysv_dc_end) inside STUB_CALL_IC
+**   which shifts rsp by -48 bytes (CFA = rsp + 64):
 **     rip = [CFA - 8]   (reg 16, offset 1 * -8)
 **     rbp = [CFA - 16]  (reg 6,  offset 2 * -8)
 */
@@ -50,24 +51,28 @@ static const uint8_t mjit_eh_template[MJIT_EH_HEADER_SIZE] = {
   0x90, 0x01,			/* DW_CFA_offset rip(16), 1 (-8) */
   0x86, 0x02,			/* DW_CFA_offset rbp(6),  2 (-16) */
 
-  /* [24..47]: FDE (length = 20 = 0x14) */
-  0x14, 0x00, 0x00, 0x00,	/* FDE length */
+  /* [24..55]: FDE (length = 28 = 0x1c, 32B total, 8-byte aligned) */
+  0x1c, 0x00, 0x00, 0x00,	/* FDE length */
   0x1c, 0x00, 0x00, 0x00,	/* CIE pointer = 28 (back to offset 0) */
   0x20, 0x00, 0x00, 0x00,	/* PC begin = pcrel +32 (offset 32 -> 64) */
   0x00, 0x00, 0x00, 0x00,	/* PC range (patched at runtime: sz - 64) */
   0x00,				/* augmentation data length = 0 */
-  0x00, 0x00, 0x00, 0x00,	/* DW_CFA_nop padding */
-  0x00, 0x00, 0x00,
+  0x04, 0x00, 0x00, 0x00, 0x00,	/* DW_CFA_advance_loc4 (sysv_dc_start - 64) */
+  0x0e, 0x40,			/* DW_CFA_def_cfa_offset 64 */
+  0x04, 0x00, 0x00, 0x00, 0x00,	/* DW_CFA_advance_loc4 (sysv_dc_end - sysv_dc_start) */
+  0x0e, 0x10,			/* DW_CFA_def_cfa_offset 16 */
+  0x00,				/* DW_CFA_nop */
 
-  /* [48..51]: Terminator FDE (length = 0) */
+  /* [56..59]: Terminator FDE (length = 0) */
   0x00, 0x00, 0x00, 0x00,
 
-  /* [52..63]: Alignment pad to 64 bytes */
-  0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+  /* [60..63]: Alignment pad to 64 bytes */
   0x90, 0x90, 0x90, 0x90
 };
 
 #define MJIT_EH_OFS_PC_RANGE	36u
+#define MJIT_EH_OFS_DC_ADV1	42u
+#define MJIT_EH_OFS_DC_ADV2	49u
 #endif
 
 /* Shared out-of-line stub indices (emitted once per 2 MB arena, reached via 5B call rel32!). */
@@ -134,6 +139,9 @@ typedef struct SJMjitArena {
   uint32_t win64_ccall_end;
   uint32_t win64_dc_start;
   uint32_t win64_dc_end;
+#else
+  uint32_t sysv_dc_start;
+  uint32_t sysv_dc_end;
 #endif
   uint32_t stubs[STUB__MAX];	/* Byte offset from `base` for each shared stub. */
 } SJMjitArena;
@@ -363,8 +371,23 @@ static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
 #endif
   }
 #else
-  memcpy(mem, mjit_eh_template, MJIT_EH_HEADER_SIZE);
-  *(uint32_t *)(mem + MJIT_EH_OFS_PC_RANGE) = (uint32_t)(sz - MJIT_EH_HEADER_SIZE);
+  if (!mjit_emit_arena_stubs(a) ||
+      !(MJIT_EH_HEADER_SIZE < a->sysv_dc_start &&
+        a->sysv_dc_start < a->sysv_dc_end &&
+        a->sysv_dc_end <= (uint32_t)a->used)) {
+    mjit_arena_free_mem(mem, sz);
+    free(a);
+    return NULL;
+  }
+  {
+    uint32_t pc_range = (uint32_t)(sz - MJIT_EH_HEADER_SIZE);
+    uint32_t adv1 = a->sysv_dc_start - MJIT_EH_HEADER_SIZE;
+    uint32_t adv2 = a->sysv_dc_end - a->sysv_dc_start;
+    memcpy(mem, mjit_eh_template, MJIT_EH_HEADER_SIZE);
+    memcpy(mem + MJIT_EH_OFS_PC_RANGE, &pc_range, sizeof(pc_range));
+    memcpy(mem + MJIT_EH_OFS_DC_ADV1, &adv1, sizeof(adv1));
+    memcpy(mem + MJIT_EH_OFS_DC_ADV2, &adv2, sizeof(adv2));
+  }
 #if LJ_UNWIND_EXT
   __register_frame(mem);
   a->eh_registered = 1;
@@ -373,17 +396,11 @@ static SJMjitArena *mjit_arena_new(SJMjitState *ms, size_t min_code_sz)
     struct dwarf_eh_bases ehb;
     lj_assertX(_Unwind_Find_FDE(mem + MJIT_EH_HEADER_SIZE + 1, &ehb),
                "bad MJIT DWARF unwind table registration");
+    lj_assertX(_Unwind_Find_FDE(mem + a->sysv_dc_start + 1, &ehb),
+               "bad MJIT DWARF unwind table (dc)");
   }
 #endif
 #endif
-  if (!mjit_emit_arena_stubs(a)) {
-#if LJ_UNWIND_EXT
-    if (a->eh_registered) __deregister_frame(mem);
-#endif
-    mjit_arena_free_mem(mem, sz);
-    free(a);
-    return NULL;
-  }
 #endif
   a->next = ms->arenas;
   ms->arenas = a;

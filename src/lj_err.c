@@ -114,6 +114,13 @@ LJ_NOINLINE static void unwindstack(lua_State *L, TValue *top)
   if (top < L->top-1) {
     copyTV(L, top, L->top-1);
     L->top = top+1;
+  } else if (LJ_UNLIKELY(top > L->top-1 &&
+                         top < tvref(L->stack) + L->stacksize)) {
+    if (L->top > tvref(L->stack))
+      copyTV(L, top, L->top-1);
+    else
+      setnilV(top);
+    L->top = top+1;
   }
   lj_state_relimitstack(L);
 }
@@ -151,14 +158,20 @@ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
 	L->cframe = cframe_prev(cf);
 	unwindstack(L, frame - LJ_FR2);
       } else if (cf != stopcf) {
-	cf = cframe_prev(cf);
+#if defined(STARVEJIT) && LJ_HASJIT
+	if (!sj_ccall_is_synthetic_cframe(L, frame))
+#endif
+	  cf = cframe_prev(cf);
 	frame = frame_prevd(frame);
 	break;
       }
       return NULL;  /* Continue unwinding. */
 #else
       UNUSED(stopcf);
-      cf = cframe_prev(cf);
+#if defined(STARVEJIT) && LJ_HASJIT
+      if (!sj_ccall_is_synthetic_cframe(L, frame))
+#endif
+	cf = cframe_prev(cf);
       frame = frame_prevd(frame);
       break;
 #endif
@@ -386,7 +399,7 @@ static void err_unwind_win_jit(global_State *g, int errcode)
     if (!func) {  /* Found frame without .pdata: must be JIT-compiled code. */
       ExitNo exitno;
 #if defined(STARVEJIT) && LJ_HASJIT
-      if (LJ_UNLIKELY(g->sj_in_jit_ccall))
+      if (LJ_UNLIKELY(g->sj_in_jit_ccall || gcref(g->sj_active_ccall_L) != NULL))
         sj_ccall_abort_cleanup(g);
 #endif
       uintptr_t stub = lj_trace_unwind(G2J(g), (uintptr_t)(addr - sizeof(MCode)), &exitno);
@@ -562,7 +575,7 @@ static int err_unwind_jit(int version, int actions,
     ExitNo exitno;
     uintptr_t addr = _Unwind_GetIP(ctx);  /* Return address _after_ call. */
 #if defined(STARVEJIT) && LJ_HASJIT
-    if (LJ_UNLIKELY(g->sj_in_jit_ccall))
+    if (LJ_UNLIKELY(g->sj_in_jit_ccall || gcref(g->sj_active_ccall_L) != NULL))
       sj_ccall_abort_cleanup(g);
 #endif
     uintptr_t stub = lj_trace_unwind(G2J(g), addr - sizeof(MCode), &exitno);
@@ -918,7 +931,10 @@ static ptrdiff_t finderrfunc(lua_State *L)
       frame = frame_prevl(frame);
       break;
     case FRAME_C:
-      cf = cframe_prev(cf);
+#if defined(STARVEJIT) && LJ_HASJIT
+      if (!sj_ccall_is_synthetic_cframe(L, frame))
+#endif
+	cf = cframe_prev(cf);
       /* fallthrough */
     case FRAME_VARG:
       frame = frame_prevd(frame);
@@ -1008,7 +1024,32 @@ LJ_NORET LJ_NOINLINE static void err_msgv(lua_State *L, ErrMsg em, ...)
     TValue *base = tvref(G(L)->jit_base);
     if (base) L->base = base;
   }
-  if (curr_funcisL(L)) L->top = curr_topL(L);
+  if (curr_funcisL(L)) {
+    TValue *min_top = curr_topL(L);
+#ifdef STARVEJIT
+    TValue *cp_top = sj_cframe_frameless_cp_top(L);
+    if (cp_top != NULL) {
+      TValue *maxst = tvref(L->maxstack);
+      TValue *stlim = tvref(L->stack) + L->stacksize - 1;
+      TValue *floor_top = min_top > maxst ? maxst : min_top;
+      if (L->top < cp_top)
+        L->top = cp_top;
+      if (L->top < floor_top)
+        L->top = floor_top;
+      if (L->top < L->base)
+        L->top = L->base;
+      if (LJ_UNLIKELY(L->top > stlim))
+        L->top = stlim;
+    } else
+#endif
+    {
+      L->top = min_top;
+      if (LJ_UNLIKELY(L->top > tvref(L->maxstack))) {
+        L->top = L->base;
+        setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+      }
+    }
+  }
   msg = lj_strfmt_pushvf(L, err2msg(em), argp);
   va_end(argp);
   lj_debug_addloc(L, msg, L->base-1, NULL);
@@ -1089,6 +1130,22 @@ LJ_NOINLINE void lj_err_optype_call(lua_State *L, TValue *o)
 LJ_NOINLINE void lj_err_callermsg(lua_State *L, const char *msg)
 {
   TValue *frame = NULL, *pframe = NULL;
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(sj_ccall_is_synthetic_cframe(L, L->base - 1))) {
+    SJCCallInlineFrame ifr;
+    if (sj_ccall_recover_frames(L, L->base - 1, &ifr, 1) >= 1 &&
+        ifr.pt != NULL) {
+      BCPos pc = proto_bcpos(ifr.pt, ifr.retpc) - 1;
+      BCLine line = lj_debug_line(ifr.pt, pc);
+      if (line >= 0) {
+        char buf[LUA_IDSIZE];
+        lj_debug_shortname(buf, proto_chunkname(ifr.pt), ifr.pt->firstline);
+        lj_strfmt_pushf(L, "%s:%d: %s", buf, line, msg);
+        lj_err_run(L);
+      }
+    }
+  }
+#endif
   if (!(LJ_HASJIT && tvref(G(L)->jit_base))) {
     frame = L->base-1;
     if (frame_islua(frame)) {
@@ -1223,6 +1280,20 @@ LUALIB_API int luaL_typerror(lua_State *L, int narg, const char *xname)
 
 LUALIB_API void luaL_where(lua_State *L, int level)
 {
+#if defined(STARVEJIT) && LJ_HASJIT
+  if (LJ_UNLIKELY(G(L)->sj_ccall_depth > 0)) {
+    lua_Debug ar;
+    if (lua_getstack(L, level, &ar)) {
+      lua_getinfo(L, "Sl", &ar);
+      if (ar.currentline > 0) {
+        lj_strfmt_pushf(L, "%s:%d: ", ar.short_src, ar.currentline);
+        return;
+      }
+    }
+    setstrV(L, L->top++, &G(L)->strempty);
+    return;
+  }
+#endif
   int size;
   cTValue *frame = lj_debug_frame(L, level, &size);
   lj_debug_addloc(L, "", frame, size ? frame+size : NULL);

@@ -33,6 +33,7 @@ typedef struct SJCCallReenterState {
   int32_t vmstate;
   MRef jit_base;
   uint32_t jit_flags;
+  uint32_t prev_ccall_traceno;
   uint8_t prev_in_ccall;
   uint8_t was_direct;
   uint8_t bumped_depth;

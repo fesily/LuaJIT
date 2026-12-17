@@ -151,6 +151,23 @@ LUA_API int starvejit_filter_dirty_events(lua_State *L, int ents_idx,
                                           const uint32_t *ev_lens,
                                           size_t ev_count,
                                           uint8_t *skip_mask);
+#define STARVEJIT_HAS_R6_VM_HELPERS 1
+LUA_API int starvejit_filter_dirty_events_ex(lua_State *L, int ents_idx,
+                                             uint32_t guid, int sg_brain_ok,
+                                             const void *stock_sg_mt,
+                                             const void *stock_sg_islist_fn,
+                                             const void *stock_brain_push_fn,
+                                             const void **brain_mt_cache,
+                                             uint8_t *brain_mt_state,
+                                             uint32_t brain_mt_mask,
+                                             const char *const *ev_ptrs,
+                                             const uint32_t *ev_lens,
+                                             size_t ev_count,
+                                             uint8_t *skip_mask,
+                                             const void *expected_es_mt);
+LUA_API const void *starvejit_find_interned_str_pin(lua_State *L,
+                                                    const char *str,
+                                                    size_t len);
 LUA_API int starvejit_read_dense_u16_array(lua_State *L, int idx,
                                            uint16_t *out, int max_n);
 LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
