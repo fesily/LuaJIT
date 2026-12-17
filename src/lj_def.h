@@ -64,7 +64,13 @@ typedef unsigned int uintptr_t;
 #define LJ_MAX_LINE	LJ_MAX_MEM32	/* Max. source code line number. */
 #define LJ_MAX_XLEVEL	200		/* Max. syntactic nesting level. */
 #define LJ_MAX_BCINS	(1<<26)		/* Max. # of bytecode instructions. */
+#ifdef STARVEJIT
+#define LJ_MAX_SLOTS	254		/* Max. # of slots in a Lua func (< NO_REG=255; covers 250 Lua 5.1 slots + LJ_FR2/luac51 scratch). */
+#define LJ_MAX_PATDEPTH	4096		/* Max. pattern match recursion depth (< 256 KB C stack; DST Lua 5.1.4 has no 200 cap). */
+#else
 #define LJ_MAX_SLOTS	250		/* Max. # of slots in a Lua func. */
+#define LJ_MAX_PATDEPTH	LJ_MAX_XLEVEL	/* Max. pattern match recursion depth. */
+#endif
 #define LJ_MAX_LOCVAR	200		/* Max. # of local variables. */
 #ifdef STARVEJIT
 #define LJ_MAX_UPVAL	160		/* Max. # of upvalues (matches DST's 160). */

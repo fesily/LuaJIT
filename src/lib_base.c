@@ -693,6 +693,15 @@ static int ffh_resume(lua_State *L, lua_State *co, int wrap)
     setstrV(L, L->base-LJ_FR2, lj_err_str(L, em));
     return FFH_RES(2);
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(G(L)->sj_nccalls >= G(L)->sj_nccalls_lim)) {
+    if (wrap)
+      lj_err_cstkov(L);
+    setboolV(L->base-1-LJ_FR2, 0);
+    setstrV(L, L->base-LJ_FR2, lj_err_str(L, LJ_ERR_CSTKOV));
+    return FFH_RES(2);
+  }
+#endif
   if (lj_state_cpgrowstack(co, (MSize)(L->top - L->base)) != LUA_OK) {
     cTValue *msg = --co->top;
     lj_err_callermsg(L, strVdata(msg));

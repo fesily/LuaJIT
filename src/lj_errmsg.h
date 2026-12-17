@@ -15,6 +15,7 @@ ERRDEF(STROV,	"string length overflow")
 ERRDEF(UDATAOV,	"userdata length overflow")
 ERRDEF(STKOV,	"stack overflow")
 ERRDEF(STKOVM,	"stack overflow (%s)")
+ERRDEF(CSTKOV,	"C stack overflow")
 ERRDEF(TABOV,	"table overflow")
 
 /* Table indexing. */

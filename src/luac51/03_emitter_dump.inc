@@ -103,7 +103,11 @@ static void rev_free(RevCtx *C)
 
 static uint32_t rev_emit(RevCtx *C, uint32_t ins, int32_t line)
 {
+  uint32_t ra;
   if (C->err) return 0;
+  ra = L51_GET_A(ins);
+  if (ra >= C->tmp0 && ra + 1u > C->maxstack)
+    C->maxstack = ra + 1u;
   if (C->ncode >= C->capcode) {
     uint32_t ncap = C->capcode ? C->capcode * 2 : 64;
     uint32_t *nc = (uint32_t *)realloc(C->code, ncap * sizeof(uint32_t));
@@ -533,7 +537,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       }
     }
 
-    /* Scratch registers above pt->framesize + max upward shift. */
+    /* Scratch registers above pt->framesize + max upward shift (allocated lazily). */
     {
       uint32_t max_up = 0;
       for (pc = 1; pc < nbc; pc++)
@@ -542,8 +546,8 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       C.tmp1 = C.tmp0 + 1;
       C.tmp2 = C.tmp0 + 2;
       C.tmp3 = C.tmp0 + 3;
-      C.maxstack = C.tmp0 + 4;
-      if (C.maxstack > 250) { C.err = 1; }
+      C.maxstack = C.tmp0 < 2u ? 2u : C.tmp0;
+      if (C.maxstack > 250u) { C.err = 1; }
     }
 
     for (pc = 1; pc < nbc && !C.err; pc++) {
@@ -659,7 +663,13 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
         memset(reg_int_valid, 0, sizeof(reg_int_valid));
         break;
       case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
-      case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7: {
+      case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+      case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+      case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+      case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+      case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+      case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+      case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31: {
         uint32_t kidx = ((uint32_t)(op - BC_KEXT0) << 16) + d;
         cTValue *tv = &pt->kext[kidx];
         if (tvisnum(tv) || tvisint(tv)) {
@@ -1075,6 +1085,12 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
       case BC_MOV: case BC_KSTR: case BC_KSHORT: case BC_KNUM: case BC_KPRI:
       case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
       case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+      case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+      case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+      case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+      case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+      case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+      case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31:
       case BC_TSETV: case BC_TSETS: case BC_TSETB: case BC_TSETR:
       case BC_GSET: case BC_USETV: case BC_USETS: case BC_USETN: case BC_USETP:
         break;
@@ -1089,6 +1105,7 @@ static int rev_dump_proto(lua_State *L, GCproto *pt, DumpBuf *D, int strip)
     }
 
     C.pcmap[nbc] = C.ncode;
+    if (C.maxstack > 250u) C.err = 1;
 
     /* Resolve jump targets. */
     if (!C.err) {

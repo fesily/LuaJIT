@@ -320,9 +320,9 @@ static void sj_bc_verify_proto_impl(const GCproto *pt, const char *origin)
       default:
         break;
       }
-      /* Extended constant pool KEXT0..KEXT7 bounds. */
+      /* Extended constant pool KEXT0..KEXT31 bounds. */
 #ifdef STARVEJIT
-      if (op >= BC_KEXT0 && op <= BC_KEXT7) {
+      if (op >= BC_KEXT0 && op <= BC_KEXT31) {
         uint32_t kidx = (((uint32_t)(op - BC_KEXT0)) << 16) | (uint32_t)d;
         if (kidx >= pt->sizekext) {
           snprintf(msg, sizeof(msg), "KEXT idx=%u >= sizekext=%u",

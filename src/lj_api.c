@@ -445,6 +445,8 @@ static void sj_api_vm_call(lua_State *L, TValue *base, int nresults,
 {
   global_State *g = G(L);
   lj_gc_mark_fin_dirty(g);
+  if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim))
+    lj_err_cstkov(L);
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
                   tvref(g->jit_base) != NULL)) {
     SJCCallReenterState st;
@@ -452,14 +454,23 @@ static void sj_api_vm_call(lua_State *L, TValue *base, int nresults,
     sj_ccall_reenter_begin(L, &st, retaddr);
     base = restorestack(L, base_ofs);
     if (st.active) {
-      int status = lj_vm_pcall(L, base, nresults, 0);
+      uint32_t prev_ncc = g->sj_nccalls, prev_mjc = g->sj_mjit_cdepth;
+      int status;
+      g->sj_nccalls = prev_ncc + 1;
+      status = lj_vm_pcall(L, base, nresults, 0);
+      g->sj_nccalls = prev_ncc;
+      g->sj_mjit_cdepth = prev_mjc;
+      if (prev_ncc < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
       sj_ccall_reenter_end(L, &st);
       if (status)
         lj_err_throw(L, status);
       return;
     }
   }
-  lj_vm_call(L, base, nresults);
+  g->sj_nccalls++;
+  lj_vm_call_api(L, base, nresults);
+  if (g->sj_nccalls > 0) g->sj_nccalls--;
+  if (g->sj_nccalls < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
 }
 #else
 #define sj_caller_retaddr()		((void *)0)
@@ -471,6 +482,18 @@ static void sj_api_vm_call(lua_State *L, TValue *base, int nresults,
 {
   UNUSED(retaddr);
   lj_gc_mark_fin_dirty(G(L));
+#ifdef STARVEJIT
+  {
+    global_State *g = G(L);
+    if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim))
+      lj_err_cstkov(L);
+    g->sj_nccalls++;
+    lj_vm_call_api(L, base, nresults);
+    if (g->sj_nccalls > 0) g->sj_nccalls--;
+    if (g->sj_nccalls < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
+    return;
+  }
+#endif
   lj_vm_call(L, base, nresults);
 }
 #endif
@@ -1918,6 +1941,49 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
     cTValue *o = index2adr_stack(L, errfunc);
     ef = savestack(L, o);
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim)) {
+    TValue *res = L->top - (nargs + 1);
+    if (L->status == LUA_ERRERR || g->sj_nccalls >= LUAI_MAXCCALLS_ERR) {
+      setstrV(L, res, lj_err_str(L, LJ_ERR_ERRERR));
+      L->top = res + 1;
+      hook_restore(g, oldh);
+      return LUA_ERRERR;
+    }
+    if (ef == 0) {
+      setstrV(L, res, lj_err_str(L, LJ_ERR_CSTKOV));
+      L->top = res + 1;
+      hook_restore(g, oldh);
+      return LUA_ERRRUN;
+    } else {
+      cTValue *efv = restorestack(L, ef);
+      uint8_t prev_st = L->status;
+      int estatus;
+      if (!tvisfunc(efv)) {
+        setstrV(L, res, lj_err_str(L, LJ_ERR_ERRERR));
+        L->top = res + 1;
+        hook_restore(g, oldh);
+        return LUA_ERRERR;
+      }
+      copyTV(L, res, efv);
+      setstrV(L, res + 1, lj_err_str(L, LJ_ERR_CSTKOV));
+      L->top = res + 2;
+      g->sj_nccalls_lim = LUAI_MAXCCALLS_ERR;
+      L->status = LUA_ERRERR;
+      estatus = lua_pcall(L, 1, 1, 0);
+      L->status = prev_st;
+      if (g->sj_nccalls < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
+      if (estatus != LUA_OK) {
+        setstrV(L, res, lj_err_str(L, LJ_ERR_ERRERR));
+        L->top = res + 1;
+        hook_restore(g, oldh);
+        return LUA_ERRERR;
+      }
+      hook_restore(g, oldh);
+      return LUA_ERRRUN;
+    }
+  }
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
                   tvref(g->jit_base) != NULL)) {
@@ -1931,7 +1997,18 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
     sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
   }
 #endif
+#ifdef STARVEJIT
+  {
+    uint32_t prev_ncc = g->sj_nccalls, prev_mjc = g->sj_mjit_cdepth;
+    g->sj_nccalls = prev_ncc + 1;
+    status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
+    g->sj_nccalls = prev_ncc;
+    g->sj_mjit_cdepth = prev_mjc;
+    if (prev_ncc < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
+  }
+#else
   status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
   sj_ccall_reenter_end(L, &sj_st);
 #endif
@@ -1967,6 +2044,17 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
 #endif
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim)) {
+    int errcode = (L->status == LUA_ERRERR || g->sj_nccalls >= LUAI_MAXCCALLS_ERR)
+                  ? LUA_ERRERR : LUA_ERRRUN;
+    sj_direct_reentry_guard_top(L);
+    setstrV(L, L->top, lj_err_str(L, errcode == LUA_ERRERR ? LJ_ERR_ERRERR : LJ_ERR_CSTKOV));
+    incr_top(L);
+    hook_restore(g, oldh);
+    return errcode;
+  }
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
   if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
                   tvref(g->jit_base) != NULL)) {
@@ -1980,7 +2068,18 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
     sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
   }
 #endif
+#ifdef STARVEJIT
+  {
+    uint32_t prev_ncc = g->sj_nccalls, prev_mjc = g->sj_mjit_cdepth;
+    g->sj_nccalls = prev_ncc + 1;
+    status = lj_vm_cpcall(L, func, ud, cpcall);
+    g->sj_nccalls = prev_ncc;
+    g->sj_mjit_cdepth = prev_mjc;
+    if (prev_ncc < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
+  }
+#else
   status = lj_vm_cpcall(L, func, ud, cpcall);
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
   sj_ccall_reenter_end(L, &sj_st);
 #endif
@@ -2064,12 +2163,21 @@ LUA_API int lua_resume(lua_State *L, int nargs)
 {
   lj_gc_mark_fin_dirty(G(L));
   if (L->cframe == NULL && L->status <= LUA_YIELD) {
-#if defined(STARVEJIT) && LJ_HASJIT
+#ifdef STARVEJIT
     global_State *g = G(L);
+    uint32_t prev_ncc, prev_mjc;
+    int status;
+    if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim)) {
+      int errcode = (g->sj_nccalls >= LUAI_MAXCCALLS_ERR) ? LUA_ERRERR : LUA_ERRRUN;
+      L->top -= nargs;
+      setstrV(L, L->top, lj_err_str(L, errcode == LUA_ERRERR ? LJ_ERR_ERRERR : LJ_ERR_CSTKOV));
+      incr_top(L);
+      return errcode;
+    }
+#if LJ_HASJIT
     if (LJ_UNLIKELY(g->sj_recording_ccall || g->sj_in_jit_ccall ||
                     tvref(g->jit_base) != NULL)) {
       SJCCallReenterState sj_st;
-      int status;
       if (tvref(g->jit_base) != NULL && !g->sj_in_jit_ccall) {
         status = sj_direct_reentry_prepare_cur_cp(L, -1);
         if (LJ_UNLIKELY(status != LUA_OK)) {
@@ -2078,16 +2186,32 @@ LUA_API int lua_resume(lua_State *L, int nargs)
         }
       }
       sj_ccall_reenter_begin(L, &sj_st, sj_caller_retaddr());
+      prev_ncc = g->sj_nccalls; prev_mjc = g->sj_mjit_cdepth;
+      g->sj_nccalls = prev_ncc + 1;
       status = lj_vm_resume(L,
         L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
         0, 0);
+      g->sj_nccalls = prev_ncc;
+      g->sj_mjit_cdepth = prev_mjc;
+      if (prev_ncc < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
       sj_ccall_reenter_end(L, &sj_st);
       return status;
     }
 #endif
+    prev_ncc = g->sj_nccalls; prev_mjc = g->sj_mjit_cdepth;
+    g->sj_nccalls = prev_ncc + 1;
+    status = lj_vm_resume(L,
+      L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
+      0, 0);
+    g->sj_nccalls = prev_ncc;
+    g->sj_mjit_cdepth = prev_mjc;
+    if (prev_ncc < LUAI_MAXCCALLS) g->sj_nccalls_lim = LUAI_MAXCCALLS;
+    return status;
+#else
     return lj_vm_resume(L,
       L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
       0, 0);
+#endif
   }
 #if defined(STARVEJIT) && LJ_HASJIT
   if (LJ_UNLIKELY(tvref(G(L)->jit_base) != NULL)) {

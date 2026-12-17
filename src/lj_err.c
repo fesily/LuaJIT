@@ -154,6 +154,22 @@ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
     unwind_c:
 #if LJ_UNWIND_EXT
       if (errcode) {
+#ifdef STARVEJIT
+	if (
+#if LJ_HASJIT
+	    !sj_ccall_is_synthetic_cframe(L, frame) &&
+#endif
+	    cf != NULL) {
+	  int32_t tag = cframe_errfunc(cframe_raw(cf));
+	  if (tag == 1) {
+	    if (G(L)->sj_nccalls > 0) G(L)->sj_nccalls--;
+	    if (G(L)->sj_nccalls < LUAI_MAXCCALLS)
+	      G(L)->sj_nccalls_lim = LUAI_MAXCCALLS;
+	  } else if (tag == 2) {
+	    if (G(L)->sj_mjit_cdepth > 0) G(L)->sj_mjit_cdepth--;
+	  }
+	}
+#endif
 	L->base = frame_prevd(frame) + 1;
 	L->cframe = cframe_prev(cf);
 	unwindstack(L, frame - LJ_FR2);
@@ -168,6 +184,22 @@ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
       return NULL;  /* Continue unwinding. */
 #else
       UNUSED(stopcf);
+#ifdef STARVEJIT
+      if (errcode &&
+#if LJ_HASJIT
+	  !sj_ccall_is_synthetic_cframe(L, frame) &&
+#endif
+	  cf != NULL) {
+	int32_t tag = cframe_errfunc(cframe_raw(cf));
+	if (tag == 1) {
+	  if (G(L)->sj_nccalls > 0) G(L)->sj_nccalls--;
+	  if (G(L)->sj_nccalls < LUAI_MAXCCALLS)
+	    G(L)->sj_nccalls_lim = LUAI_MAXCCALLS;
+	} else if (tag == 2) {
+	  if (G(L)->sj_mjit_cdepth > 0) G(L)->sj_mjit_cdepth--;
+	}
+      }
+#endif
 #if defined(STARVEJIT) && LJ_HASJIT
       if (!sj_ccall_is_synthetic_cframe(L, frame))
 #endif
@@ -983,7 +1015,25 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_run(lua_State *L)
     copyTV(L, top-1, errfunc);
     if (LJ_FR2) setnilV(top++);
     L->top = top+1;
+#ifdef STARVEJIT
+    {
+      global_State *g = G(L);
+      if (g->sj_nccalls >= LUAI_MAXCCALLS)
+	g->sj_nccalls_lim = LUAI_MAXCCALLS_ERR;
+      if (LJ_UNLIKELY(g->sj_nccalls >= g->sj_nccalls_lim)) {
+	setstrV(L, top-1-LJ_FR2, lj_err_str(L, LJ_ERR_ERRERR));
+	L->top = top-LJ_FR2;
+	lj_err_throw(L, LUA_ERRERR);
+      }
+      g->sj_nccalls++;
+      lj_vm_call_api(L, top, 1+1);  /* Stack: |errfunc|msg| -> |msg| */
+      if (g->sj_nccalls > 0) g->sj_nccalls--;
+      if (g->sj_nccalls < LUAI_MAXCCALLS)
+	g->sj_nccalls_lim = LUAI_MAXCCALLS;
+    }
+#else
     lj_vm_call(L, top, 1+1);  /* Stack: |errfunc|msg| -> |msg| */
+#endif
   }
   lj_err_throw(L, LUA_ERRRUN);
 }
@@ -996,6 +1046,19 @@ void LJ_FASTCALL lj_err_stkov(lua_State *L)
   lj_debug_addloc(L, err2msg(LJ_ERR_STKOV), L->base-1, NULL);
   lj_err_run(L);
 }
+
+#ifdef STARVEJIT
+/* C stack overflow error (DST Lua 5.1 LUAI_MAXCCALLS = 200 parity). */
+void LJ_FASTCALL lj_err_cstkov(lua_State *L)
+{
+  global_State *g = G(L);
+  if (L->status == LUA_ERRERR || g->sj_nccalls >= LUAI_MAXCCALLS_ERR)
+    lj_err_err(L);
+  if (!curr_funcisL(L))
+    lj_err_caller(L, LJ_ERR_CSTKOV);
+  lj_err_msg(L, LJ_ERR_CSTKOV);
+}
+#endif
 
 #if LJ_HASJIT
 /* Rethrow error after doing a trace exit. */

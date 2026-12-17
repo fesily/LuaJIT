@@ -188,9 +188,9 @@ typedef struct FuncState {
   BCReg nkn, nkgc;		/* Number of lua_Number/GCobj constants */
 #ifdef STARVEJIT
   uint32_t nkext;		/* Number of extended constants (>65,535). */
-  uint32_t nkpinned;		/* Count of globals pinned to low 16-bit k. */
+  uint32_t nkpinned;		/* Count of constants pinned to low 16-bit k. */
   uint32_t capkpinned;
-  struct { GCobj *gc; uint16_t slot; } *kpinned;
+  struct { TValue tv; uint16_t slot; uint8_t is_num; } *kpinned;
   SJWideJmpList *sj_wide_jmps;	/* Lazily allocated ONLY if a jump overflows BCMAX_D. */
 #endif
   BCLine minline, maxline;	/* Min/max line number. */
@@ -289,10 +289,10 @@ LJ_NORET static void err_limit(FuncState *fs, uint32_t limit, const char *what)
 
 #ifdef STARVEJIT
 #define SJ_KEXT_FLAG		0x40000000u
-#define SJ_KEXT_MASK		0x7ffffu
+#define SJ_KEXT_MASK		0x1fffffu
 #define SJ_KBASE_STR_LIMIT	61440u
 #define SJ_KBASE_NUM_LIMIT	65000u
-#define SJ_KEXT_MAX		524288u
+#define SJ_KEXT_MAX		2097152u
 
 static LJ_AINLINE BCIns bcins_kext(BCReg reg, uint32_t idx)
 {
@@ -343,8 +343,33 @@ static BCReg const_num(FuncState *fs, ExpDesc *e)
   TValue *o;
   lj_assertFS(expr_isnumk(e), "bad usage");
   o = lj_tab_set(L, fs->kt, &e->u.nval);
-  if (tvhaskslot(o))
+  if (tvhaskslot(o)) {
+#ifdef STARVEJIT
+    if ((tvkslot(o) & SJ_KEXT_FLAG)) {
+      uint32_t i;
+      for (i = 0; i < fs->nkpinned; i++)
+	if (fs->kpinned[i].is_num && fs->kpinned[i].tv.u64 == e->u.nval.u64)
+	  return fs->kpinned[i].slot;
+      checklimit(fs, fs->nkn, BCMAX_D+1, "constants");
+      if (fs->nkpinned >= fs->capkpinned) {
+	uint32_t ncap = fs->capkpinned ? fs->capkpinned * 2 : 16;
+	fs->kpinned = lj_mem_realloc(L, fs->kpinned,
+	  fs->capkpinned * sizeof(*fs->kpinned),
+	  ncap * sizeof(*fs->kpinned));
+	fs->capkpinned = ncap;
+      }
+      fs->kpinned[fs->nkpinned].tv = e->u.nval;
+      fs->kpinned[fs->nkpinned].slot = (uint16_t)fs->nkn;
+      fs->kpinned[fs->nkpinned].is_num = 1;
+      fs->nkpinned++;
+      return fs->nkn++;
+    }
+#endif
     return tvkslot(o);
+  }
+#ifdef STARVEJIT
+  checklimit(fs, fs->nkn, BCMAX_D+1, "constants");
+#endif
   o->u64 = fs->nkn;
   return fs->nkn++;
 }
@@ -362,7 +387,7 @@ static BCReg const_gc(FuncState *fs, GCobj *gc, uint32_t itype)
     if ((tvkslot(o) & SJ_KEXT_FLAG)) {
       uint32_t i;
       for (i = 0; i < fs->nkpinned; i++)
-	if (fs->kpinned[i].gc == gc)
+	if (!fs->kpinned[i].is_num && gcV(&fs->kpinned[i].tv) == gc)
 	  return fs->kpinned[i].slot;
       checklimit(fs, fs->nkgc, BCMAX_D+1, "constants");
       if (fs->nkpinned >= fs->capkpinned) {
@@ -372,14 +397,18 @@ static BCReg const_gc(FuncState *fs, GCobj *gc, uint32_t itype)
 	  ncap * sizeof(*fs->kpinned));
 	fs->capkpinned = ncap;
       }
-      fs->kpinned[fs->nkpinned].gc = gc;
+      fs->kpinned[fs->nkpinned].tv = key;
       fs->kpinned[fs->nkpinned].slot = (uint16_t)fs->nkgc;
+      fs->kpinned[fs->nkpinned].is_num = 0;
       fs->nkpinned++;
       return fs->nkgc++;
     }
 #endif
     return tvkslot(o);
   }
+#ifdef STARVEJIT
+  checklimit(fs, fs->nkgc, BCMAX_D+1, "constants");
+#endif
   o->u64 = fs->nkgc;
   return fs->nkgc++;
 }
@@ -688,7 +717,11 @@ static void bcreg_bump(FuncState *fs, BCReg n)
 {
   BCReg sz = fs->freereg + n;
   if (sz > fs->framesize) {
+#ifdef STARVEJIT
+    if (sz > LJ_MAX_SLOTS)
+#else
     if (sz >= LJ_MAX_SLOTS)
+#endif
       err_syntax(fs->ls, LJ_ERR_XSLOTS);
     fs->framesize = (uint8_t)sz;
   }
@@ -2135,9 +2168,23 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
 #ifdef STARVEJIT
   if (fs->kpinned) {
     for (i = 0; i < fs->nkpinned; i++) {
-      GCobj *o = fs->kpinned[i].gc;
-      setgcref(((GCRef *)kptr)[~(ptrdiff_t)fs->kpinned[i].slot], o);
-      lj_gc_objbarrier(fs->L, pt, o);
+      if (fs->kpinned[i].is_num) {
+	TValue *tv = &((TValue *)kptr)[fs->kpinned[i].slot];
+	if (LJ_DUALNUM) {
+	  int64_t i64;
+	  int32_t k;
+	  if (lj_num2int_check(numV(&fs->kpinned[i].tv), i64, k))
+	    setintV(tv, k);
+	  else
+	    *tv = fs->kpinned[i].tv;
+	} else {
+	  *tv = fs->kpinned[i].tv;
+	}
+      } else {
+	GCobj *o = gcV(&fs->kpinned[i].tv);
+	setgcref(((GCRef *)kptr)[~(ptrdiff_t)fs->kpinned[i].slot], o);
+	lj_gc_objbarrier(fs->L, pt, o);
+      }
     }
     lj_mem_free(G(fs->L), fs->kpinned, fs->capkpinned * sizeof(*fs->kpinned));
     fs->kpinned = NULL;
@@ -3127,6 +3174,7 @@ static void fs_init(LexState *ls, FuncState *fs)
   fs->pc = 0;
   fs->lasttarget = 0;
   fs->jpc = NO_JMP;
+  fs->minline = fs->maxline = ls->linenumber;
   fs->freereg = 0;
   fs->nkgc = 0;
   fs->nkn = 0;
@@ -3247,6 +3295,12 @@ static void expr_table(LexState *ls, ExpDesc *e)
   uint32_t narr = 1;  /* First array index. */
   uint32_t nhash = 0;  /* Number of hash entries. */
   BCReg freg = fs->freereg;
+#ifdef STARVEJIT
+  BCReg orig_treg = freg;
+  BCReg treg = freg;
+  int has_ireg = 0;
+  int last_use_ireg = 0;
+#endif
   BCPos pc = bcemit_AD(fs, BC_TNEW, freg, 0);
   expr_init(e, VNONRELOC, freg);
   bcreg_reserve(fs, 1);
@@ -3254,6 +3308,10 @@ static void expr_table(LexState *ls, ExpDesc *e)
   lex_check(ls, '{');
   while (ls->tok != '}') {
     ExpDesc key, val;
+#ifdef STARVEJIT
+    int use_ireg = 0;
+    last_use_ireg = 0;
+#endif
     vcall = 0;
     if (ls->tok == '[') {
       expr_bracket(ls, &key);  /* Already calls expr_toval. */
@@ -3269,10 +3327,40 @@ static void expr_table(LexState *ls, ExpDesc *e)
       lex_check(ls, '=');
       nhash++;
     } else {
-      expr_init(&key, VKNUM, 0);
-      setintV(&key.u.nval, (int)narr);
+#ifdef STARVEJIT
+      /* For giant table constructors (e.g., 20MB+ DST Cave map_fn saves with
+      ** 1M+ array elements), synthesize sequential indices >= 32768 via a
+      ** running register counter (orig_treg = 1, orig_treg+1 = narr,
+      ** orig_treg+2 = table) so 0 constant-pool entries are consumed.
+      */
+      if (narr >= 32768u) {
+	if (!has_ireg && fs->freereg + 3 < LJ_MAX_SLOTS) {
+	  bcreg_reserve(fs, 2);
+	  treg = orig_treg + 2;
+	  freg = orig_treg + 3;
+	  bcemit_AD(fs, BC_MOV, treg, orig_treg);
+	  bcemit_AD(fs, BC_KSHORT, orig_treg, 1);
+	  bcemit_AD(fs, BC_KSHORT, orig_treg + 1, 32767);
+	  bcemit_ABC(fs, BC_ADDVV, orig_treg + 1, orig_treg + 1, orig_treg);
+	  e->u.s.info = treg;
+	  has_ireg = 1;
+	  use_ireg = 1;
+	} else if (has_ireg) {
+	  bcemit_ABC(fs, BC_ADDVV, orig_treg + 1, orig_treg + 1, orig_treg);
+	  use_ireg = 1;
+	}
+      }
+      if (!use_ireg)
+#endif
+      {
+	expr_init(&key, VKNUM, 0);
+	setintV(&key.u.nval, (int)narr);
+      }
       narr++;
       needarr = vcall = 1;
+#ifdef STARVEJIT
+      last_use_ireg = use_ireg;
+#endif
     }
     expr(ls, &val, 0);
 #ifndef STARVEJIT
@@ -3307,6 +3395,13 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	expr_toanyreg(fs, &val);
 	vcall = 0;
       }
+#ifdef STARVEJIT
+      if (use_ireg) {
+	e->k = VINDEXED;
+	e->u.s.info = treg;
+	e->u.s.aux = orig_treg + 1;
+      } else
+#endif
       if (expr_isk(&key)) expr_index(fs, e, &key);
       bcemit_store(fs, e, &val);
     }
@@ -3323,10 +3418,22 @@ static void expr_table(LexState *ls, ExpDesc *e)
     expr_init(&en, VKNUM, 0);
     en.u.nval.u32.lo = narr-1;
     en.u.nval.u32.hi = 0x43300000;  /* Biased integer to avoid denormals. */
+#ifdef STARVEJIT
+    if (narr > 256 && !last_use_ireg) { fs->pc--; ilp--; }
+#else
     if (narr > 256) { fs->pc--; ilp--; }
+#endif
     ilp->ins = BCINS_AD(BC_TSETM, freg, const_num(fs, &en));
     setbc_b(&ilp[-1].ins, 0);
   }
+#ifdef STARVEJIT
+  if (has_ireg) {
+    bcemit_AD(fs, BC_MOV, orig_treg, treg);
+    fs->freereg = orig_treg + 1;
+    e->u.s.info = orig_treg;
+    e->k = VNONRELOC;
+  } else
+#endif
   if (pc == fs->pc-1) {  /* Make expr relocable if possible. */
     e->u.s.info = pc;
     fs->freereg--;
@@ -3452,6 +3559,7 @@ static void parse_body(LexState *ls, ExpDesc *e, int needself, BCLine line)
   FuncState fs;
   FuncScope bl;
   fs_init(ls, &fs);
+  fs.maxline = fs.minline = line;
   fscope_begin(&fs, &bl, 0);
   proto_begin(&fs, line, parse_params(ls, needself, '(', ')'));
   parse_chunk(ls);
@@ -3469,6 +3577,7 @@ static void parse_shortfunc(LexState *ls, ExpDesc *e, GCstr *name,
   FuncScope bl;
   BCReg nparams = 0;
   fs_init(ls, &fs);
+  fs.maxline = fs.minline = line;
   fscope_begin(&fs, &bl, 0);
   if (name != NULL) {
     setboolV(lj_tab_setstr(ls->L, fs.kt, name), 1);  /* Anchor in new proto. */

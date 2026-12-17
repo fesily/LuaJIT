@@ -335,6 +335,8 @@ static void l51_read_proto(L51Reader *R, GCstr *parent_src, int depth,
     l51_error(R, "invalid upvalue count in Lua 5.1 bytecode");
   if (p->numparams > 200)
     l51_error(R, "invalid parameter count in Lua 5.1 bytecode");
+  if (p->maxstacksize > 250)
+    l51_error(R, "invalid maxstacksize in Lua 5.1 bytecode");
 
   /* Read instructions. */
   n = l51_read_int(R);

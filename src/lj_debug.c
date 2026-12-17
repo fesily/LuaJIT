@@ -564,6 +564,10 @@ const char *lj_debug_funcname(lua_State *L, cTValue *frame, const char **name)
   pframe = frame_prev(frame);
   if (pframe <= tvref(L->stack)+LJ_FR2)
     return NULL;
+#if defined(STARVEJIT) && LJ_FR2
+  if (LJ_UNLIKELY(!tvisfunc(pframe - 1)))
+    return NULL;
+#endif
   fn = frame_func(pframe);
   if (fn == NULL)
     return NULL;

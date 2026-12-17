@@ -1,10 +1,10 @@
 /* -- Lua 5.1 -> LuaJIT 2 Transpiler -------------------------------------- */
 
 #define TR_KEXT_FLAG		0x40000000u
-#define TR_KEXT_MASK		0x7ffffu
+#define TR_KEXT_MASK		0x1fffffu
 #define TR_KBASE_STR_LIM	61440u
 #define TR_KBASE_NUM_LIM	65000u
-#define TR_KEXT_MAX		524288u
+#define TR_KEXT_MAX		2097152u
 
 typedef struct TrJmpFixup {
   uint32_t lj_pc;      /* Index in T->bc of the jump/for/iter instruction. */
@@ -100,6 +100,13 @@ static LJ_NOINLINE void tr_error(TrCtx *T, const char *msg)
 
 static uint32_t tr_emit(TrCtx *T, BCIns ins, int32_t line)
 {
+  if (T->nbc > 0) {
+    BCOp op = bc_op(ins);
+    if (op != BC_LOOP && bcmode_a(op) == BCMdst) {
+      uint32_t ra = bc_a(ins);
+      if (ra + 1u > T->framesize) T->framesize = ra + 1u;
+    }
+  }
   if (T->nbc >= T->capbc) {
     uint32_t ncap = T->capbc ? T->capbc * 2 : 64;
     T->bc = (BCIns *)realloc(T->bc, ncap * sizeof(BCIns));
@@ -309,6 +316,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
   int32_t *mr_chain_next = NULL;
   uint32_t max_shift = 0;
   uint32_t max_reg = p->maxstacksize;
+  uint32_t extra_fr2_reg = 0;
   GCproto *pt;
 
   T = (TrCtx *)calloc(1, sizeof(TrCtx));
@@ -429,15 +437,17 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       if (pc51 + 2 <= p->sizecode) is_jtarget[pc51 + 2] = 1;
       break;
     case L51_OP_TFORLOOP:
-      if (a + 7 > max_reg) max_reg = a + 7;
       if (a + 3 + c > max_reg) max_reg = a + 3 + c;
+      if (a + 7 > extra_fr2_reg) extra_fr2_reg = a + 7;
       if (pc51 + 2 <= p->sizecode) is_jtarget[pc51 + 2] = 1;
       break;
     case L51_OP_CALL:
     case L51_OP_TAILCALL:
-      if (a + 2 > max_reg) max_reg = a + 2;
-      if (b > 0 && a + b + 1 > max_reg) max_reg = a + b + 1;
+      if (a + 1 > max_reg) max_reg = a + 1;
+      if (b > 0 && a + b > max_reg) max_reg = a + b;
       if (op == L51_OP_CALL && c > 1 && a + c - 1 > max_reg) max_reg = a + c - 1;
+      if (a + 2 > extra_fr2_reg) extra_fr2_reg = a + 2;
+      if (b > 0 && a + b + 1 > extra_fr2_reg) extra_fr2_reg = a + b + 1;
       break;
     case L51_OP_RETURN:
       if (b > 1 && a + b - 1 > max_reg) max_reg = a + b - 1;
@@ -557,17 +567,22 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     }
   }
 
-  /* Compute frame size and scratch registers (stay within LJ_MAX_SLOTS=250). */
+  /* Compute frame size and lazy scratch registers (stay within Lua 5.1 MAXSTACK=250 & LJ_MAX_SLOTS). */
   if (max_reg < p->numparams + ((p->is_vararg & L51_VARARG_HASARG) ? 1u : 0u))
     max_reg = p->numparams + ((p->is_vararg & L51_VARARG_HASARG) ? 1u : 0u);
+  if (max_reg > 250)
+    tr_error(T, "register overflow in Lua 5.1 bytecode");
+  if (extra_fr2_reg > max_reg)
+    max_reg = extra_fr2_reg;
   if (max_reg < 2) max_reg = 2;
-  max_reg += max_shift + 1;
-  if (max_reg > 246)
+  if (max_shift > 0)
+    max_reg += max_shift + 1;
+  if (max_reg > LJ_MAX_SLOTS)
     tr_error(T, "register overflow in Lua 5.1 bytecode");
   T->tmp0 = max_reg;
   T->tmp1 = max_reg + 1;
   T->tmp2 = max_reg + 2;
-  T->framesize = max_reg + 3;
+  T->framesize = max_reg;
 
   /* Emit function header placeholder at bc[0]. */
   if (p->is_vararg) T->lj_flags |= PROTO_VARARG;
@@ -1066,6 +1081,7 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     }
 
     case L51_OP_SETLIST: {
+      uint32_t setlist_pc = pc51;
       uint32_t cval = c;
       uint32_t idx0;
       if (cval == 0) {
@@ -1078,30 +1094,52 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
       idx0 = (cval - 1u) * 50u + 1u;
       if (b > 0) {
         uint32_t i;
-        for (i = 1; i <= b; i++) {
-          uint32_t k = idx0 + i - 1u;
-          if (k <= 255u) {
-            tr_emit(T, BCINS_ABC(BC_TSETB, a + i, a, k), line);
-          } else if (k <= 32767u) {
-            tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp0, k), line);
+        if (idx0 + b - 1u > 32767u && idx0 < 32767u * 32767u) {
+          /* Synthesize indices >= 32768 via T->tmp0 (running index) and T->tmp1 (1)
+          ** with zero constant-pool entries so giant precompiled .luac tables work too.
+          */
+          uint32_t q = idx0 / 32767u;
+          uint32_t r = idx0 % 32767u;
+          tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp0, q), line);
+          tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp1, 32767), line);
+          tr_emit(T, BCINS_ABC(BC_MULVV, T->tmp0, T->tmp0, T->tmp1), line);
+          if (r > 0) {
+            tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp1, r), line);
+            tr_emit(T, BCINS_ABC(BC_ADDVV, T->tmp0, T->tmp0, T->tmp1), line);
+          }
+          if (b > 1)
+            tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp1, 1), line);
+          for (i = 1; i <= b; i++) {
             tr_emit(T, BCINS_ABC(BC_TSETV, a + i, a, T->tmp0), line);
-          } else {
-            uint32_t nidx = tr_add_num(T, (lua_Number)k);
-            if (nidx & TR_KEXT_FLAG) tr_emit_kext(T, T->tmp0, nidx, line);
-            else tr_emit(T, BCINS_AD(BC_KNUM, T->tmp0, nidx), line);
-            tr_emit(T, BCINS_ABC(BC_TSETV, a + i, a, T->tmp0), line);
+            if (i < b)
+              tr_emit(T, BCINS_ABC(BC_ADDVV, T->tmp0, T->tmp0, T->tmp1), line);
+          }
+        } else {
+          for (i = 1; i <= b; i++) {
+            uint32_t k = idx0 + i - 1u;
+            if (k <= 255u) {
+              tr_emit(T, BCINS_ABC(BC_TSETB, a + i, a, k), line);
+            } else if (k <= 32767u) {
+              tr_emit(T, BCINS_AD(BC_KSHORT, T->tmp0, k), line);
+              tr_emit(T, BCINS_ABC(BC_TSETV, a + i, a, T->tmp0), line);
+            } else {
+              uint32_t nidx = tr_add_num(T, (lua_Number)k);
+              if (nidx & TR_KEXT_FLAG) tr_emit_kext(T, T->tmp0, nidx, line);
+              else tr_emit(T, BCINS_AD(BC_KNUM, T->tmp0, nidx), line);
+              tr_emit(T, BCINS_ABC(BC_TSETV, a + i, a, T->tmp0), line);
+            }
           }
         }
       } else {
         /* B == 0: store fixed items a+1..m-1 (if not already pre-emitted before
         ** the MULTRES chain head), then BC_TSETM for MULTRES at m.
         */
-        int32_t m = mr_prod_reg[pc51];
+        int32_t m = mr_prod_reg[setlist_pc];
         uint32_t mreg = (m > (int32_t)a) ? (uint32_t)m : (a + 1u);
         uint32_t nfixed = mreg - a - 1u;
         uint32_t i;
         TValue biased;
-        if (!mr_chain_member[pc51]) {
+        if (!mr_chain_member[setlist_pc]) {
           for (i = 1; i <= nfixed; i++) {
             uint32_t k = idx0 + i - 1u;
             if (k <= 255u) {
@@ -1219,6 +1257,15 @@ static GCproto *tr_proto(L51Reader *R, L51Proto *p,
     int32_t lline = tr_line(p, p->sizecode ? p->sizecode - 1 : 0);
     if (p->sizep > 0) tr_emit(T, BCINS_AJ(BC_UCLO, 0, 0), lline);
     tr_emit(T, BCINS_AD(BC_RET0, 0, 1), lline);
+  }
+
+  /* Finalize lazy scratch-register frame size on header & BC_LOOP hints. */
+  if (T->framesize > LJ_MAX_SLOTS)
+    tr_error(T, "register overflow in Lua 5.1 bytecode");
+  setbc_a(&T->bc[0], T->framesize);
+  for (pc51 = 1; pc51 < T->nbc; pc51++) {
+    if (bc_op(T->bc[pc51]) == BC_LOOP)
+      setbc_a(&T->bc[pc51], T->framesize);
   }
 
   /* -- Pass 3: Resolve all jump targets ----------------------------------- */

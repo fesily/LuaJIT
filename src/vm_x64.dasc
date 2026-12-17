@@ -740,10 +740,26 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov SAVE_ERRF, CARG4d
   |  jmp >1
   |
+#ifdef STARVEJIT
+  |->vm_call_api:			// C API call (SAVE_ERRF=1 -> sj_nccalls).
+  |  saveregs
+  |  mov PCd, FRAME_C
+  |  mov SAVE_ERRF, 1
+  |  jmp >1
+  |
+  |->vm_call_mjit:			// Tier-1 MJIT C helper call (SAVE_ERRF=2 -> sj_mjit_cdepth).
+  |  saveregs
+  |  mov PCd, FRAME_C
+  |  mov SAVE_ERRF, 2
+  |  jmp >1
+#endif
   |->vm_call:				// Setup C frame and enter VM.
   |  // (lua_State *L, TValue *base, int nres1)
   |  saveregs
   |  mov PCd, FRAME_C
+#ifdef STARVEJIT
+  |  mov SAVE_ERRF, 0
+#endif
   |
   |1:  // Entry point for vm_pcall above (PC = ftype).
   |  mov SAVE_NRES, CARG3d
@@ -1802,6 +1818,11 @@ static void build_subroutines(BuildCtx *ctx)
   |.if resume
   |  checktptp [BASE], LJ_TTHREAD, ->fff_fallback
   |.endif
+#ifdef STARVEJIT
+  |  mov TMPRd, dword [DISPATCH+DISPATCH_GL(sj_nccalls)]
+  |  cmp TMPRd, dword [DISPATCH+DISPATCH_GL(sj_nccalls_lim)]
+  |  jae ->fff_fallback
+#endif
   |  cmp aword L:RB->cframe, 0; jne ->fff_fallback
   |  cmp byte L:RB->status, LUA_YIELD;  ja ->fff_fallback
   |  mov RA, L:RB->top
@@ -1844,7 +1865,13 @@ static void build_subroutines(BuildCtx *ctx)
   |3:
   |  mov CARG2, RA
   |  mov CARG1, TMP1
+#ifdef STARVEJIT
+  |  add dword [DISPATCH+DISPATCH_GL(sj_nccalls)], 1
+#endif
   |  call ->vm_resume			// (lua_State *L, TValue *base, 0, 0)
+#ifdef STARVEJIT
+  |  sub dword [DISPATCH+DISPATCH_GL(sj_nccalls)], 1
+#endif
   |
   |  mov L:RB, SAVE_L
   |  mov L:PC, TMP1
@@ -2854,6 +2881,10 @@ static void build_subroutines(BuildCtx *ctx)
   |->vm_mjit_enter:
   |  // BASE (rdx) = callee base, RC (rax) = sj_mjit_entry, DISPATCH set, rsp = cframe.
   |  // Tier-1 ABI (unified SysV & Win64): r14=DISPATCH, r15=L, rbx=BASE, rbp=KBASE.
+  |  cmp dword [DISPATCH+DISPATCH_GL(sj_mjit_cdepth)], 64
+  |  jb >9
+  |  ins_next
+  |9:
   |.if X64WIN
   |  mov r14, DISPATCH			// Copy DISPATCH (rbx) -> r14 before setting rbx = BASE.
   |.endif
@@ -6978,6 +7009,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
   case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
   case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+  case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+  case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+  case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+  case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+  case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+  case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31:
 #ifdef STARVEJIT
     |  ins_AD	// RA = dst, RD = low 16 bits of extended constant index
     |  mov LFUNC:RB, [BASE-16]

@@ -359,7 +359,7 @@ static const char *match_capture(MatchState *ms, const char *s, int l)
 
 static const char *match(MatchState *ms, const char *s, const char *p)
 {
-  if (++ms->depth > LJ_MAX_XLEVEL)
+  if (++ms->depth > LJ_MAX_PATDEPTH)
     lj_err_caller(ms->L, LJ_ERR_STRPATX);
   init: /* using goto's to optimize tail recursion */
   switch (*p) {

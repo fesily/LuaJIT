@@ -1801,6 +1801,12 @@ static int sj_proto_is_deep_safe(GCproto *pt)
       case BC_KSTR: case BC_KSHORT: case BC_KNUM: case BC_KPRI: case BC_KNIL:
       case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
       case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+      case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+      case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+      case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+      case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+      case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+      case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31:
       case BC_UGET: case BC_USETV: case BC_USETS: case BC_USETN: case BC_USETP:
       case BC_UCLO: case BC_FNEW:
       case BC_TNEW: case BC_TDUP:

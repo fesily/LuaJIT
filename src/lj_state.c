@@ -847,6 +847,9 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
       }
     }
   }
+  g->sj_nccalls = 0;
+  g->sj_nccalls_lim = LUAI_MAXCCALLS;
+  g->sj_mjit_cdepth = 0;
   lj_mjit_initstate(g);
 #endif
   lj_dispatch_init((GG_State *)L);

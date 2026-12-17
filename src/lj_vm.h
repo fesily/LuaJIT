@@ -10,6 +10,13 @@
 
 /* Entry points for ASM parts of VM. */
 LJ_ASMF void lj_vm_call(lua_State *L, TValue *base, int nres1);
+#if defined(STARVEJIT) && LJ_TARGET_X64
+LJ_ASMF void lj_vm_call_api(lua_State *L, TValue *base, int nres1);
+LJ_ASMF void lj_vm_call_mjit(lua_State *L, TValue *base, int nres1);
+#else
+#define lj_vm_call_api	lj_vm_call
+#define lj_vm_call_mjit	lj_vm_call
+#endif
 LJ_ASMF int lj_vm_pcall(lua_State *L, TValue *base, int nres1, ptrdiff_t ef);
 typedef TValue *(*lua_CPFunction)(lua_State *L, lua_CFunction func, void *ud);
 LJ_ASMF int lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud,

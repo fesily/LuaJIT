@@ -20,7 +20,9 @@ static const BCIns *mjit_run_mm(lua_State *L, TValue *mm_base, int nargs, int nr
     return pc_next - 1;
   }
   L->top = mm_base + nargs;
-  lj_vm_call(L, mm_base, nres1);
+  G(L)->sj_mjit_cdepth++;
+  lj_vm_call_mjit(L, mm_base, nres1);
+  if (G(L)->sj_mjit_cdepth > 0) G(L)->sj_mjit_cdepth--;
   setvmstate(G(L), INTERP);
   if (nres1 == 2) {
     TValue *res = L->top - 1;
@@ -410,7 +412,9 @@ static const BCIns *mjit_h_cat(lua_State *L, TValue *base, uint32_t ins,
     {
       ptrdiff_t cur_slot = (mm_base - 4) - L->base;
       L->top = mm_base + 2;
-      lj_vm_call(L, mm_base, 2);
+      G(L)->sj_mjit_cdepth++;
+      lj_vm_call_mjit(L, mm_base, 2);
+      if (G(L)->sj_mjit_cdepth > 0) G(L)->sj_mjit_cdepth--;
       copyTV(L, L->base + cur_slot, L->top - 1);
       L->top = curr_topL(L);
       left = (int32_t)(cur_slot - (ptrdiff_t)rb);
@@ -1391,7 +1395,9 @@ static const BCIns *mjit_h_call(lua_State *L, TValue *base, uint32_t ra_nres1,
   setcframe_pc(cf, pc_next);
   if (nres1 == 0) {
     ptrdiff_t base_ofs = (char *)base - (char *)tvref(L->stack);
-    lj_vm_call(L, new_base, 0);
+    g->sj_mjit_cdepth++;
+    lj_vm_call_mjit(L, new_base, 0);
+    if (g->sj_mjit_cdepth > 0) g->sj_mjit_cdepth--;
     setvmstate(g, INTERP);
     base = (TValue *)((char *)tvref(L->stack) + base_ofs);
     {
@@ -1402,7 +1408,9 @@ static const BCIns *mjit_h_call(lua_State *L, TValue *base, uint32_t ra_nres1,
     L->base = base;
     if (curr_topL(L) > L->top) L->top = curr_topL(L);
   } else {
-    lj_vm_call(L, new_base, (int)nres1);
+    g->sj_mjit_cdepth++;
+    lj_vm_call_mjit(L, new_base, (int)nres1);
+    if (g->sj_mjit_cdepth > 0) g->sj_mjit_cdepth--;
     setvmstate(g, INTERP);
     L->top = curr_topL(L);
   }

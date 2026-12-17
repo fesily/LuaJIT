@@ -95,6 +95,8 @@
 #ifdef STARVEJIT
 #define LUAI_MAXSTACK	2097152	/* Max. # of stack slots for a thread (Lua 5.1 parity, GC-shrunk). */
 #define LUAI_MAXCALLS	20000	/* Max. # of active Lua/C call frames (PUC-Rio Lua 5.1 parity). */
+#define LUAI_MAXCCALLS	200	/* Max. # of nested C calls / resumes (DST Build 765779 parity). */
+#define LUAI_MAXCCALLS_ERR (LUAI_MAXCCALLS + (LUAI_MAXCCALLS >> 3)) /* 225: error-handler headroom. */
 #else
 #define LUAI_MAXSTACK	65500	/* Max. # of stack slots for a thread (<64K). */
 #endif

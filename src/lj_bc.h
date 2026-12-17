@@ -135,6 +135,30 @@
   _(KEXT5,	dst,	___,	lit,	___) \
   _(KEXT6,	dst,	___,	lit,	___) \
   _(KEXT7,	dst,	___,	lit,	___) \
+  _(KEXT8,	dst,	___,	lit,	___) \
+  _(KEXT9,	dst,	___,	lit,	___) \
+  _(KEXT10,	dst,	___,	lit,	___) \
+  _(KEXT11,	dst,	___,	lit,	___) \
+  _(KEXT12,	dst,	___,	lit,	___) \
+  _(KEXT13,	dst,	___,	lit,	___) \
+  _(KEXT14,	dst,	___,	lit,	___) \
+  _(KEXT15,	dst,	___,	lit,	___) \
+  _(KEXT16,	dst,	___,	lit,	___) \
+  _(KEXT17,	dst,	___,	lit,	___) \
+  _(KEXT18,	dst,	___,	lit,	___) \
+  _(KEXT19,	dst,	___,	lit,	___) \
+  _(KEXT20,	dst,	___,	lit,	___) \
+  _(KEXT21,	dst,	___,	lit,	___) \
+  _(KEXT22,	dst,	___,	lit,	___) \
+  _(KEXT23,	dst,	___,	lit,	___) \
+  _(KEXT24,	dst,	___,	lit,	___) \
+  _(KEXT25,	dst,	___,	lit,	___) \
+  _(KEXT26,	dst,	___,	lit,	___) \
+  _(KEXT27,	dst,	___,	lit,	___) \
+  _(KEXT28,	dst,	___,	lit,	___) \
+  _(KEXT29,	dst,	___,	lit,	___) \
+  _(KEXT30,	dst,	___,	lit,	___) \
+  _(KEXT31,	dst,	___,	lit,	___) \
   \
   /* Upvalue and function ops. */ \
   _(UGET,	dst,	___,	uv,	___) \
