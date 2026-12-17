@@ -869,16 +869,15 @@ LJ_NOINLINE void lj_err_mem(lua_State *L)
   if (curr_funcisL(L)) {
     TValue *min_top = curr_topL(L);
 #ifdef STARVEJIT
-    void *cf = cframe_raw(L->cframe);
-    if (cf != NULL && cframe_nres(cf) < 0 &&
-        cframe_nres(cf) >= -(int32_t)(L->stacksize * (MSize)sizeof(TValue)) &&
-        L->base - 1 < restorestack(L, -cframe_nres(cf))) {
+    TValue *cp_top = sj_cframe_frameless_cp_top(L);
+    if (cp_top != NULL) {
       TValue *maxst = tvref(L->maxstack);
       TValue *stlim = tvref(L->stack) + L->stacksize - 1;
-      if (min_top > maxst || L->top > maxst)
-        L->top = maxst;
-      else if (L->top < min_top)
-        L->top = min_top;
+      TValue *floor_top = min_top > maxst ? maxst : min_top;
+      if (L->top < cp_top)
+        L->top = cp_top;
+      if (L->top < floor_top)
+        L->top = floor_top;
       if (L->top < L->base)
         L->top = L->base;
       if (LJ_UNLIKELY(L->top > stlim))

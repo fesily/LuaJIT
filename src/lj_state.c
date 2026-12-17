@@ -338,18 +338,41 @@ void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need)
     }
     resizestack(L, n);
   } else {  /* Request would overflow. Raise a stack overflow error. */
+#ifdef STARVEJIT
+    ptrdiff_t cp_want_ofs = -1;
+#endif
     if (LJ_HASJIT) {
       TValue *base = tvref(G(L)->jit_base);
       if (base) L->base = base;
     }
     if (curr_funcisL(L)) {
-      L->top = curr_topL(L);
-      if (L->top > tvref(L->maxstack)) {
-	/* The current Lua frame violates the stack, so replace it with a
-	** dummy. This can happen when BC_IFUNCF is trying to grow the stack.
-	*/
-	L->top = L->base;
-	setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+      TValue *min_top = curr_topL(L);
+#ifdef STARVEJIT
+      TValue *cp_top = sj_cframe_frameless_cp_top(L);
+      if (cp_top != NULL) {
+        TValue *maxst = tvref(L->maxstack);
+        TValue *stlim = tvref(L->stack) + L->stacksize - 1;
+        TValue *floor_top = min_top > maxst ? maxst : min_top;
+        TValue *want_top = L->top;
+        if (want_top < cp_top)
+          want_top = cp_top;
+        if (want_top < floor_top)
+          want_top = floor_top;
+        if (want_top < L->base)
+          want_top = L->base;
+        cp_want_ofs = savestack(L, want_top);
+        L->top = LJ_UNLIKELY(want_top > stlim) ? stlim : want_top;
+      } else
+#endif
+      {
+	L->top = min_top;
+	if (L->top > tvref(L->maxstack)) {
+	  /* The current Lua frame violates the stack, so replace it with a
+	  ** dummy. This can happen when BC_IFUNCF is trying to grow the stack.
+	  */
+	  L->top = L->base;
+	  setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+	}
       }
     }
     if (L->stacksize <= LJ_STACK_MAXEX) {
@@ -359,6 +382,15 @@ void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need)
       ** calls during unwinding to bring us back to a conventional stack size.
       */
       resizestack(L, LJ_STACK_MAX + LJ_STACK_ERREX);
+#ifdef STARVEJIT
+      if (cp_want_ofs >= 0) {
+        TValue *stlim = tvref(L->stack) + L->stacksize - 1;
+        TValue *wtop = restorestack(L, cp_want_ofs);
+        if (wtop < L->base)
+          wtop = L->base;
+        L->top = LJ_UNLIKELY(wtop > stlim) ? stlim : wtop;
+      }
+#endif
       lj_err_stkov(L);  /* May invoke an error handler. */
     } else {
       /* If we're here, then the stack overflow error handler is requesting
@@ -405,7 +437,8 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
       g->sj_ccall_depth++;
       bumped = 1;
     }
-    cur_L->base = saved_jb;
+    if (!g->sj_in_jit_ccall)
+      cur_L->base = saved_jb;
     setmref(g->jit_base, NULL);
     setvmstate(g, INTERP);
     status = lj_vm_cpcall(L, NULL, &need, cpgrowstack);
@@ -460,6 +493,9 @@ static TValue *cpluaopen(lua_State *L, lua_CFunction dummy, void *ud)
   lj_lex_init(L);
   fixstring(lj_err_str(L, LJ_ERR_ERRMEM));  /* Preallocate memory error msg. */
   fixstring(lj_err_str(L, LJ_ERR_ERRERR));  /* Preallocate err in err msg. */
+#ifdef STARVEJIT
+  fixstring(lj_err_str(L, LJ_ERR_COSUSP));  /* Preallocate lua_resume err msg. */
+#endif
   g->gc.threshold = 4*g->gc.total;
 #if LJ_HASFFI
   lj_ctype_initfin(L);

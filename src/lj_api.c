@@ -2080,10 +2080,15 @@ LUA_API int lua_resume(lua_State *L, int nargs)
       0, 0);
   }
 #if defined(STARVEJIT) && LJ_HASJIT
-  if (LJ_UNLIKELY(tvref(G(L)->jit_base) != NULL && !G(L)->sj_in_jit_ccall &&
-                  gcref(G(L)->cur_L) == obj2gco(L))) {
+  if (LJ_UNLIKELY(tvref(G(L)->jit_base) != NULL)) {
     TValue err_tv;
-    (void)sj_direct_reentry_guard_top_cp_slow(L);
+    if (!G(L)->sj_in_jit_ccall && gcref(G(L)->cur_L) == obj2gco(L)) {
+      int status = sj_direct_reentry_guard_top_cp_slow(L);
+      if (LJ_UNLIKELY(status != LUA_OK))
+        return status;
+    } else {
+      L->top = L->base;
+    }
     setstrV(L, &err_tv, lj_err_str(L, LJ_ERR_COSUSP));
     sj_push_err_tv_nothrow(L, &err_tv);
     return LUA_ERRRUN;

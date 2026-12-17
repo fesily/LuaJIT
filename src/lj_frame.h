@@ -296,4 +296,21 @@ enum { LJ_CONT_TAILCALL, LJ_CONT_FFI_CALLBACK };  /* Special continuations. */
 #define cframe_raw(cf)		((void *)((intptr_t)(cf) & CFRAME_RAWMASK))
 #define cframe_Lpc(L)		cframe_pc(cframe_raw(L->cframe))
 
+#ifdef STARVEJIT
+/* If L->cframe is a bounded catching frameless cpcall (excluding trace_exit_cp's
+** -2*LUAI_MAXSTACK*sizeof(TValue) sentinel) sitting above L->base - 1, return
+** its entry top pointer; otherwise return NULL. */
+static LJ_AINLINE TValue *sj_cframe_frameless_cp_top(lua_State *L)
+{
+  void *cf = cframe_raw(L->cframe);
+  if (cf != NULL && cframe_nres(cf) < 0 &&
+      cframe_nres(cf) >= -(int32_t)(L->stacksize * (MSize)sizeof(TValue))) {
+    TValue *cp_top = (TValue *)(mref(L->stack, char) + (-cframe_nres(cf)));
+    if (L->base - 1 < cp_top)
+      return cp_top;
+  }
+  return NULL;
+}
+#endif
+
 #endif
