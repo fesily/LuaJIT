@@ -230,6 +230,8 @@ HOST_ACFLAGS= $(CCOPTIONS) $(HOST_XCFLAGS) $(TARGET_ARCH) $(HOST_CFLAGS)
 # -DLJ_DS_PUC51_DUMP=0) so host and target macros never diverge.
 HOST_ACFLAGS+= $(filter -DLJ_DS_% -DLUAJIT_% -DLUA_COMPAT_%,$(TARGET_CFLAGS))
 HOST_ALDFLAGS= $(LDOPTIONS) $(HOST_XLDFLAGS) $(HOST_LDFLAGS)
+# Match the target IR call table when overriding the default.
+HOST_ACFLAGS+= $(filter -DLJ_OPT_STRING_CASE=%,$(TARGET_CFLAGS))
 HOST_ALIBS= $(HOST_XLIBS) $(LIBS) $(HOST_LIBS)
 
 STATIC_CC = $(CROSS)$(CC)

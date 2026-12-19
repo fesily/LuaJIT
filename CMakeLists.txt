@@ -64,6 +64,25 @@ IF(LUAJIT_DISABLE_GC64)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_GC64)
 ENDIF()
 
+# Follow lj_arch.h unless the caller overrides the case optimization.
+if(DEFINED LJ_OPT_STRING_CASE)
+  if(LJ_OPT_STRING_CASE)
+    set(_lj_case 1)
+  else()
+    set(_lj_case 0)
+  endif()
+  add_definitions(-DLJ_OPT_STRING_CASE=${_lj_case})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_STRING_CASE=${_lj_case})
+endif()
+unset(LJ_OPT_STRING_CASE_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LJ_OPT_STRING_CASE
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_OPT_STRING_CASE_ON)
+
 IF(LUAJIT_DISABLE_JIT)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_JIT)
   LIST(APPEND CMAKE_REQUIRED_DEFINITIONS -DLUAJIT_DISABLE_JIT)
@@ -676,6 +695,17 @@ function(add_luajit_variant)
   add_buildvm_target_for_variant(${buildvm_target} "${variant_binary_dir}" vmdef.lua vmdef ${SRC_LJLIB})
 
   set(variant_vmdef_lua "${variant_binary_dir}/vmdef.lua")
+  set(case_test "${LUAJIT_DIR}/test/compat51/string_case.lua")
+  add_test(NAME ${LJVAR_EXE_TARGET}_string_case
+    COMMAND ${LJVAR_EXE_TARGET} "${case_test}")
+  if(NOT LUAJIT_DISABLE_JIT)
+    add_test(NAME ${LJVAR_EXE_TARGET}_string_case_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${case_test}")
+    add_test(NAME ${LJVAR_EXE_TARGET}_string_case_ir
+      COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_case.lua"
+              "${variant_vmdef_lua}" "$<IF:$<BOOL:${LJ_OPT_STRING_CASE_ON}>,on,off>")
+  endif()
+
   add_stale_generated_header_guard("clear-stale-headers-${LJVAR_NAME}" "${variant_binary_dir}")
 
   set(variant_deps

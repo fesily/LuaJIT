@@ -627,6 +627,17 @@ LJFOLDF(bufput_bufstr)
 LJFOLD(BUFPUT any any)
 LJFOLDF(bufput_kgc)
 {
+#if LJ_OPT_STRING_CASE
+  /* Write directly into the destination. DCE removes the standalone
+  ** conversion when no other use needs the intermediate string. */
+  if (fright->o == IR_CALLA && (J->flags & JIT_F_OPT_FWD) &&
+      !irt_isphi(fright->t)) {
+    if (fright->op2 == IRCALL_lj_str_lower_fast)
+      return lj_ir_call(J, IRCALL_lj_buf_putstr_lower, fins->op1, fright->op1);
+    if (fright->op2 == IRCALL_lj_str_upper_fast)
+      return lj_ir_call(J, IRCALL_lj_buf_putstr_upper, fins->op1, fright->op1);
+  }
+#endif
   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && fright->o == IR_KGC) {
     GCstr *s2 = ir_kstr(fright);
     if (s2->len == 0) {  /* Empty string? */
