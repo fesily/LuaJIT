@@ -64,6 +64,7 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
 {
   LexState ls;
   int status;
+  ls.sj_wide_jmps = NULL;
   ls.rfunc = reader;
   ls.rdata = data;
   ls.chunkarg = chunkname ? chunkname : "?";

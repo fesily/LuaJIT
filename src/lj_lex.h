@@ -86,6 +86,7 @@ typedef struct LexState {
   int endmark;		/* Trust bytecode end marker, even if not at EOF. */
   int fr2;		/* Generate bytecode for LJ_FR2 mode. */
   VarIndex vhash[LJ_VINDEX_HSIZE];	/* Variable hash chain anchors. */
+  void *sj_wide_jmps;
 } LexState;
 
 LJ_FUNC int lj_lex_setup(lua_State *L, LexState *ls);
