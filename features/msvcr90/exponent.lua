@@ -1,0 +1,5 @@
+assert(tonumber("1e1048576")==math.huge)
+assert(1e-1048576==0 and 0e1048576==0)
+assert(tonumber("1e9999999999999999x")==nil)
+assert(1/tonumber("-1e-9999999999999999")==-math.huge)
+assert(tonumber("0x1p1048576")==math.huge)
