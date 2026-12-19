@@ -729,11 +729,86 @@ static void LJ_FASTCALL recff_math_minmax(jit_State *J, RecordFFData *rd)
   J->base[0] = tr;
 }
 
+static LJ_AINLINE TRef sj_record_num_i32(jit_State *J, TRef tr)
+{
+  if (tref_isinteger(tr))
+    return tr;
+#if LJ_64
+  tr = emitir(IRT(IR_CONV, IRT_I64), tr,
+              (IRT_I64 << IRCONV_DSH) | IRT_NUM | IRCONV_ANY);
+  return emitir(IRTI(IR_CONV), tr,
+                (IRT_INT << IRCONV_DSH) | IRT_I64 | IRCONV_NONE);
+#else
+  return emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM | IRCONV_ANY);
+#endif
+}
+
 static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
 {
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
+#ifdef STARVEJIT
+  one = lj_ir_knum_one(J);
+  if (J->base[0]) {
+    TRef tr1 = lj_ir_tonum(J, J->base[0]);
+    if (J->base[1]) {
+      TRef tr2 = lj_ir_tonum(J, J->base[1]);
+      TRef trspan;
+      if (J->base[2]) lj_trace_err(J, LJ_TRERR_NYIFFU);
+      if (!tvisnumber(&rd->argv[0]) || !tvisnumber(&rd->argv[1]))
+        lj_trace_err(J, LJ_TRERR_NYIFFU);
+      {
+        lua_Number nl = numberVnum(&rd->argv[0]);
+        lua_Number nu = numberVnum(&rd->argv[1]);
+        int64_t il, iu;
+        if (!(nl > -2147483649.0 && nl < 2147483648.0 &&
+              nu > -2147483649.0 && nu < 2147483648.0))
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+        il = (int64_t)nl;
+        iu = (int64_t)nu;
+        if (il < -2147483648LL || il > 2147483647LL ||
+            iu < -2147483648LL || iu > 2147483647LL ||
+            il > iu || (iu - il + 1LL) > 2147483647LL)
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+      }
+      tr1 = sj_record_num_i32(J, tr1);
+      tr2 = sj_record_num_i32(J, tr2);
+      emitir(IRTGI(IR_LE), tr1, tr2);
+      trspan = emitir(IRTGI(IR_SUBOV), tr2, tr1);
+      trspan = emitir(IRTGI(IR_ADDOV), trspan, lj_ir_kint(J, 1));
+      tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
+      trspan = emitir(IRTN(IR_CONV), trspan, IRCONV_NUM_INT);
+      tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+      tr = emitir(IRTN(IR_MUL), tr, trspan);
+      tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
+      tr = emitir(IRTN(IR_ADD), tr, tr1);
+    } else {
+      if (!tvisnumber(&rd->argv[0]))
+        lj_trace_err(J, LJ_TRERR_NYIFFU);
+      {
+        lua_Number nu = numberVnum(&rd->argv[0]);
+        int64_t iu;
+        if (!(nu > -2147483649.0 && nu < 2147483648.0))
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+        iu = (int64_t)nu;
+        if (iu < 1 || iu > 2147483647LL)
+          lj_trace_err(J, LJ_TRERR_NYIFFU);
+      }
+      tr1 = sj_record_num_i32(J, tr1);
+      emitir(IRTGI(IR_GE), tr1, lj_ir_kint(J, 1));
+      tr1 = emitir(IRTN(IR_CONV), tr1, IRCONV_NUM_INT);
+      tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+      tr = emitir(IRTN(IR_MUL), tr, tr1);
+      tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
+      tr = emitir(IRTN(IR_ADD), tr, one);
+    }
+  } else {
+    tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+  }
+  J->base[0] = tr;
+  UNUSED(rd);
+#else
   tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
   one = lj_ir_knum_one(J);
   tr = emitir(IRTN(IR_SUB), tr, one);
@@ -754,6 +829,7 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
   }
   J->base[0] = tr;
   UNUSED(rd);
+#endif
 }
 
 /* -- Bit library fast functions ------------------------------------------ */

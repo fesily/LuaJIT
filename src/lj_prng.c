@@ -14,6 +14,37 @@
 #include "lj_def.h"
 #include "lj_arch.h"
 #include "lj_prng.h"
+#ifdef STARVEJIT
+#include <stdlib.h>
+
+static void (*sj_custom_srand)(unsigned int) = NULL;
+static uint32_t (*sj_custom_rand)(void) = NULL;
+static double sj_custom_rand_max = 0.0;
+
+LUA_API void starvejit_set_prng_hooks(void (*seed_fn)(unsigned int),
+                                      uint32_t (*rand_fn)(void),
+                                      double rand_max)
+{
+  sj_custom_srand = seed_fn;
+  sj_custom_rand = rand_fn;
+  sj_custom_rand_max = rand_max;
+}
+
+void sj_prng_seed(unsigned int seed)
+{
+  if (sj_custom_srand) sj_custom_srand(seed);
+  else srand(seed);
+}
+
+double sj_prng_double(void)
+{
+  if (sj_custom_rand && sj_custom_rand_max > 0.0) {
+    uint32_t r = sj_custom_rand();
+    return (double)r / sj_custom_rand_max;
+  }
+  return (double)(rand() % RAND_MAX) / (double)RAND_MAX;
+}
+#endif
 
 /* -- PRNG step function -------------------------------------------------- */
 
@@ -54,10 +85,17 @@ LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64(PRNGState *rs)
 /* PRNG step function with double in uint64_t result. */
 LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs)
 {
+#ifdef STARVEJIT
+  union { uint64_t u64; double d; } u;
+  (void)rs;
+  u.d = sj_prng_double();
+  return u.u64;
+#else
   uint64_t z, r = 0;
   TW223_STEP(rs, z, r)
   /* Returns a double bit pattern in the range 1.0 <= d < 2.0. */
   return (r & U64x(000fffff,ffffffff)) | U64x(3ff00000,00000000);
+#endif
 }
 
 /* Condition seed: ensure k[i] MSB of u[i] are non-zero. */

@@ -4,6 +4,12 @@
 */
 
 #include <math.h>
+#ifdef STARVEJIT
+#include <stdlib.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+#endif
 
 #define lib_math_c
 #define LUA_LIB
@@ -110,6 +116,7 @@ LJLIB_PUSH(1e310) LJLIB_SET(huge)
 /* Union needed for bit-pattern conversion between uint64_t and double. */
 typedef union { uint64_t u64; double d; } U64double;
 
+#ifndef STARVEJIT
 /* PRNG seeding function. */
 static void random_seed(PRNGState *rs, double d)
 {
@@ -126,12 +133,50 @@ static void random_seed(PRNGState *rs, double d)
   for (i = 0; i < 10; i++)
     (void)lj_prng_u64(rs);
 }
+#endif
+
+#ifdef STARVEJIT
+static LJ_AINLINE int32_t sj_math_num2i32(double d)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+  return (int32_t)_mm_cvttsd_si64(_mm_set_sd(d));
+#else
+  if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+    return 0;
+  return (int32_t)(int64_t)d;
+#endif
+}
+#endif
 
 /* PRNG extract function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_random)		LJLIB_REC(.)
 {
   int n = (int)(L->top - L->base);
+#ifdef STARVEJIT
+  double d = sj_prng_double();
+  switch (n) {
+  case 0:
+    setnumV(L->top++, d);
+    return 1;
+  case 1: {
+    int32_t u = sj_math_num2i32(lj_lib_checknum(L, 1));
+    luaL_argcheck(L, 1 <= u, 1, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * (double)u) + 1.0);
+    return 1;
+  }
+  case 2: {
+    int32_t l = sj_math_num2i32(lj_lib_checknum(L, 1));
+    int32_t u = sj_math_num2i32(lj_lib_checknum(L, 2));
+    int32_t span = (int32_t)((uint32_t)u - (uint32_t)l + 1u);
+    luaL_argcheck(L, l <= u, 2, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * (double)span) + (double)l);
+    return 1;
+  }
+  default:
+    return luaL_error(L, "wrong number of arguments");
+  }
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   U64double u;
   double d;
@@ -177,18 +222,24 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
   }  /* else: d is a double in range [0, 1] */
   setnumV(L->top++, d);
   return 1;
+#endif
 }
 
 /* PRNG seed function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
+#ifdef STARVEJIT
+  sj_prng_seed((unsigned int)(int64_t)lj_lib_checknum(L, 1));
+  return 0;
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   if (L->base != L->top)
     random_seed(rs, lj_lib_checknum(L, 1));
   else if (!lj_prng_seed_secure(rs))
     lj_err_caller(L, LJ_ERR_PRNGSD);
   return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------------ */
