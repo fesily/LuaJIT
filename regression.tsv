@@ -1,11 +1,12 @@
 branch	passed	failed	failed_test_numbers
+upstream	406	3	282 284 285
 feature/band-fold	406	3	282 284 285
 feature/bc-verifier	406	3	282 284 285
 feature/bytecode-policy	406	3	282 284 285
+feature/closures	406	3	282 284 285
 feature/constants	406	3	282 284 285
-feature/debug-hooks	406	3	282 284 285
+feature/direct-call	406	3	282 284 285
 feature/eviction	406	3	282 284 285
-feature/exponent	406	3	282 284 285
 feature/format	406	3	282 284 285
 feature/gc-verifier	406	3	282 284 285
 feature/gengc	406	3	282 284 285
@@ -13,6 +14,7 @@ feature/ir-verifier	406	3	282 284 285
 feature/iteration	406	3	282 284 285
 feature/lexer	406	3	282 284 285
 feature/luac51	405	4	210 282 284 285
+feature/mcode	406	3	282 284 285
 feature/minmax	406	3	282 284 285
 feature/mjit	406	3	282 284 285
 feature/msvcr90	406	3	282 284 285
@@ -22,18 +24,12 @@ feature/pic	406	3	282 284 285
 feature/profiler	406	3	282 284 285
 feature/random	405	4	196 282 284 285
 feature/reader	406	3	282 284 285
+feature/shapes	406	3	282 284 285
 feature/slab	406	3	282 284 285
 feature/stdlib51	408	1	285
 feature/string-case	406	3	282 284 285
 feature/table-remove	406	3	282 284 285
 feature/tailcall	406	3	282 284 285
-upstream	406	3	282 284 285
-feature/upvalues	406	3	282 284 285
 feature/vararg	406	3	282 284 285
-feature/vararg-trace	406	3	282 284 285
 feature/warm-alloc	406	3	282 284 285
 feature/wide-jumps	406	3	282 284 285
-feature/direct-call	406	3	282 284 285
-feature/closures	406	3	282 284 285
-feature/shapes	406	3	282 284 285
-feature/mcode	406	3	282 284 285

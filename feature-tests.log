@@ -1,43 +1,82 @@
-PASS mjit
-CONFORMANCE_POLYMORPHIC_PIC_OK
-PASS pic
-CONFORMANCE_TRACE_EVICTION_OK
-PASS eviction
-PASS vararg-trace
+band-fold 2aabb38bccdb0ba239d2f324cb9d7ed6ad06ef50
 PASS band-fold
-PASS string-case
-PASS table-remove
-PASS patterns
-CONFORMANCE_GC_GENERATIONAL_OK
-PASS gengc
-PASS slab
-PASS warm-alloc
-PASS profiler
+bc-verifier 8ac94b5886120f51fd48bdea8eb41aac228ee1fb
 [SJ-BC-VERIFY] protos=12 insns=149 jumps=30 loops=7 failures=0
 PASS bc-verifier
-[SJ-GC-VERIFY] checks=3 objs=8223 edges=17271 traces=8 failures=0
+bytecode-policy 45d86d8ab4c135e94613818754f0e4bdad44f969
+PASS bytecode-policy
+closures 11c2d826337ea6b02b23d843d200f33fb2ead664
+preclosed	2992
+PASS closures
+constants 5c2f35af14b7d3a00c32c7b0910a6efaedf59f7f
+PASS constants
+direct-call 469b38cb8e1bb5b9e07241535338c7b9a533ef8b
+wrapper calls 7
+PASS direct-call
+eviction 42562ccd4205dd907817b39d73d307cf58067dae
+CONFORMANCE_TRACE_EVICTION_OK
+PASS eviction
+format e7b6523324f9f2812795471a22a1e7160ee6500b
+PASS format
+gc-verifier 8add4e68bc85a08e4c80144e18551178ce9216f3
+[SJ-GC-VERIFY] checks=3 objs=8243 edges=17311 traces=8 failures=0
 PASS gc-verifier
+gengc fdb609a848d1b6bd09c106db37da73a0a86a4d84
+CONFORMANCE_GC_GENERATIONAL_OK
+PASS gengc
+ir-verifier af4139393d235aebf55205ac0d47d62ec5732966
 [SJ-IR-VERIFY] traces=2 stores=3 sinks=0 snaps=11 failures=0
 PASS ir-verifier
-PASS luac51
-PASS constants
-PASS wide-jumps
-PASS upvalues
-PASS bytecode-policy
-PASS namespace
-PASS vararg
+iteration 9b146d3f4034a66714d4c764974bc2ca0f6545ea
 PASS iteration
-PASS tailcall
-PASS debug-hooks
-PASS random
-PASS minmax
-PASS msvcr90
-PASS exponent
+lexer c17bb6c840eb6e12a9dc6ed4b26950374de8f7e3
 PASS lexer
-PASS reader
-PASS format
-PASS stdlib51
-PASS direct-call
-PASS closures
-PASS shapes
+luac51 7f0cb7f204608eb230d9a9a68f3595033c7bcf20
+PASS luac51
+mcode 06cc217f71c5e3dba890320a5b53741c920de95d
 PASS mcode
+minmax 7490221e60ce444a339fda215bf52b28edd09b40
+PASS minmax
+mjit 07fdacd40ebb559c45c4e7646f63ee5c3071f1e1
+IC hits	139
+PASS mjit
+msvcr90 ab80580995be6956c3812222b813661d01e3d02c
+PASS msvcr90
+namespace ce0f669006aac92c807db2a32783d624281f328e
+PASS namespace
+patterns b1312fe2e66cd17f7eab187e1ee1b06925636ea0
+PASS patterns
+pic e644a49f71385ce00acec5f4609aa26333cb146c
+CONFORMANCE_POLYMORPHIC_PIC_OK
+PASS pic
+profiler 9afd10d6132a223c18e59d8da077fe5809de8aed
+PASS profiler
+random a653afdea2b4087fd09d1ac3fc033c8623d5bf6b
+PASS random
+reader cbf8a5f3659a243b5c86eb68478d3d02b5afd5b6
+PASS reader
+shapes 21f4d2bc4ce585e6311db22e3debd7c8afc5177b
+shapes OK
+PASS shapes
+slab 9535ebc58a5047bf5e5e43d7f3cb7f27d584fc94
+PASS slab
+stdlib51 ec76907ea7b71181ac6b256acff64e663df04882
+PASS stdlib51
+string-case 4f502d433d7e9883da4143a199ccfe8683542319
+PASS string-case
+table-remove 50f00b2560a50b1e9f7a18e66df068f239e1b0be
+PASS table-remove
+tailcall c981027e64bd783b464d08ddacd97e5c238ee6e4
+PASS tailcall
+vararg b2bec0317f93ab60bde62136d1c209f1f508fee4
+PASS vararg
+warm-alloc 3c1a208619579a411987ff1590b3e50eff21eeaa
+PASS warm-alloc
+wide-jumps a40c4d11f785c40a8a0d751e5185c7bc883e3287
+PASS wide-jumps
+
+PASS SJ_NO_IMPLICIT_ARG
+PASS SJ_NO_MSVCR90
+preclosed	2992
+PASS SJ_ORIGINAL_UV_LIMIT
+PASS SJ_HOOKS_ONLY
