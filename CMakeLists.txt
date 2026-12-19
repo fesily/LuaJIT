@@ -52,6 +52,17 @@ MARK_AS_ADVANCED(LUAJIT_DISABLE_FFI LUAJIT_ENABLE_LUA52COMPAT
   LUAJIT_DISABLE_GC64
   LUAJIT_DISABLE_JIT LUAJIT_CPU_SSE2 LUAJIT_CPU_NOCMOV)
 
+# By default lj_arch.h follows LJ_DS. Accept an explicit CMake override.
+if(DEFINED LJ_OPT_TABLE_REMOVE)
+  if(LJ_OPT_TABLE_REMOVE)
+    set(_lj_remove 1)
+  else()
+    set(_lj_remove 0)
+  endif()
+  add_definitions(-DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+endif()
+
 IF(LUAJIT_DISABLE_FFI)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_FFI)
 ENDIF()
@@ -251,6 +262,18 @@ int main() { return 0; }
 " LUA_COMPAT_TAILCALL_COUNT_ON)
 IF(LUA_COMPAT_TAILCALL_COUNT_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_TAILCALL_COUNT)
+ENDIF()
+unset(LJ_OPT_TABLE_REMOVE_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_OPT_TABLE_REMOVE
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LJ_OPT_TABLE_REMOVE_ON)
+IF(LJ_OPT_TABLE_REMOVE_ON)
+  SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
 ENDIF()
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
@@ -460,6 +483,9 @@ int main(void)
 #endif
 #if LUA_COMPAT_TAILCALL_COUNT
   printf(\" -D LUA_COMPAT_TAILCALL_COUNT\");
+#endif
+#if LJ_OPT_TABLE_REMOVE
+  printf(\" -D LJ_OPT_TABLE_REMOVE\");
 #endif
 #if LJ_TARGET_MIPSR6
   printf(\" -D MIPSR6\");
@@ -761,6 +787,22 @@ function(add_luajit_variant)
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src
     ${LUAJIT_DIR}/dynasm)
+
+  if(LJ_OPT_TABLE_REMOVE_ON)
+    set(remove_test "${LUAJIT_DIR}/test/compat51/table_remove.lua")
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove
+      COMMAND ${LJVAR_EXE_TARGET} "${remove_test}")
+    if(NOT LUAJIT_DISABLE_JIT)
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
+        COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+    endif()
+  elseif(NOT LUAJIT_DISABLE_JIT)
+    # With the optimization disabled the original Lua builtin has bytecode.
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
+      COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
+  endif()
 endfunction()
 
 # Classic GC + ASan: SYSMALLOC so the system allocator is visible to ASan.

@@ -105,6 +105,58 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
   return 0;
 }
 
+#if LJ_OPT_TABLE_REMOVE
+LJLIB_CF(table_remove)		LJLIB_REC(.)
+{
+  GCtab *t = lj_lib_checktab(L, 1);
+  int32_t len = (int32_t)lj_tab_len(t);
+  int32_t pos = lj_lib_optint(L, 2, len);
+  if (pos < 1 || pos > len)
+    return 0;
+  if ((uint32_t)len < t->asize) {
+    /* Fast array-part path: O(1) pop or single memmove shift.
+    ** NOBARRIER: only moves existing references already in t->array.
+    */
+    TValue *array = tvref(t->array);
+    copyTV(L, L->top, &array[pos]);
+    L->top++;
+    if (pos < len)
+      lj_tab_remove_shift(t, pos, len);
+    else
+      setnilV(&array[len]);
+    return 1;
+  }
+  /* Fallback when elements span the hash part (root popped value on stack). */
+  {
+    cTValue *oldv = lj_tab_getint(t, pos);
+    int32_t i;
+    if (oldv) {
+      copyTV(L, L->top, oldv);
+    } else {
+      setnilV(L->top);
+    }
+    L->top++;
+    for (i = pos; i < len; i++) {
+      /* Set may rehash & invalidate get pointers, so get after set. */
+      TValue *dst = lj_tab_setint(L, t, i);
+      cTValue *src = lj_tab_getint(t, i + 1);
+      if (src) {
+        copyTV(L, dst, src);
+      } else {
+        setnilV(dst);
+      }
+    }
+    {
+      TValue *last = lj_tab_setint(L, t, len);
+      setnilV(last);
+    }
+    lj_gc_anybarriert(L, t);
+    return 1;
+  }
+}
+#endif
+
+#if !LJ_OPT_TABLE_REMOVE
 LJLIB_LUA(table_remove) /*
   function(t, pos)
     CHECK_tab(t)
@@ -128,6 +180,7 @@ LJLIB_LUA(table_remove) /*
     end
   end
 */
+#endif
 
 LJLIB_LUA(table_move) /*
   function(a1, f, e, t, a2)
