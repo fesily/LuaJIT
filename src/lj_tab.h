@@ -61,6 +61,19 @@ static LJ_AINLINE Node *hashnum(const GCtab *t, cTValue *o)
 #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
 
 #ifdef STARVEJIT
+/* PUC 5.1 dead keys are occupied for collision allocation but invisible
+** to ordinary lookup. Only next() can compare the former GC identity.
+** Keep the pointer bits under a nil tag, distinct from the all-ones
+** empty key. Never dereference the payload or expose it as a TValue. */
+static LJ_AINLINE uint64_t tab_deadbits(cTValue *k)
+{
+#if LJ_GC64
+  return k->u64 | ~LJ_GCVMASK;
+#else
+  return k->u64 | U64x(ffffffff,00000000);
+#endif
+}
+
 LJ_FUNC int lj_tab_ismain(const GCtab *t, const Node *n);
 
 /* Lua 5.1 has singleton hashes. Keep two physical slots (hmask == 0

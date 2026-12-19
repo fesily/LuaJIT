@@ -2,6 +2,8 @@
 -- "stop" isolates table layout. "collect" periodically collects deleted
 -- string keys. "auto" lets each VM schedule collection independently.
 local mode = arg[1] or "stop"
+local interval = tonumber(arg[2]) or 90
+assert(interval > 0 and interval%30 == 0, "collection interval must be a multiple of 30")
 if mode ~= "auto" then collectgarbage("stop") end
 for seq=1,1000 do
   local t,x = {},seq
@@ -14,7 +16,7 @@ for seq=1,1000 do
     local k = ({a,a,a,a,a-5,a+.5,"key"..a})[rnd(7)+1]
     if rnd(3)==0 then t[k]=nil else t[k]=step end
     if step%30==0 then
-      if mode=="collect" and step%90==0 then
+      if mode=="collect" and step%interval==0 then
         collectgarbage("collect")
         collectgarbage("stop")
       end

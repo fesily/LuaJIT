@@ -215,6 +215,17 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
 	lj_assertG(!tvisnil(&n->key), "mark of nil key in non-empty slot");
 	if (!(weak & LJ_GC_WEAKKEY)) gc_marktv(g, &n->key);
 	if (!(weak & LJ_GC_WEAKVAL)) gc_marktv(g, &n->val);
+#ifdef STARVEJIT
+      } else if (tvisgcv(&n->key)) {
+	/* A running trace can hold a hoisted HREF/HREFK across this
+	** step. Revisit the table off trace in the atomic phase.
+	** Weak tables already have their own revisit list. */
+	if (tvref(g->jit_base)) {
+	  if (!weak && isblack(obj2gco(t))) lj_gc_barrierback(g, t);
+	} else {
+	  n->key.u64 = tab_deadbits(&n->key);
+	}
+#endif
       }
     }
   }
@@ -492,8 +503,12 @@ static void gc_clearweak(global_State *g, GCobj *o)
 	Node *n = &node[i];
 	/* Clear hash slot when key or value is about to be collected. */
 	if (!tvisnil(&n->val) && (gc_mayclear(&n->key, 0) ||
-				  gc_mayclear(&n->val, 1)))
+				  gc_mayclear(&n->val, 1))) {
 	  setnilV(&n->val);
+#ifdef STARVEJIT
+	  if (tvisgcv(&n->key)) n->key.u64 = tab_deadbits(&n->key);
+#endif
+	}
       }
     }
     o = gcref(t->gclist);

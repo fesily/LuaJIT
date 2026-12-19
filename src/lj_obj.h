@@ -129,6 +129,10 @@ typedef struct GCRef {
 ** In case of doubt use lj_gc_anybarriert() as it's rather cheap. It's used
 ** by the interpreter for all table stores.
 **
+** STARVEJIT marks deleted GC keys off trace, preserving identity only
+** for next(). During a trace it defers this work to the atomic phase.
+** The following describes the upstream implementation.
+**
 ** Note: In contrast to Lua's GC, LuaJIT's GC does *not* specially mark
 ** dead keys in tables. The reference is left in, but it's guaranteed to
 ** be never dereferenced as long as the value is nil. It's ok if the key is

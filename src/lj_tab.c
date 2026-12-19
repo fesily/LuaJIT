@@ -61,6 +61,16 @@ static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
 **    Even state-of-the-art C compilers won't produce good code without this.
 */
 
+/* In non-GC64 builds setnilV only writes the tag. Canonicalize the
+** whole empty key so a dead key never looks like a free collision slot. */
+#if defined(STARVEJIT) && !LJ_GC64
+#define tab_clear_key(k) ((k)->u64 = ~(uint64_t)0)
+#define tab_free_key(k) ((k)->u64 == ~(uint64_t)0)
+#else
+#define tab_clear_key(k) setnilV(k)
+#define tab_free_key(k) tvisnil(k)
+#endif
+
 /* Clear hash part of table. */
 static LJ_AINLINE void clearhpart(GCtab *t)
 {
@@ -70,7 +80,7 @@ static LJ_AINLINE void clearhpart(GCtab *t)
   for (i = 0; i <= hmask; i++) {
     Node *n = &node[i];
     setmref(n->next, NULL);
-    setnilV(&n->key);
+    tab_clear_key(&n->key);
     setnilV(&n->val);
   }
 }
@@ -499,7 +509,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 #ifdef STARVEJIT
   /* A logical singleton must rehash even if the second key happens to
   ** hit the unused physical slot. A full two-node table has no nil keys. */
-  if (t->hmask == 1 && tvisnil(&n->key)) {
+  if (t->hmask == 1 && tab_free_key(&n->key)) {
     Node *base = noderef(t->node);
     if (getfreetop(t, base) == base) {
       Node *other = base + (n == base);
@@ -507,7 +517,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 	rehashtab(L, t, key);
 	return lj_tab_set(L, t, key);
       }
-      setnilV(&other->key);
+      tab_clear_key(&other->key);
     }
   }
 #endif
@@ -521,7 +531,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 	rehashtab(L, t, key);  /* Rehash table. */
 	return lj_tab_set(L, t, key);  /* Retry key insertion. */
       }
-    } while (!tvisnil(&(--freenode)->key));
+    } while (!tab_free_key(&(--freenode)->key));
     setfreetop(t, nodebase, freenode);
     lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
     collide = hashkey(t, &n->key);
@@ -667,7 +677,11 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
   if (!tvisnil(key)) {
     Node *n = hashkey(t, key);
     do {
-      if (lj_obj_equal(&n->key, key))
+      if (lj_obj_equal(&n->key, key)
+#ifdef STARVEJIT
+	  || (tvisgcv(key) && n->key.u64 == tab_deadbits(key))
+#endif
+	 )
 	return t->asize + (uint32_t)((n+1) - noderef(t->node));
     } while ((n = nextnode(n)));
     if (key->u32.hi == LJ_KEYINDEX)  /* Despecialized ITERN while running. */

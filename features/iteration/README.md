@@ -23,15 +23,21 @@ sh features/iteration/test.sh
 
 ```sh
 d=features/iteration
-tmp=$(mktemp -d)
-"$PUC51" "$d/churn.lua" stop >"$tmp/reference"
+PUC51="$PUC51" sh "$d/test.sh"
 for flag in -joff -jon; do
-  src/luajit "$flag" "$d/churn.lua" stop >"$tmp/current"
-  cmp "$tmp/reference" "$tmp/current"
   src/luajit "$flag" "$d/bench.lua"
+  src/luajit "$flag" "$d/bench-deadkey.lua"
 done
 ```
 
-`churn.lua` 检查 1,000 组混合键增删，每组输出 10 个遍历快照。使用 `collect` 或 `auto` 可观察 GC 对删除后再插入的影响。PUC 在 GC 时将已删除的可回收键标为死键，LuaJIT 的处理不同。两者也可能在不同时间触发 GC，因此含字符串键的增删序列仍可能产生不同顺序。Lua 语言本身不保证遍历顺序。
+## GC 与删除后重新插入
+
+`deadkey.lua` 覆盖碰撞键、弱表、删除当前键后继续调用 `next` 和带分配的热循环。GC 扫描到值为 nil 的可回收键时，保留原对象的身份位，供 `next` 比较。普通查找不再命中该键，冲突分配也不能把该槽当成从未使用过的空槽。数字键和布尔键不需要标记。实际运行的 trace 可能持有跨 GC 步骤的哈希槽引用，因此在 trace 中遇到这种情况时，等到离开 trace 的原子阶段再处理。
+
+`churn.lua` 检查 1,000 组混合键增删，每组输出 10 个遍历快照。指定 `PUC51` 后，测试脚本在暂停 GC 及六个固定 GC 间隔下逐行比较输出。也可以单独执行 `churn.lua collect 90`，每 90 次操作做一次完整 GC。
+
+`churn.lua auto` 让各 VM 自行调度 GC。相同的操作序列可能在一个 VM 中跨过回收步骤，在另一个 VM 中没有跨过。本机自动调度测试中仍有约 1% 到 2% 的快照顺序不同，因而没有把自动模式下逐行一致作为通过条件。Lua 本身不保证遍历顺序。
+
+`bench-deadkey.lua` 分批删除并重插 2,048 个字符串键。结果为每对操作的平均纳秒数，包含该批次的分配和 GC 时间。强制完整 GC 后，冲突键可能需要重新查找空位或扩容，旧实现则可以直接复用原槽。
 
 `bench.lua` 的时间单位为纳秒，取预热后 7 轮的中位数。建表测试使用 64 个槽保存最近构造的对象，避免消除分配。读取测试中 `masked` 为循环索引取模后加一，`array` 为间接数组读取，`zero` 为通过索引表反复读取键 0。
