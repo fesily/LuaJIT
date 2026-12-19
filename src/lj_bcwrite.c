@@ -323,6 +323,9 @@ static void bcwrite_proto(BCWriteCtx *ctx, GCproto *pt)
   MSize sizedbg = 0;
   char *p;
 
+  /* The native dump format has no extended pool section. */
+  if (pt->sizekext) { ctx->status = 1; return; }
+
   /* Recursively write children of prototype. */
   if ((pt->flags & PROTO_CHILD)) {
     ptrdiff_t i, n = pt->sizekgc;

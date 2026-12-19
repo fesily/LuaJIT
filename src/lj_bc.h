@@ -127,6 +127,14 @@
   _(KNUM,	dst,	___,	num,	___) \
   _(KPRI,	dst,	___,	pri,	___) \
   _(KNIL,	base,	___,	base,	___) \
+  _(KEXT0,	dst,	___,	lit,	___) \
+  _(KEXT1,	dst,	___,	lit,	___) \
+  _(KEXT2,	dst,	___,	lit,	___) \
+  _(KEXT3,	dst,	___,	lit,	___) \
+  _(KEXT4,	dst,	___,	lit,	___) \
+  _(KEXT5,	dst,	___,	lit,	___) \
+  _(KEXT6,	dst,	___,	lit,	___) \
+  _(KEXT7,	dst,	___,	lit,	___) \
   \
   /* Upvalue and function ops. */ \
   _(UGET,	dst,	___,	uv,	___) \

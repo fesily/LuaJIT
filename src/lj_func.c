@@ -19,6 +19,10 @@
 
 void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt)
 {
+#ifdef STARVEJIT
+  if (pt->kext)
+    lj_mem_freevec(g, pt->kext, pt->sizekext, TValue);
+#endif
   lj_mem_free(g, pt, pt->sizept);
 }
 

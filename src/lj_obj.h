@@ -393,6 +393,10 @@ typedef struct GCproto {
   MRef lineinfo;	/* Compressed map from bytecode ins. to source line. */
   MRef uvinfo;		/* Upvalue names. */
   MRef varinfo;		/* Names and compressed extents of local variables. */
+#ifdef STARVEJIT
+  TValue *kext;		/* Extended constant pool (>65,535 constants). */
+  MSize sizekext;	/* Number of extended constants. */
+#endif
 } GCproto;
 
 /* Flags for prototype. */
