@@ -37,3 +37,8 @@ PASS lexer
 PASS reader
 PASS format
 PASS stdlib51
+PASS mjit-late
+PASS direct-call
+PASS closures
+PASS shapes
+PASS mcode

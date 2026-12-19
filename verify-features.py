@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 NAMES = ['mjit', 'pic', 'eviction', 'vararg-trace', 'band-fold', 'string-case', 'table-remove', 'patterns', 'gengc', 'slab', 'warm-alloc', 'profiler', 'bc-verifier', 'gc-verifier', 'ir-verifier', 'luac51', 'constants', 'wide-jumps', 'upvalues', 'bytecode-policy', 'namespace', 'vararg', 'iteration', 'tailcall', 'debug-hooks', 'random', 'minmax', 'msvcr90', 'exponent', 'lexer', 'reader', 'format', 'stdlib51']
+NAMES += ['mjit-late', 'direct-call', 'closures', 'shapes', 'mcode']
 BASE = "b82d612fe6d4d9901e63cb9fb9d7ddd201b03180"
 
 def git(*args):

@@ -33,3 +33,8 @@ feature/vararg	406	3	282 284 285
 feature/vararg-trace	406	3	282 284 285
 feature/warm-alloc	406	3	282 284 285
 feature/wide-jumps	406	3	282 284 285
+feature/mjit-late	406	3	282 284 285
+feature/direct-call	406	3	282 284 285
+feature/closures	406	3	282 284 285
+feature/shapes	406	3	282 284 285
+feature/mcode	406	3	282 284 285
