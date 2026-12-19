@@ -111,7 +111,12 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   uint8_t oldmode = g->dispatchmode;
   uint8_t mode = 0;
 #if LJ_HASJIT
+#ifdef STARVEJIT
+  mode |= ((G2J(g)->flags & JIT_F_ON) && !(g->hookmask & HOOK_EVENTMASK))
+            ? DISPMODE_JIT : 0;
+#else
   mode |= (G2J(g)->flags & JIT_F_ON) ? DISPMODE_JIT : 0;
+#endif
   mode |= G2J(g)->state != LJ_TRACE_IDLE ?
 	    (DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL) : 0;
 #endif
@@ -337,12 +342,20 @@ LUA_API void LUAJIT_VERSION_SYM(void)
 LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
 {
   global_State *g = G(L);
+#if LJ_HASJIT
+  uint8_t oldmask = g->hookmask;
+#endif
   mask &= HOOK_EVENTMASK;
   if (func == NULL || mask == 0) { mask = 0; func = NULL; }  /* Consistency. */
   g->hookf = func;
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
+#if LJ_HASJIT
+  if ((mask & ~oldmask) != 0 &&
+      !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
+    lj_trace_flushall(L);
+#endif
   lj_dispatch_update(g, 0);
   return 1;
 }
@@ -518,10 +531,23 @@ out:
 #endif
   op = bc_op(pc[-1]);  /* Get FUNC* op. */
 #if LJ_HASJIT
-  /* Use the non-hotcounting variants if JIT is off or while recording. */
+  /* Use the non-hotcounting variants if JIT is off, while recording, or while
+  ** any debug hook is active (prevents hotcall under LUA_MASKCALL from
+  ** decrementing hotcount and compiling/entering BC_JFUNCF mid-hook). */
+#ifdef STARVEJIT
+  if (!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE ||
+      (g->hookmask & HOOK_EVENTMASK)) {
+    if (op == BC_FUNCF || op == BC_FUNCV)
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+    else if ((g->hookmask & HOOK_EVENTMASK) &&
+             (op == BC_JFUNCF || op == BC_JFUNCV))
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_JFUNCF);
+  }
+#else
   if ((!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE) &&
       (op == BC_FUNCF || op == BC_FUNCV))
     op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+#endif
 #endif
   ERRNO_RESTORE
   return makeasmfunc(lj_bc_ofs[op]);  /* Return static dispatch target. */
