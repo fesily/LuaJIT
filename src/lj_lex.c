@@ -522,10 +522,15 @@ static LJ_NORET void ds_reject_binary_chunk(lua_State *L, LexState *ls)
 }
 #endif
 
+static LJ_AINLINE int lex_isbom(LexState *ls)
+{
+  return ls->c == 0xef && ls->pe - ls->p >= 2 &&
+         (uint8_t)ls->p[0] == 0xbb && (uint8_t)ls->p[1] == 0xbf;
+}
+
 int lj_lex_setup(lua_State *L, LexState *ls)
 {
   int header = 0;
-  int firsteof = 0;
   ls->L = L;
   ls->fs = NULL;
   ls->pe = ls->p = NULL;
@@ -542,18 +547,18 @@ int lj_lex_setup(lua_State *L, LexState *ls)
   ls->fr2 = LJ_FR2;  /* Generate native bytecode by default. */
   lex_next(ls);  /* Read-ahead first char. */
 #if LJ_DS_PUC51_LOAD_EOF_RETRY
-  /* PUC 5.1: luaZ_lookahead() returns EOZ without buffering, then the source
-  ** parser's luaX_setinput/next calls luaZ_fill() again.  Match that second
-  ** call for stateful readers (load(reader)); if it yields data, parse it.
-  ** The parser was already chosen by the first lookahead: an initial EOF means
-  ** f_parser selected luaY_parser, so the retried bytes are text even when they
-  ** start with the bytecode signature. */
-  firsteof = (ls->c == LEX_EOF);
-  if (firsteof)
+  /* PUC 5.1 already selected the text parser on the initial EOF.
+  ** The retry supplies source, without another header or bytecode probe. */
+  if (ls->c == LEX_EOF) {
     lex_next(ls);
+    /* PUC sees an unexpected byte here. LuaJIT would otherwise scan the
+    ** BOM as part of an identifier and may call the reader again. */
+    if (lex_isbom(ls))
+      ls->lookahead = ls->c;
+    return 0;
+  }
 #endif
-  if (ls->c == 0xef && ls->p + 2 <= ls->pe && (uint8_t)ls->p[0] == 0xbb &&
-      (uint8_t)ls->p[1] == 0xbf) {  /* Skip UTF-8 BOM (if buffered). */
+  if (lex_isbom(ls)) {
     ls->p += 2;
     lex_next(ls);
     header = 1;
@@ -573,7 +578,7 @@ int lj_lex_setup(lua_State *L, LexState *ls)
       ls->c = '\n';
     }
   }
-  if (!firsteof && ls->c == LUA_SIGNATURE[0]) {  /* Bytecode dump. */
+  if (ls->c == LUA_SIGNATURE[0]) {  /* Bytecode dump. */
     if (header) {
       /*
       ** Loading bytecode with an extra header is disabled for security
