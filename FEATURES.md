@@ -1,6 +1,6 @@
 # StarveJIT 功能分支
 
-目录中的 33 个功能分支 的唯一父提交都是官方 [LuaJIT 2.1 b82d612f](https://github.com/LuaJIT/LuaJIT/commit/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180)。starvejit/feature/upstream 保存该基线，starvejit/feature/full 保存原仓库 [88885cf9 的 vm/](https://github.com/f1sherb0y/StarveJIT/tree/88885cf9eed7fe84195a353a3eeb46c8232f019a/vm) 全量实现。starvejit/feature/index 只添加说明、复测工具和结果。
+目录中的 32 个功能分支的唯一父提交都是官方 [LuaJIT 2.1 b82d612f](https://github.com/LuaJIT/LuaJIT/commit/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180)。starvejit/feature/upstream 保存该基线，starvejit/feature/full 保存原仓库 [88885cf9 的 vm/](https://github.com/f1sherb0y/StarveJIT/tree/88885cf9eed7fe84195a353a3eeb46c8232f019a/vm) 全量实现。starvejit/feature/index 只添加说明、复测工具和结果。
 
 ## 使用
 
@@ -49,7 +49,7 @@ python3 verify-features.py vararg tailcall msvcr90 closures
 - eviction 决定何时淘汰冷 Trace，mcode 负责机器码空间分配和回收。二者各有独立的触发条件和测试。
 - slab 管理小对象，warm-alloc 缓存内置分配器的空闲段。gengc 改变垃圾收集策略。
 - shapes 缓存表字段位置，pic 处理多态调用。MJIT 的字段缓存属于 Tier 1 内部路径。
-- 字节码、GC 和 IR 校验分别运行于不同阶段，可以单独启用。lexer 和 reader 分别改变转义规则与输入回调行为。
+- 字节码、GC 和 IR 校验分别运行于不同阶段，可以单独启用。
 
 ## 功能目录
 
@@ -84,14 +84,13 @@ python3 verify-features.py vararg tailcall msvcr90 closures
 | `starvejit/feature/random` | Lua 5.1 随机序列 | a653afdea2 | 使用 C 库 srand 和 rand，状态跨 Lua 状态共享。专项用例的首个值针对 glibc。 |
 | `starvejit/feature/minmax` | 最小值与最大值语义 | 7490221e60 | x64 解释器、JIT、常量折叠统一处理 NaN 和带符号零。 |
 | `starvejit/feature/msvcr90` | 浮点解析与超大指数 | ab80580995 | 十进制使用纯 C MSVCR90 舍入。扫描器对超大指数处理溢出、下溢、符号零及非法尾缀，已饱和结果跳过二次舍入。仅需要指数修复时可用 XCFLAGS=-DSJ_NO_MSVCR90。 |
-| `starvejit/feature/lexer` | 未知转义兼容 | c17bb6c840 | Lua 5.1 模式下未知非数字转义保留转义字符本身。 |
 | `starvejit/feature/reader` | 空读取器回调兼容 | cbf8a5f365 | 首次读取为空时再次调用 reader，匹配 Lua 5.1 的前瞻行为。 |
 | `starvejit/feature/format` | 字符串格式化兼容 | e7b6523324 | 字符串格式参数遵守 Lua 5.1 类型检查，不隐式调用任意对象的 __tostring。 |
 | `starvejit/feature/stdlib51` | 标准库旧接口 | ec76907ea7 | 恢复 math.mod、string.gfind 及废弃的 table.setn 报错行为。保留上游其他扩展。 |
 
 ## 验证范围
 
-Linux x86-64、GCC、静态构建。33 个分支通过各自的功能用例。见 feature-tests.log。性能类测试覆盖执行结果与压力场景，未测量加速比。仅使用受信任的测试输入。没有验证 Windows、ARM、其他构建模式或跨分支组合。
+Linux x86-64、GCC、静态构建。v4 发布时的 33 个分支通过各自的功能用例。历史测试记录保留已移除的 lexer。见 feature-tests.log。性能类测试覆盖执行结果与压力场景，未测量加速比。仅使用受信任的测试输入。没有验证 Windows、ARM、其他构建模式或跨分支组合。
 
 另外从 StarveJIT 88885cf9 的 tests/upstream/luajit 目录对每个虚拟机运行 `路径/luajit test.lua -ffi`。未套用 StarveJIT 的跳过清单。原始测试结果见 regression.tsv，编号仅在对应测试清单内有效。
 
