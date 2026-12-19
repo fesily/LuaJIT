@@ -305,6 +305,7 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
     break;
 #endif
   case LUAJIT_MODE_WRAPCFUNC:
+    if (L2GG(L)->nleaf && (mode & LUAJIT_MODE_ON)) return 0;
     if ((mode & LUAJIT_MODE_ON)) {
       if (idx != 0) {
 	cTValue *tv = idx > 0 ? L->base + (idx-1) : L->top + idx;

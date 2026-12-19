@@ -755,3 +755,5 @@ $(LUAJIT_T): $(TARGET_O) $(LUAJIT_O) $(TARGET_DEP)
 	$(E) "OK        Successfully built LuaJIT"
 
 ##############################################################################
+
+lj_api.o lj_api_dyn.o lj_ffrecord.o lj_ffrecord_dyn.o: luajit.h

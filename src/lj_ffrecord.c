@@ -1640,6 +1640,45 @@ static void LJ_FASTCALL recff_debug_getmetatable(jit_State *J, RecordFFData *rd)
 
 #include "lj_recdef.h"
 
+#include "luajit.h"
+#if LJ_HASFFI && LJ_TARGET_X64
+/* rec_call_setup already guards the identity of ordinary C closures. */
+static int sj_record_direct_ccall(jit_State *J)
+{
+  GG_State *gg = J2GG(J);
+  uint32_t n, i;
+  TRef args = TREF_NIL, fn;
+  if (!iscfunc(J->fn) || J->fn->c.nupvalues) return 0;
+  for (n = 0; n < gg->nleaf; n++)
+    if (gg->leaf[n].wrapper == J->fn->c.f) break;
+  if (n == gg->nleaf || J->maxslot != gg->leaf[n].nargs) return 0;
+  for (i = 0; i < gg->leaf[n].count; i++) {
+    TRef tr = J->base[gg->leaf[n].pos[i]];
+    switch (gg->leaf[n].kind[i]) {
+    case SJ_DARG_NUM:
+      if (!tref_isnumber(tr)) return 0;
+      tr = lj_ir_tonum(J, tr);
+      break;
+    case SJ_DARG_INT32:
+      if (!tref_isnumber(tr)) return 0;
+      if (!tref_isint(tr)) tr = emitir(IRTGI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_CHECK);
+      break;
+    case SJ_DARG_STRICT_BOOL:
+      if (!tref_isbool(tr)) return 0;
+      /* fallthrough */
+    default:
+      tr = lj_ir_kint(J, !tref_isfalse(tr) && !tref_isnil(tr));
+      break;
+    }
+    args = i ? emitir(IRT(IR_CARG, IRT_NIL), args, tr) : tr;
+  }
+  fn = lj_ir_kint64(J, u64ptr(gg->leaf[n].native));
+  J->base[0] = emitir(IRT(IR_CALLXS, IRT_NUM), args, fn);
+  J->needsnap = 1;
+  return 1;
+}
+#endif
+
 static uint32_t recdef_lookup(GCfunc *fn)
 {
   if (fn->c.ffid < sizeof(recff_idmap)/sizeof(recff_idmap[0]))
@@ -1657,7 +1696,10 @@ void lj_ffrecord_func(jit_State *J)
   rd.nres = 1;  /* Default is one result. */
   rd.argv = J->L->base;
   J->base[J->maxslot] = 0;  /* Mark end of arguments. */
-  (recff_func[m >> 8])(J, &rd);  /* Call recff_* handler. */
+#if LJ_HASFFI && LJ_TARGET_X64
+  if (!sj_record_direct_ccall(J))
+#endif
+    (recff_func[m >> 8])(J, &rd);  /* Call recff_* handler. */
   if (rd.nres >= 0) {
     if (J->postproc == LJ_POST_NONE) J->postproc = LJ_POST_FFRETRY;
     lj_record_ret(J, 0, rd.nres);

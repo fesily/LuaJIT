@@ -1301,3 +1301,42 @@ LUA_API void lua_setallocf(lua_State *L, lua_Alloc f, void *ud)
   g->allocf = f;
 }
 
+
+#include "lj_dispatch.h"
+#include "luajit.h"
+
+/* Registrations are immutable until lua_close: compiled code embeds native. */
+LUA_API int starvejit_register_direct_cfunc(lua_State *L, const SJDirectCFuncDesc *d)
+{
+#if LJ_HASJIT && LJ_HASFFI && LJ_TARGET_X64
+  GG_State *gg;
+  uint32_t n, i, next = 0;
+  if (!L || !d || !d->lua_cfunc || !d->native_fn || d->match_uv0_lud ||
+      d->nlua_args > 8 || d->nnative_args > 10 || d->min_lua_args ||
+      d->ret_kind != SJ_DRET_NUM || !(d->flags & SJ_DCALL_PURE_READ))
+    return -1;
+  gg = L2GG(L);
+  n = gg->nleaf;
+  if (bc_op(G(L)->bc_cfunc_ext) != BC_FUNCC) return -1;
+  if (n >= 64) return -1;
+  for (i = 0; i < n; i++)
+    if (gg->leaf[i].wrapper == d->lua_cfunc) return -1;
+  for (i = 0; i < d->nnative_args; i++) {
+    unsigned pos = d->arg_lua_pos[i] ? d->arg_lua_pos[i]-1u : next++;
+    unsigned k = d->arg_kinds[i];
+    if (pos >= d->nlua_args || (k != SJ_DARG_NUM && k != SJ_DARG_INT32 &&
+        k != SJ_DARG_BOOL && k != SJ_DARG_STRICT_BOOL)) return -1;
+    gg->leaf[n].kind[i] = (uint8_t)k;
+    gg->leaf[n].pos[i] = (uint8_t)pos;
+  }
+  gg->leaf[n].wrapper = d->lua_cfunc;
+  gg->leaf[n].native = d->native_fn;
+  gg->leaf[n].nargs = d->nlua_args;
+  gg->leaf[n].count = d->nnative_args;
+  gg->nleaf++;
+  return 0;
+#else
+  (void)L; (void)d;
+  return -1;
+#endif
+}

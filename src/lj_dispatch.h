@@ -107,6 +107,12 @@ typedef struct GG_State {
 #endif
   ASMFunction dispatch[GG_LEN_DISP];	/* Instruction dispatch tables. */
   BCIns bcff[GG_NUM_ASMFF];		/* Bytecode for ASM fast functions. */
+  struct {
+    lua_CFunction wrapper;
+    void *native;
+    uint8_t nargs, count, kind[10], pos[10];
+  } leaf[64];
+  uint32_t nleaf;
 } GG_State;
 
 #define GG_OFS(field)	((int)offsetof(GG_State, field))
