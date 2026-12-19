@@ -271,6 +271,19 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
 #define STRID_RESEED_INTERVAL	0
 #endif
 
+#ifdef STARVEJIT
+/* Exact PUC-Rio Lua 5.1 string hash for deterministic table iteration order. */
+static StrID sj_lua51_strhash(const char *str, MSize len)
+{
+  uint32_t h = len;
+  MSize step = (len >> 5) + 1;
+  MSize l1;
+  for (l1 = len; l1 >= step; l1 -= step)
+    h = h ^ ((h << 5) + (h >> 2) + (uint8_t)str[l1 - 1]);
+  return (StrID)h;
+}
+#endif
+
 /* Allocate a new string and add to string interning table. */
 static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
 			   StrHash hash, int hashalg)
@@ -282,7 +295,9 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   s->gct = ~LJ_TSTR;
   s->len = len;
   s->hash = hash;
-#ifndef STRID_RESEED_INTERVAL
+#ifdef STARVEJIT
+  s->sid = sj_lua51_strhash(str, len);
+#elif !defined(STRID_RESEED_INTERVAL)
   s->sid = g->str.id++;
 #elif STRID_RESEED_INTERVAL
   if (!g->str.idreseed--) {

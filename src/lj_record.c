@@ -1458,6 +1458,24 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     if ((MSize)k < LJ_MAX_ASIZE) {  /* Potential array key? */
       TRef ikey = lj_opt_narrow_index(J, key);
       TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+#ifdef STARVEJIT
+      if (k > 0 && (MSize)k < t->asize) {  /* Currently an array key (1-based)? */
+	TRef arrayref;
+	emitir(IRTGI(IR_GT), ikey, lj_ir_kint(J, 0));
+	rec_idx_abc(J, asizeref, ikey, t->asize);
+	arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+	return emitir(IRT(IR_AREF, IRT_PGC), arrayref, ikey);
+      } else {  /* Currently not in array (may be an array extension or key 0)? */
+	if (k == 0) {
+	  emitir(IRTGI(IR_EQ), ikey, lj_ir_kint(J, 0));
+	  if (tref_isk(key))
+	    key = lj_ir_knum_zero(J);  /* Canonicalize 0 or +-0.0 to +0.0. */
+	} else {
+	  emitir(IRTGI(IR_ULE), asizeref, ikey);  /* Inv. bounds check. */
+	}
+	/* And continue with the hash lookup. */
+      }
+#else
       if ((MSize)k < t->asize) {  /* Currently an array key? */
 	TRef arrayref;
 	rec_idx_abc(J, asizeref, ikey, t->asize);
@@ -1469,6 +1487,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 	  key = lj_ir_knum_zero(J);  /* Canonicalize 0 or +-0.0 to +0.0. */
 	/* And continue with the hash lookup. */
       }
+#endif
     } else if (!tref_isk(key)) {
       /* We can rule out const numbers which failed the integerness test
       ** above. But all other numbers are potential array keys.

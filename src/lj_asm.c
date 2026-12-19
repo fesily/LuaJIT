@@ -1117,8 +1117,13 @@ static uint32_t ir_khash(ASMState *as, IRIns *ir)
   if (irt_isstr(ir->t)) {
     return ir_kstr(ir)->sid;
   } else if (irt_isnum(ir->t)) {
+#ifdef STARVEJIT
+    if (ir_knum(ir)->n == 0.0) return 0;
+    return ir_knum(ir)->u32.lo + ir_knum(ir)->u32.hi;
+#else
     lo = ir_knum(ir)->u32.lo;
     hi = ir_knum(ir)->u32.hi << 1;
+#endif
   } else if (irt_ispri(ir->t)) {
     lj_assertA(!irt_isnil(ir->t), "hash of nil key");
     return irt_type(ir->t)-IRT_FALSE;

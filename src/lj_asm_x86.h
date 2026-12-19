@@ -1162,20 +1162,44 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   RegSet allow = RSET_GPR;
   int destused = ra_used(ir);
   Reg dest = ra_dest(as, ir, allow);
-  Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
-  Reg key = RID_NONE, tmp = RID_NONE;
   IRIns *irkey = IR(ir->op2);
   int isk = irref_isk(ir->op2);
   IRType1 kt = irkey->t;
+#ifdef STARVEJIT
+  int sj_numhash = irt_isnum(kt) && (!isk || ir_knum(irkey)->n != 0.0);
+  RegSet taballow = sj_numhash
+    ? (rset_exclude(allow, dest) & ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX)))
+    : rset_exclude(allow, dest);
+  Reg tab = ra_alloc1(as, ir->op1, taballow);
+  rset_clear(allow, dest);
+#else
+  Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
+#endif
+  Reg key = RID_NONE, tmp = RID_NONE;
   uint32_t khash;
   MCLabel l_end, l_loop, l_next;
 
   if (!isk) {
     rset_clear(allow, tab);
     key = ra_alloc1(as, ir->op2, irt_isnum(kt) ? RSET_FPR : allow);
-    if (LJ_GC64 || !irt_isstr(kt))
+    if (LJ_GC64 || !irt_isstr(kt)) {
+#ifdef STARVEJIT
+      RegSet tmpallow = sj_numhash
+        ? (rset_exclude(allow, key) & ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX)))
+        : rset_exclude(allow, key);
+      tmp = ra_scratch(as, tmpallow);
+#else
       tmp = ra_scratch(as, rset_exclude(allow, key));
+#endif
+    }
   }
+#ifdef STARVEJIT
+  else if (sj_numhash) {
+    RegSet tmpallow = rset_exclude(allow, tab) &
+                      ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX));
+    tmp = ra_scratch(as, tmpallow);
+  }
+#endif
 
   /* Key not found in chain: jump to exit (if merged) or load niltv. */
   l_end = emit_label(as);
@@ -1264,6 +1288,34 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 
   /* Load main position relative to tab->node into dest. */
   khash = isk ? ir_khash(as, irkey) : 1;
+#ifdef STARVEJIT
+  if (sj_numhash) {
+    MCLabel l_zero;
+    if (dest != RID_EAX) ra_scratch(as, RID2RSET(RID_EAX));
+    if (dest != RID_EDX) ra_scratch(as, RID2RSET(RID_EDX));
+    emit_rmro(as, XO_ARITH(XOg_ADD), dest|REX_GC64, tab, offsetof(GCtab, node));
+    emit_shifti(as, XOg_SHL, dest, 3);
+    emit_rmrxo(as, XO_LEA, dest, dest, dest, XM_SCALE2, 0);
+    if (dest != RID_EDX)
+      emit_rr(as, XO_MOV, dest, RID_EDX);
+    l_zero = emit_label(as);
+    emit_rr(as, XO_GROUP3, XOg_DIV, tmp);
+    emit_rr(as, XO_ARITH(XOg_XOR), RID_EDX, RID_EDX);
+    emit_gri(as, XG_ARITHi(XOg_OR), tmp, 1);
+    emit_rmro(as, XO_MOV, tmp, tab, offsetof(GCtab, hmask));
+    if (isk) {
+      emit_loadi(as, RID_EAX, (int32_t)khash);
+    } else {
+      emit_rr(as, XO_ARITH(XOg_ADD), RID_EAX, RID_EDX);
+      emit_shifti(as, XOg_SHR|REX_64, RID_EDX, 32);
+      emit_rr(as, XO_MOV, RID_EDX|REX_64, RID_EAX|REX_64);
+      emit_sjcc(as, CC_Z, l_zero);
+      emit_shifti(as, XOg_SHL|REX_64, RID_EDX, 1);
+      emit_rr(as, XO_MOV, RID_EDX|REX_64, RID_EAX|REX_64);
+      emit_rr(as, XO_MOVDto, key|REX_64, RID_EAX);
+    }
+  } else
+#endif
   if (khash == 0) {
     emit_rmro(as, XO_MOV, dest|REX_GC64, tab, offsetof(GCtab, node));
   } else {
