@@ -28,6 +28,7 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
+#include "sj_gc_verify.h"
 
 #define GCSTEPSIZE	1024u
 #define GCSWEEPMAX	40
@@ -647,6 +648,7 @@ static void atomic(global_State *g, lua_State *L)
 
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
+  sj_gc_verify_graph(g, SJ_GCV_POST_ATOMIC);
 
   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
 
