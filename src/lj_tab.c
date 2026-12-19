@@ -13,6 +13,200 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#include "lj_dispatch.h"
+#include "lj_meta.h"
+static LJ_AINLINE int sj_str_is_fast_mm(global_State *g, const GCstr *s)
+{
+  uint32_t mm;
+  for (mm = 0; mm <= MM_FAST; mm++) {
+    if (mmname_str(g, mm) == s)
+      return 1;
+  }
+  return 0;
+}
+
+static SJShape *sj_shape_alloc_node(global_State *g, uint16_t parent_id,
+                                    uint8_t nkeys, GCstr *const *keys,
+                                    uint32_t bloom, uint8_t flags)
+{
+  GG_State *GG = G2GG(g);
+  SJShape *sh;
+  uint16_t id;
+  if (GG->sj_shape_count + 1u >= SJ_SHAPE_MAX_SHAPES)
+    return NULL;
+  if (GG->sj_shape_count + 1u >= GG->sj_shape_cap) {
+    uint32_t old_cap = GG->sj_shape_cap;
+    uint32_t new_cap = old_cap ? (old_cap << 1) : 64u;
+    SJShape **np;
+    if (new_cap > SJ_SHAPE_MAX_SHAPES) new_cap = SJ_SHAPE_MAX_SHAPES;
+    np = (SJShape **)g->allocf(g->allocd, GG->sj_shapes,
+                               (size_t)old_cap * sizeof(SJShape *),
+                               (size_t)new_cap * sizeof(SJShape *));
+    if (!np) return NULL;
+    memset(np + old_cap, 0, (size_t)(new_cap - old_cap) * sizeof(SJShape *));
+    GG->sj_shapes = np;
+    GG->sj_shape_cap = (uint16_t)new_cap;
+  }
+  sh = (SJShape *)g->allocf(g->allocd, NULL, 0, sizeof(SJShape));
+  if (!sh) return NULL;
+  memset(sh, 0, sizeof(SJShape));
+  setnilV(&sh->nilnode.val);
+  setnilV(&sh->nilnode.key);
+  setmref(sh->nilnode.next, NULL);
+  if (nkeys > 0) {
+    uint32_t hsz = 2u, i;
+    while (hsz < (uint32_t)nkeys * 2u) hsz <<= 1;
+    if (hsz > 128u) hsz = 128u;
+    sh->keys = (GCstr **)g->allocf(g->allocd, NULL, 0, (size_t)nkeys * sizeof(GCstr *));
+    sh->slot_hash = (uint8_t *)g->allocf(g->allocd, NULL, 0, hsz);
+    if (!sh->keys || !sh->slot_hash) {
+      if (sh->keys) g->allocf(g->allocd, sh->keys, (size_t)nkeys * sizeof(GCstr *), 0);
+      if (sh->slot_hash) g->allocf(g->allocd, sh->slot_hash, hsz, 0);
+      g->allocf(g->allocd, sh, sizeof(SJShape), 0);
+      return NULL;
+    }
+    memcpy(sh->keys, keys, (size_t)nkeys * sizeof(GCstr *));
+    for (i = 0; i < nkeys && i < 8u; i++)
+      sh->inline_keys[i] = keys[i];
+    memset(sh->slot_hash, 0, hsz);
+    sh->hash_mask = (uint8_t)(hsz - 1u);
+    for (i = 0; i < nkeys; i++) {
+      uint32_t idx = keys[i]->sid & sh->hash_mask;
+      while (sh->slot_hash[idx] != 0)
+        idx = (idx + 1u) & sh->hash_mask;
+      sh->slot_hash[idx] = (uint8_t)(i + 1u);
+    }
+  }
+  id = ++GG->sj_shape_count;
+  sh->id = id;
+  sh->parent_id = parent_id;
+  sh->nkeys = nkeys;
+  sh->str_bloom = bloom;
+  sh->flags = flags;
+  GG->sj_shapes[id] = sh;
+  return sh;
+}
+
+static SJShape *sj_shape_get_root(global_State *g)
+{
+  GG_State *GG = G2GG(g);
+  if (LJ_LIKELY(GG->sj_shape_count >= 1u && GG->sj_shapes[1] != NULL))
+    return GG->sj_shapes[1];
+  return sj_shape_alloc_node(g, 0, 0, NULL, 0, 0);
+}
+
+void sj_shape_freeall(global_State *g)
+{
+  GG_State *GG = G2GG(g);
+  uint32_t i;
+  if (!GG->sj_shapes) return;
+  for (i = 1u; i <= GG->sj_shape_count; i++) {
+    SJShape *sh = GG->sj_shapes[i];
+    if (!sh) continue;
+    if (sh->keys)
+      g->allocf(g->allocd, sh->keys, (size_t)sh->nkeys * sizeof(GCstr *), 0);
+    if (sh->slot_hash)
+      g->allocf(g->allocd, sh->slot_hash, (size_t)sh->hash_mask + 1u, 0);
+    if (sh->trans)
+      g->allocf(g->allocd, sh->trans, (size_t)sh->trans_cap * sizeof(SJShapeTrans), 0);
+    g->allocf(g->allocd, sh, sizeof(SJShape), 0);
+  }
+  g->allocf(g->allocd, GG->sj_shapes, (size_t)GG->sj_shape_cap * sizeof(SJShape *), 0);
+  GG->sj_shapes = NULL;
+  GG->sj_shape_count = 0;
+  GG->sj_shape_cap = 0;
+}
+
+int32_t sj_shape_find_slot(const SJShape *sh, const GCstr *key)
+{
+  uint32_t mask, idx;
+  uint8_t ent;
+  if (LJ_UNLIKELY(sh->nkeys == 0))
+    return -1;
+  mask = (uint32_t)sh->hash_mask;
+  idx = key->sid & mask;
+  while ((ent = sh->slot_hash[idx]) != 0) {
+    uint32_t slot = (uint32_t)ent - 1u;
+    if (LJ_LIKELY(sh->keys[slot] == key))
+      return (int32_t)slot;
+    idx = (idx + 1u) & mask;
+  }
+  return -1;
+}
+
+static LJ_AINLINE uint32_t sj_shape_max_trans(uint8_t nkeys)
+{
+  if (nkeys == 0) return 2048u;
+  if (nkeys == 1) return 512u;
+  if (nkeys == 2) return 128u;
+  return SJ_SHAPE_MAX_TRANS;
+}
+
+static SJShape *sj_shape_transition(global_State *g, SJShape *sh, GCstr *key)
+{
+  GG_State *GG = G2GG(g);
+  uint32_t max_tr;
+  if (LJ_UNLIKELY(sh->dict_only || sh->nkeys >= SJ_SHAPE_MAX_KEYS))
+    return NULL;
+  if (sh->trans_cap > 0) {
+    uint32_t mask = (uint32_t)sh->trans_cap - 1u;
+    uint32_t idx = key->sid & mask;
+    while (sh->trans[idx].key != NULL) {
+      if (sh->trans[idx].key == key)
+        return GG->sj_shapes[sh->trans[idx].next_id];
+      idx = (idx + 1u) & mask;
+    }
+  }
+  max_tr = sj_shape_max_trans(sh->nkeys);
+  if (sh->ntrans >= max_tr) {
+    sh->dict_only = 1u;
+    return NULL;
+  }
+  if ((uint32_t)(sh->ntrans + 1u) * 4u > (uint32_t)sh->trans_cap * 3u) {
+    uint32_t old_c = sh->trans_cap;
+    uint32_t new_c = old_c ? (old_c << 1) : 4u;
+    SJShapeTrans *nt = (SJShapeTrans *)g->allocf(g->allocd, NULL, 0,
+                                                 (size_t)new_c * sizeof(SJShapeTrans));
+    if (!nt) return NULL;
+    memset(nt, 0, (size_t)new_c * sizeof(SJShapeTrans));
+    if (old_c > 0) {
+      uint32_t i, nmask = new_c - 1u;
+      for (i = 0; i < old_c; i++) {
+        GCstr *ek = sh->trans[i].key;
+        if (ek != NULL) {
+          uint32_t idx = ek->sid & nmask;
+          while (nt[idx].key != NULL) idx = (idx + 1u) & nmask;
+          nt[idx] = sh->trans[i];
+        }
+      }
+      g->allocf(g->allocd, sh->trans, (size_t)old_c * sizeof(SJShapeTrans), 0);
+    }
+    sh->trans = nt;
+    sh->trans_cap = (uint16_t)new_c;
+  }
+  {
+    GCstr *kbuf[SJ_SHAPE_MAX_KEYS];
+    uint8_t nk = sh->nkeys;
+    uint32_t bloom = sh->str_bloom | (1u << (key->sid & 31u));
+    uint8_t flags = (uint8_t)((sh->flags & SJ_SHAPE_F_HAS_MM) |
+                              (sj_str_is_fast_mm(g, key) ? SJ_SHAPE_F_HAS_MM : 0u));
+    SJShape *next;
+    uint32_t mask, idx;
+    if (nk > 0) memcpy(kbuf, sh->keys, (size_t)nk * sizeof(GCstr *));
+    kbuf[nk] = key;
+    next = sj_shape_alloc_node(g, sh->id, (uint8_t)(nk + 1u), kbuf, bloom, flags);
+    if (!next) return NULL;
+    mask = (uint32_t)sh->trans_cap - 1u;
+    idx = key->sid & mask;
+    while (sh->trans[idx].key != NULL) idx = (idx + 1u) & mask;
+    sh->trans[idx].key = key;
+    sh->trans[idx].next_id = next->id;
+    sh->ntrans++;
+    return next;
+  }
+}
+
+
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -120,6 +314,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       t->asize = asize;
     }
   }
+  t->sj_shape = NULL;
   if (hbits)
     newhpart(L, t, hbits);
   return t;
@@ -204,6 +399,7 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 /* Clear a table. */
 void LJ_FASTCALL lj_tab_clear(GCtab *t)
 {
+  t->sj_shape = NULL;
   clearapart(t);
   if (t->hmask > 0) {
     Node *node = noderef(t->node);
@@ -233,6 +429,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   Node *oldnode = noderef(t->node);
   uint32_t oldasize = t->asize;
   uint32_t oldhmask = t->hmask;
+  t->sj_shape = NULL;
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
     uint32_t i;
@@ -390,10 +587,22 @@ cTValue * LJ_FASTCALL lj_tab_getinth(GCtab *t, int32_t key)
 
 cTValue *lj_tab_getstr(GCtab *t, const GCstr *key)
 {
-  Node *n = hashstr(t, key);
-  do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
+  SJShape *sh = t->sj_shape;
+  int32_t slot = sh ? sj_shape_find_slot(sh, key) : -1;
+  Node *n;
+  if (slot >= 0 && sh->slots[slot] <= t->hmask) {
+    n = &noderef(t->node)[sh->slots[slot]];
+    if (tvisstr(&n->key) && strV(&n->key) == key) {
+      sh->hits++;
       return &n->val;
+    }
+  }
+  n = hashstr(t, key);
+  do {
+    if (tvisstr(&n->key) && strV(&n->key) == key) {
+      if (slot >= 0) sh->slots[slot] = (uint32_t)(n - noderef(t->node));
+      return &n->val;
+    }
   } while ((n = nextnode(n)));
   return NULL;
 }
@@ -503,6 +712,21 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   n->key.u64 = key->u64;
   if (LJ_UNLIKELY(tvismzero(&n->key)))
     n->key.u64 = 0;
+  if (t->hmask > 127) t->sj_shape = NULL;
+  else if (tvisstr(key) && strV(key)->len <= 128) {
+    SJShape *sh = t->sj_shape ? t->sj_shape : sj_shape_get_root(G(L));
+    GCstr *k = strV(key);
+    if (sh && sj_shape_find_slot(sh, k) < 0) {
+      SJShape *next = sj_shape_transition(G(L), sh, k);
+      if (next) {
+        if (next->last_key == NULL)
+          memcpy(next->slots, sh->slots, sh->nkeys * sizeof(uint32_t));
+        next->last_key = k;
+        next->last_slot = next->slots[sh->nkeys] = (uint32_t)(n - noderef(t->node));
+        t->sj_shape = next;
+      }
+    }
+  }
   lj_gc_anybarriert(L, t);
   lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
   return &n->val;
@@ -524,11 +748,8 @@ TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 {
   TValue k;
-  Node *n = hashstr(t, key);
-  do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
+  TValue *v = (TValue *)lj_tab_getstr(t, key);
+  if (v) return v;
   setstrV(L, &k, key);
   return lj_tab_newkey(L, t, &k);
 }

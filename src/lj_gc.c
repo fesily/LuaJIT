@@ -93,6 +93,23 @@ static void gc_mark(global_State *g, GCobj *o)
 static void gc_mark_gcroot(global_State *g)
 {
   ptrdiff_t i;
+  {
+    GG_State *GG = G2GG(g);
+    if (GG->sj_shapes) {
+      uint32_t j, n = GG->sj_shape_count;
+      for (j = 1u; j <= n; j++) {
+        SJShape *sh = GG->sj_shapes[j];
+        uint32_t k;
+        if (!sh) continue;
+        for (k = 0; k < sh->nkeys; k++)
+          gc_mark_str(sh->keys[k]);
+        for (k = 0; k < sh->trans_cap; k++) {
+          if (sh->trans[k].key)
+            gc_mark_str(sh->trans[k].key);
+        }
+      }
+    }
+  }
   for (i = 0; i < GCROOT_MAX; i++)
     if (gcref(g->gcroot[i]) != NULL)
       gc_markobj(g, gcref(g->gcroot[i]));

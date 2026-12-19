@@ -86,6 +86,7 @@
 |.type TVALUE,		TValue
 |.type GCOBJ,		GCobj
 |.type STR,		GCstr
+|.type SHAPE, SJShape
 |.type TAB,		GCtab
 |.type LFUNC,		GCfuncL
 |.type CFUNC,		GCfuncC
@@ -3919,6 +3920,20 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov STR:RC, [KBASE+RC*8]
     |  checktab TAB:RB, ->vmeta_tgets
     |->BC_TGETS_Z:	// RB = GCtab *, RC = GCstr *
+    |  mov SHAPE:TMPR, TAB:RB->sj_shape
+    |  test TMPR, TMPR
+    |  jz >7
+    |  cmp SHAPE:TMPR->last_key, STR:RC
+    |  jne >7
+    |  mov TMPRd, SHAPE:TMPR->last_slot
+    |  cmp TMPRd, TAB:RB->hmask
+    |  ja >7
+    |  imul TMPRd, #NODE
+    |  add NODE:TMPR, TAB:RB->node
+    |  settp ITYPE, STR:RC, LJ_TSTR
+    |  cmp NODE:TMPR->key, ITYPE
+    |  je >8
+    |7:
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
     |  imul TMPRd, #NODE
@@ -3927,7 +3942,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |1:
     |  cmp NODE:TMPR->key, ITYPE
     |  jne >4
-    |  // Get node value.
+    |8:  // Get node value.
     |  mov ITYPE, NODE:TMPR->val
     |  cmp ITYPE, LJ_TNIL
     |  je >5				// Key found, but nil value?

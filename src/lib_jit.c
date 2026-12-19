@@ -407,6 +407,15 @@ LJLIB_CF(jit_util_traceexitstub)
 }
 
 /* local addr = jit.util.ircalladdr(idx) */
+LJLIB_CF(jit_util_shapeinfo)
+{
+  SJShape *sh = lj_lib_checktab(L, 1)->sj_shape;
+  lua_pushinteger(L, sh ? sh->id : 0);
+  lua_pushinteger(L, sh ? sh->nkeys : 0);
+  lua_pushinteger(L, sh ? sh->hits : 0);
+  return 3;
+}
+
 LJLIB_CF(jit_util_ircalladdr)
 {
   uint32_t idx = (uint32_t)lj_lib_checkint(L, 1);

@@ -496,6 +496,38 @@ typedef struct Node {
 
 LJ_STATIC_ASSERT(offsetof(Node, val) == 0);
 
+#define SJ_SHAPE_MAX_KEYS	56u
+#define SJ_SHAPE_NCAPCLS	11u
+#define SJ_SHAPE_MAX_TRANS	32u
+#define SJ_SHAPE_MAX_SHAPES	32767u
+#define SJ_SHAPE_F_HAS_MM	0x01u
+#define SJ_SHAPE_F_OOP_MARKED	0x02u
+
+typedef struct SJShapeTrans {
+  GCstr *key;
+  uint16_t next_id;
+} SJShapeTrans;
+
+typedef struct SJShape {
+  Node nilnode;			/* MUST be at offset 0: {val=nil, key=nil, next=NULL}! */
+  GCstr *inline_keys[8];	/* Inline keys[0..7] (NULL if slot >= nkeys) for O(1) poly JIT guard! */
+  uint32_t str_bloom;		/* 32-bit bloom of keys[0..nkeys-1]. */
+  uint16_t id;			/* Shape ID (1 = empty root, 2..SJ_SHAPE_MAX_SHAPES-1). */
+  uint16_t parent_id;		/* Parent shape ID (0 for root). */
+  uint8_t nkeys;		/* Number of string keys in this shape (0..56). */
+  uint8_t hash_mask;		/* Power-of-2 minus 1 for slot_hash (0 when nkeys==0). */
+  uint8_t flags;		/* SJ_SHAPE_F_* bitmask. */
+  uint8_t dict_only;		/* 1 if ntrans saturated (callers unshape). */
+  uint16_t ntrans;		/* Outgoing transition count (open-addressed in trans[]). */
+  uint16_t trans_cap;		/* Power-of-2 capacity of trans[] (0, 4, 8, ...). */
+  GCstr **keys;			/* nkeys GCstr* (marked as GC roots in gc_mark_gcroot). */
+  uint8_t *slot_hash;		/* Open-addressed sid & hash_mask -> slot+1 (0=empty). */
+  SJShapeTrans *trans;		/* Outgoing key -> next_id transition table. */
+  uint32_t slots[SJ_SHAPE_MAX_KEYS];
+  GCstr *last_key;
+  uint32_t last_slot;
+  uint32_t hits;
+} SJShape;
 typedef struct GCtab {
   GCHeader;
   uint8_t nomm;		/* Negative cache for fast metamethods. */
@@ -509,6 +541,7 @@ typedef struct GCtab {
 #if LJ_GC64
   MRef freetop;		/* Top of free elements. */
 #endif
+  SJShape *sj_shape;
 } GCtab;
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
