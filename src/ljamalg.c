@@ -65,6 +65,7 @@
 #include "lj_opt_split.c"
 #include "lj_opt_sink.c"
 #include "lj_mcode.c"
+#include "lj_mjit.c"
 #include "lj_snap.c"
 #include "lj_record.c"
 #include "lj_crecord.c"

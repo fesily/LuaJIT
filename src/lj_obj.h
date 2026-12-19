@@ -393,6 +393,12 @@ typedef struct GCproto {
   MRef lineinfo;	/* Compressed map from bytecode ins. to source line. */
   MRef uvinfo;		/* Upvalue names. */
   MRef varinfo;		/* Names and compressed extents of local variables. */
+  void *sj_mjit_entry;	/* Tier-1 Method JIT entry point (NULL = not compiled). */
+  void *sj_mjit_meta;	/* Tier-1 Method JIT per-proto metadata & ICs. */
+  uint16_t sj_mjit_calls; /* Hot-call counter for Tier-1 compilation trigger. */
+  uint16_t sj_mjit_flags; /* Tier-1 flags (SJ_MJIT_F_*). */
+  uint16_t sj_mjit_t2_cnt; /* Tier-1 call countdown to Tier-2 func promotion. */
+  uint16_t sj_mjit_t2_tries; /* Remaining Tier-2 promotion attempts. */
 } GCproto;
 
 /* Flags for prototype. */
@@ -662,6 +668,13 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+  uint8_t sj_mjit_enabled;        /* Tier-1 Method JIT enabled (STARVEJIT_MJIT). */
+  uint8_t sj_mjit_active;         /* 1 iff enabled && JIT_F_ON && no hooks/rec/prof. */
+  uint16_t sj_mjit_hotfunc;       /* Call count threshold for Tier-1 compilation. */
+  uint16_t sj_mjit_t2_hotfunc;    /* Tier-1 calls before Tier-2 func promotion (0=off). */
+  uint16_t sj_mjit_pad;
+  uint64_t sj_mjit_gc_epoch;      /* Bumped on lj_tab_free for UAF-proof IC mt cache. */
+  void *sj_mjit_state;            /* Opaque SJMjitState * (arenas, stats). */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

@@ -10,6 +10,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lj_mjit.h"
 #include "lj_gc.h"
 #include "lj_func.h"
 #include "lj_trace.h"
@@ -19,6 +20,7 @@
 
 void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt)
 {
+  lj_mjit_freeproto(g, pt);
   lj_mem_free(g, pt, pt->sizept);
 }
 
