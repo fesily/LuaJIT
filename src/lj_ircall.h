@@ -202,7 +202,7 @@ typedef struct CCallInfo {
   _(GCMARK,	lj_gc_ssb_flush,	1,  FS, NIL, 0) \
   _(GCMARK,	lj_gc_barrierback_arena, 2, FS, NIL, 0) \
   _(ANY,	lj_mem_newgco,		2,  FA, PGC, CCI_L|CCI_T) \
-  _(ANY,	lj_prng_u64d,		1,  FS, NUM, CCI_CASTU64) \
+  _(ANY,	lj_prng_u64d,		2,  FS, NUM, CCI_CASTU64) \
   _(ANY,	lj_vm_modi,		2,  FN, INT, 0) \
   _(ANY,	log10,			1,   N, NUM, XA_FP) \
   _(ANY,	exp,			1,   N, NUM, XA_FP) \

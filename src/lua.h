@@ -303,6 +303,22 @@ LUA_API int   (lua_next) (lua_State *L, int idx);
 
 LUA_API void  (lua_concat) (lua_State *L, int n);
 
+/* Host random source for math.random and math.randomseed only.
+** next returns a full-width unsigned 32-bit value, scaled by 2^-32.
+** seed receives the truncated seed modulo 2^32. Neither callback may
+** reenter Lua, yield or throw. The VM copies the descriptor, but the
+** host owns ud and callbacks until replacement, removal or lua_close.
+** All coroutines share the setting. Pass NULL to resume the built-in
+** stream. Returns 1 on success, 0 for missing callbacks (no change).
+*/
+typedef struct lua_PRNG {
+  void *ud;
+  void (*seed)(void *ud, unsigned int seed);
+  unsigned int (*next)(void *ud);
+} lua_PRNG;
+
+LUA_API int (lua_setprng) (lua_State *L, const lua_PRNG *prng);
+
 LUA_API lua_Alloc (lua_getallocf) (lua_State *L, void **ud);
 LUA_API void lua_setallocf (lua_State *L, lua_Alloc f, void *ud);
 
