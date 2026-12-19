@@ -31,6 +31,7 @@
 #include "lj_vmevent.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#include "sj_ir_verify.h"
 
 /* -- Error handling ------------------------------------------------------ */
 
@@ -741,6 +742,7 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
       lj_opt_split(J);
       lj_opt_sink(J);
       if (!J->loopref) J->cur.snap[J->cur.nsnap-1].count = SNAPCOUNT_DONE;
+      sj_ir_verify_trace(J);
       J->state = LJ_TRACE_ASM;
       break;
 
