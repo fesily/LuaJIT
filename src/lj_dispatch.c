@@ -111,7 +111,12 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   uint8_t oldmode = g->dispatchmode;
   uint8_t mode = 0;
 #if LJ_HASJIT
+#ifdef STARVEJIT
+  mode |= ((G2J(g)->flags & JIT_F_ON) && !(g->hookmask & HOOK_EVENTMASK))
+            ? DISPMODE_JIT : 0;
+#else
   mode |= (G2J(g)->flags & JIT_F_ON) ? DISPMODE_JIT : 0;
+#endif
   mode |= G2J(g)->state != LJ_TRACE_IDLE ?
 	    (DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL) : 0;
 #endif

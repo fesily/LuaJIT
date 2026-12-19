@@ -148,7 +148,16 @@ LJLIB_CF(getfenv)		LJLIB_REC(.)
     int level = lj_lib_optint(L, 1, 1);
     if (level < 0)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
+#ifdef STARVEJIT
+    {
+      int size, is_tail = 0;
+      o = lj_debug_frame_ex(L, level, &size, &is_tail);
+      if (is_tail)
+        luaL_error(L, "no function environment for tail call at level %d", level);
+    }
+#else
     o = lj_debug_frame(L, level, &level);
+#endif
     if (o == NULL)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
     if (LJ_FR2) o--;
@@ -172,7 +181,16 @@ LJLIB_CF(setfenv)
     }
     if (level < 0)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
+#ifdef STARVEJIT
+    {
+      int size, is_tail = 0;
+      o = lj_debug_frame_ex(L, level, &size, &is_tail);
+      if (is_tail)
+        luaL_error(L, "no function environment for tail call at level %d", level);
+    }
+#else
     o = lj_debug_frame(L, level, &level);
+#endif
     if (o == NULL)
       lj_err_arg(L, 1, LJ_ERR_INVLVL);
     if (LJ_FR2) o--;

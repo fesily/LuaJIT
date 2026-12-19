@@ -226,6 +226,12 @@ static void close_state(lua_State *L)
   lj_str_freetab(g);
   lj_buf_free(g, &g->tmpbuf);
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
+#ifdef STARVEJIT
+  if (L->sj_tc) {
+    lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
+    L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
+  }
+#endif
 #if LJ_64
   if (mref(g->gc.lightudseg, uint32_t)) {
     MSize segnum = g->gc.lightudnum ? (2 << lj_fls(g->gc.lightudnum)) : 2;
@@ -368,6 +374,11 @@ lua_State *lj_state_new(lua_State *L)
   L1->stacksize = 0;
   setmref(L1->stack, NULL);
   L1->cframe = NULL;
+#ifdef STARVEJIT
+  L1->sj_tc = NULL;
+  L1->sj_tc_len = 0;
+  L1->sj_tc_cap = 0;
+#endif
   /* NOBARRIER: The lua_State is new (marked white). */
   setgcrefnull(L1->openupval);
   setmrefr(L1->glref, L->glref);
@@ -392,6 +403,12 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
     lj_assertG(gcref(L->openupval) == NULL, "stale open upvalues");
   }
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
+#ifdef STARVEJIT
+  if (L->sj_tc) {
+    lj_mem_freevec(g, L->sj_tc, L->sj_tc_cap, SJTailCall);
+    L->sj_tc = NULL; L->sj_tc_len = L->sj_tc_cap = 0;
+  }
+#endif
   lj_mem_freet(g, L);
 }
 
