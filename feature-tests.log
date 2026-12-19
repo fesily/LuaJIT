@@ -1,0 +1,39 @@
+PASS mjit
+CONFORMANCE_POLYMORPHIC_PIC_OK
+PASS pic
+CONFORMANCE_TRACE_EVICTION_OK
+PASS eviction
+PASS vararg-trace
+PASS band-fold
+PASS string-case
+PASS table-remove
+PASS patterns
+CONFORMANCE_GC_GENERATIONAL_OK
+PASS gengc
+PASS slab
+PASS warm-alloc
+PASS profiler
+[SJ-BC-VERIFY] protos=12 insns=149 jumps=30 loops=7 failures=0
+PASS bc-verifier
+[SJ-GC-VERIFY] checks=3 objs=8223 edges=17271 traces=8 failures=0
+PASS gc-verifier
+[SJ-IR-VERIFY] traces=2 stores=3 sinks=0 snaps=11 failures=0
+PASS ir-verifier
+PASS luac51
+PASS constants
+PASS wide-jumps
+PASS upvalues
+PASS bytecode-policy
+PASS namespace
+PASS vararg
+PASS iteration
+PASS tailcall
+PASS debug-hooks
+PASS random
+PASS minmax
+PASS msvcr90
+PASS exponent
+PASS lexer
+PASS reader
+PASS format
+PASS stdlib51
