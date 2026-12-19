@@ -111,7 +111,12 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   uint8_t oldmode = g->dispatchmode;
   uint8_t mode = 0;
 #if LJ_HASJIT
+#ifdef SJ_DEBUG_HOOKS
+  mode |= ((G2J(g)->flags & JIT_F_ON) && !(g->hookmask & HOOK_EVENTMASK))
+            ? DISPMODE_JIT : 0;
+#else
   mode |= (G2J(g)->flags & JIT_F_ON) ? DISPMODE_JIT : 0;
+#endif
   mode |= G2J(g)->state != LJ_TRACE_IDLE ?
 	    (DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL) : 0;
 #endif
@@ -337,12 +342,20 @@ LUA_API void LUAJIT_VERSION_SYM(void)
 LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
 {
   global_State *g = G(L);
+#if LJ_HASJIT
+  uint8_t oldmask = g->hookmask;
+#endif
   mask &= HOOK_EVENTMASK;
   if (func == NULL || mask == 0) { mask = 0; func = NULL; }  /* Consistency. */
   g->hookf = func;
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
+#if LJ_HASJIT
+  if ((mask & ~oldmask) != 0 &&
+      !(oldmask & (HOOK_GC|HOOK_VMEVENT)) && G2J(g)->sizetrace > 0)
+    lj_trace_flushall(L);
+#endif
   lj_dispatch_update(g, 0);
   return 1;
 }
@@ -417,7 +430,14 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   const BCIns *oldpc = cframe_pc(cf);
   global_State *g = G(L);
   BCReg slots;
-  setcframe_pc(cf, pc);
+#ifdef SJ_DEBUG_HOOKS
+  if (pt->firstline != ~(BCLine)0
+#if LJ_HASJIT
+      || G2J(g)->state != LJ_TRACE_IDLE
+#endif
+  )
+#endif
+    setcframe_pc(cf, pc);
   slots = cur_topslot(pt, pc, cframe_multres_n(cf));
   L->top = L->base + slots;  /* Fix top. */
 #if LJ_HASJIT
@@ -435,11 +455,22 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   }
 #endif
   if ((g->hookmask & LUA_MASKCOUNT) && g->hookcount == 0) {
-    g->hookcount = g->hookcstart;
-    callhook(L, LUA_HOOKCOUNT, -1);
-    L->top = L->base + slots;  /* Fix top again. */
+#ifdef SJ_DEBUG_HOOKS
+    if (pt->firstline == ~(BCLine)0) {
+      g->hookcount = 1;  /* Defer count hook past bytecode builtin. */
+    } else
+#endif
+    {
+      g->hookcount = g->hookcstart;
+      callhook(L, LUA_HOOKCOUNT, -1);
+      L->top = L->base + slots;  /* Fix top again. */
+    }
   }
-  if ((g->hookmask & LUA_MASKLINE)) {
+  if ((g->hookmask & LUA_MASKLINE)
+#ifdef SJ_DEBUG_HOOKS
+      && pt->firstline != ~(BCLine)0
+#endif
+  ) {
     BCPos npc = proto_bcpos(pt, pc) - 1;
     BCPos opc = proto_bcpos(pt, oldpc) - 1;
     BCLine line = lj_debug_line(pt, npc);
@@ -450,6 +481,18 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
   }
   if ((g->hookmask & LUA_MASKRET) && bc_isret(bc_op(pc[-1])))
     callhook(L, LUA_HOOKRET, -1);
+#ifdef SJ_DEBUG_HOOKS
+  if (pt->firstline == ~(BCLine)0 && bc_isret(bc_op(pc[-1]))) {
+    /* Restore nearest enclosing Lua caller PC so line hooks don't fire a
+    ** duplicate line event after returning from an LJLIB_LUA builtin. */
+    cTValue *p = L->base - 1;
+    cTValue *bot = tvref(L->stack) + LJ_FR2;
+    while (p > bot && !frame_islua(p) && frame_ispcall(p))
+      p = frame_prevd(p);
+    if (p > bot && frame_islua(p))
+      setcframe_pc(cf, frame_pc(p));
+  }
+#endif
   ERRNO_RESTORE
 }
 
@@ -506,6 +549,11 @@ ASMFunction LJ_FASTCALL lj_dispatch_call(lua_State *L, const BCIns *pc)
 #endif
   if ((g->hookmask & LUA_MASKCALL)) {
     int i;
+#ifdef SJ_DEBUG_HOOKS
+    /* C-function call hook parity: don't pad unpassed optional params on
+    ** LJLIB_LUA builtins (e.g. table.remove(t)). */
+    if (isluafunc(fn) && funcproto(fn)->firstline == ~(BCLine)0) missing = 0;
+#endif
     for (i = 0; i < missing; i++)  /* Add missing parameters. */
       setnilV(L->top++);
     callhook(L, LUA_HOOKCALL, -1);
@@ -518,10 +566,23 @@ out:
 #endif
   op = bc_op(pc[-1]);  /* Get FUNC* op. */
 #if LJ_HASJIT
-  /* Use the non-hotcounting variants if JIT is off or while recording. */
+  /* Use the non-hotcounting variants if JIT is off, while recording, or while
+  ** any debug hook is active (prevents hotcall under LUA_MASKCALL from
+  ** decrementing hotcount and compiling/entering BC_JFUNCF mid-hook). */
+#ifdef SJ_DEBUG_HOOKS
+  if (!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE ||
+      (g->hookmask & HOOK_EVENTMASK)) {
+    if (op == BC_FUNCF || op == BC_FUNCV)
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+    else if ((g->hookmask & HOOK_EVENTMASK) &&
+             (op == BC_JFUNCF || op == BC_JFUNCV))
+      op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_JFUNCF);
+  }
+#else
   if ((!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE) &&
       (op == BC_FUNCF || op == BC_FUNCV))
     op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
+#endif
 #endif
   ERRNO_RESTORE
   return makeasmfunc(lj_bc_ofs[op]);  /* Return static dispatch target. */
