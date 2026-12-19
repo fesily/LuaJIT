@@ -115,16 +115,18 @@ LJ_FUNCA TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key);
 LJ_FUNC TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key);
 LJ_FUNC TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key);
 
-#if LUA_COMPAT_TABLE_ITERATION
+#if LJ_ARRAY_CAPACITY
+#define inarray(t, key) ((MSize)(key)-1u < (t)->asize)
+#elif LUA_COMPAT_TABLE_ITERATION
 #define inarray(t, key)		((MSize)(key) > 0u && (MSize)(key) < (MSize)(t)->asize)
 #else
 #define inarray(t, key)		((MSize)(key) < (MSize)(t)->asize)
 #endif
 #define arrayslot(t, i)		(&tvref((t)->array)[(i)])
 #define lj_tab_getint(t, key) \
-  (inarray((t), (key)) ? arrayslot((t), (key)) : lj_tab_getinth((t), (key)))
+  (inarray((t), (key)) ? tab_keyslot((t), (key)) : lj_tab_getinth((t), (key)))
 #define lj_tab_setint(L, t, key) \
-  (inarray((t), (key)) ? arrayslot((t), (key)) : lj_tab_setinth(L, (t), (key)))
+  (inarray((t), (key)) ? tab_keyslot((t), (key)) : lj_tab_setinth(L, (t), (key)))
 
 LJ_FUNC uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key);
 LJ_FUNCA int lj_tab_next(GCtab *t, cTValue *key, TValue *o);

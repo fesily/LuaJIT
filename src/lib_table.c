@@ -61,9 +61,9 @@ LJLIB_CF(table_maxn)
   Node *node;
   lua_Number m = 0;
   ptrdiff_t i;
-  for (i = (ptrdiff_t)t->asize - 1; i >= 0; i--)
+  for (i = (ptrdiff_t)tab_slots(t) - 1; i >= 0; i--)
     if (!tvisnil(&array[i])) {
-      m = (lua_Number)(int32_t)i;
+      m = (lua_Number)((int32_t)i+TAB_SHIFT);
       break;
     }
   node = noderef(t->node);
@@ -276,7 +276,7 @@ LJLIB_CF(table_pack)
   GCtab *t = lj_tab_new(L, n ? n+1 : 0, 1);
   /* NOBARRIER: The table is new (marked white). */
   setintV(lj_tab_setstr(L, t, strV(lj_lib_upvalue(L, 1))), (int32_t)n);
-  for (array = tvref(t->array) + 1, i = 0; i < n; i++)
+  for (array = tvref(t->array) + (1-TAB_SHIFT), i = 0; i < n; i++)
     copyTV(L, &array[i], &base[i]);
   settabV(L, base, t);
   L->top = base+1;

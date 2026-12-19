@@ -1041,7 +1041,7 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
   if (weak == LJ_GC_WEAK)  /* Nothing to mark if both keys/values are weak. */
     return 1;
   if (!(weak & LJ_GC_WEAKVAL)) {  /* Mark array part. */
-    MSize i, asize = t->asize;
+    MSize i, asize = tab_slots(t);
     for (i = 0; i < asize; i++)
       gc_marktv(g, arrayslot(t, i));
   }
@@ -1222,7 +1222,7 @@ static LJ_AINLINE size_t gc_prop_tab(global_State *g, GCobj *o)
   gc_traverse_tab(g, t);
   if (t->marked & LJ_GC_WEAK)
     black2gray(o);  /* Keep weak tables gray until clearweak. */
-  return sizeof(GCtab) + sizeof(TValue) * t->asize +
+  return sizeof(GCtab) + sizeof(TValue) * tab_slots(t) +
          (t->hmask ? sizeof(Node) * (t->hmask + 1) : 0);
 }
 
@@ -2314,7 +2314,7 @@ static void gc_clearweak_tab(global_State *g, GCtab *t)
 {
   lj_assertG((t->marked & LJ_GC_WEAK), "clear of non-weak table");
   if ((t->marked & LJ_GC_WEAKVAL)) {
-    MSize i, asize = t->asize;
+    MSize i, asize = tab_slots(t);
     for (i = 0; i < asize; i++) {
       /* Clear array slot when value is about to be collected. */
       TValue *tv = arrayslot(t, i);

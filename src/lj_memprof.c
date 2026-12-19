@@ -636,7 +636,7 @@ static uint32_t mp_shallow_size(GCobj *o)
     return (uint32_t)(sizeof(GCstr) + s->len + 1);
   } else if (gct == (uint32_t)~LJ_TTAB) {
     GCtab *t = gco2tab(o);
-    return (uint32_t)(sizeof(GCtab) + sizeof(TValue) * (size_t)t->asize +
+    return (uint32_t)(sizeof(GCtab) + sizeof(TValue) * (size_t)tab_slots(t) +
 		      (t->hmask ? sizeof(Node) * (size_t)(t->hmask + 1) : 0));
   } else if (gct == (uint32_t)~LJ_TFUNC) {
     GCfunc *fn = gco2func(o);
@@ -685,7 +685,7 @@ static void mp_enum_refs(global_State *g, GCobj *o, void *ctx, MpRefCb cb)
   uint32_t gct = o->gch.gct;
   if (gct == (uint32_t)~LJ_TTAB) {
     GCtab *t = gco2tab(o);
-    MSize i, asize = t->asize;
+    MSize i, asize = tab_slots(t);
     /* metatable (gc_traverse_tab: tabref(t->metatable)). */
     if (gcrefu(t->metatable) != 0)
       cb(ctx, obj2gco(tabref(t->metatable)));

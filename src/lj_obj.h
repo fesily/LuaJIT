@@ -557,12 +557,29 @@ typedef struct GCtab {
 #endif
   GCRef metatable;	/* Must be at same offset in GCudata. */
   MRef node;		/* Hash part. */
-  uint32_t asize;	/* Size of array part (keys [0, asize-1]). */
+  uint32_t asize;	/* Array capacity with LJ_ARRAY_CAPACITY, else slot count. */
   uint32_t hmask;	/* Hash part mask (size of hash part - 1). */
 #if LJ_GC64
   MRef freetop;		/* Top of free elements. */
 #endif
 } GCtab;
+
+/* TNEW, table creation/resize and wire formats use the original span.
+** GCtab.asize counts usable keys. Allocation and GC use physical slots. */
+#if LJ_ARRAY_CAPACITY
+#define tab_capacity(span) ((span) - ((span) != 0))
+#define tab_span(t) ((t)->asize + ((t)->asize != 0))
+#define TAB_KEY_BASE 1
+#define TAB_SHIFT 0
+#else
+#define tab_capacity(span) (span)
+#define tab_span(t) ((t)->asize)
+#define TAB_KEY_BASE 0
+#define TAB_SHIFT 0
+#endif
+#define tab_slots(t) tab_span(t)
+#define tab_allocsize(span) ((span) == 1 && LJ_ARRAY_CAPACITY ? 0u : (span))
+#define tab_keyslot(t, k) arrayslot((t), (k)-TAB_SHIFT)
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
 #define tabref(r)	((GCtab *)gcref((r)))

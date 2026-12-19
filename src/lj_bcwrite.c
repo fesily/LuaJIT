@@ -155,7 +155,7 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
 {
   MSize narray = 0, nhash = 0;
 #if LUA_COMPAT_TABLE_ITERATION
-  narray = t->asize;  /* Trailing empty slots affect subsequent insertions. */
+  narray = tab_span(t);  /* Trailing empty slots affect subsequent insertions. */
 #else
   if (t->asize > 0) {  /* Determine max. length of array part. */
     ptrdiff_t i;

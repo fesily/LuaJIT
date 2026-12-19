@@ -1347,8 +1347,8 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
       uint32_t ah = bc_d(*pc);
       uint32_t asize = ah & 0x7ff, hbits = ah >> 11;
       if (nhbits > hbits) hbits = nhbits;
-      if (tb->asize > asize) {
-	asize = tb->asize <= 0x7ff ? tb->asize : 0x7ff;
+      if (tab_span(tb) > asize) {
+	asize = tab_span(tb) <= 0x7ff ? tab_span(tb) : 0x7ff;
       }
       if ((asize | (hbits<<11)) != ah) {  /* Has the size changed? */
 	/* Patch bytecode, but continue recording (for more patching). */
@@ -1360,8 +1360,8 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
     } else if (ir->o == IR_TDUP) {
       GCtab *tpl = gco2tab(proto_kgc(&gcref(rbc->pt)->pt, ~(ptrdiff_t)bc_d(*pc)));
       /* Grow template table, but preserve keys with nil values. */
-      if ((tb->asize > tpl->asize && (1u << nhbits)-1 == tpl->hmask) ||
-	  (tb->asize == tpl->asize && (1u << nhbits)-1 > tpl->hmask)) {
+      if ((tab_span(tb) > tab_span(tpl) && (1u << nhbits)-1 == tpl->hmask) ||
+	  (tab_span(tb) == tab_span(tpl) && (1u << nhbits)-1 > tpl->hmask)) {
 	Node *node = noderef(tpl->node);
 	uint32_t i, hmask = tpl->hmask, asize;
 	TValue *array;
@@ -1373,7 +1373,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
 	  TValue *o = lj_tab_set(J->L, tpl, &ix->keyv);
 	  if (tvisnil(o)) settabV(J->L, o, tpl);
 	}
-	lj_tab_resize(J->L, tpl, tb->asize, nhbits);
+	lj_tab_resize(J->L, tpl, tab_span(tb), nhbits);
 	node = noderef(tpl->node);
 	hmask = tpl->hmask;
 	for (i = 0; i <= hmask; i++) {
@@ -1382,7 +1382,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
 	    setnilV(&node[i].val);
 	}
 	/* The shape of the table may have changed. Clean up array part, too. */
-	asize = tpl->asize;
+	asize = tab_slots(tpl);
 	array = tvref(tpl->array);
 	for (i = 0; i < asize; i++) {
 	  if (tvistab(&array[i]))
@@ -1435,7 +1435,7 @@ static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
   emitir(IRTGI(IR_ABC), asizeref, ikey);  /* Emit regular bounds check. */
 }
 
-#if LUA_COMPAT_TABLE_ITERATION
+#if LUA_COMPAT_TABLE_ITERATION && !LJ_ARRAY_CAPACITY
 /* Prove a positive lower bound for common one-based index expressions.
 ** The regular ABC still checks the upper bound. */
 static int rec_idx_positive(jit_State *J, TRef key)
@@ -1481,7 +1481,23 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     if ((MSize)k < LJ_MAX_ASIZE) {  /* Potential array key? */
       TRef ikey = lj_opt_narrow_index(J, key);
       TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
-#if LUA_COMPAT_TABLE_ITERATION
+#if LJ_ARRAY_CAPACITY
+      /* ABC checks the unsigned zero-based offset. Keep logical keys in
+      ** AREF for forwarding, alias analysis and snapshot restoration. */
+      TRef offset = emitir(IRTI(IR_ADD), ikey, lj_ir_kint(J, -1));
+      if (inarray(t, k)) {
+        TRef arrayref;
+        rec_idx_abc(J, asizeref, offset, t->asize);
+        arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+        return emitir(IRT(IR_AREF, IRT_PGC), arrayref, ikey);
+      }
+      if (k == 0) {
+        emitir(IRTGI(IR_EQ), ikey, lj_ir_kint(J, 0));
+        key = lj_ir_knum_zero(J);
+      } else {
+        emitir(IRTGI(IR_ULE), asizeref, offset);
+      }
+#elif LUA_COMPAT_TABLE_ITERATION
       if (k > 0 && (MSize)k < t->asize) {  /* Currently an array key (1-based)? */
 	TRef arrayref;
 	if (rec_idx_positive(J, ikey)) {
@@ -1744,7 +1760,7 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 static IRType rec_next_types(GCtab *t, uint32_t idx)
 {
   for (; idx < t->asize; idx++) {
-    cTValue *a = arrayslot(t, idx);
+    cTValue *a = tab_keyslot(t, idx + TAB_KEY_BASE);
     if (LJ_LIKELY(!tvisnil(a)))
       return (LJ_DUALNUM ? IRT_INT : IRT_NUM) + (itype2irt(a) << 8);
   }
@@ -1793,10 +1809,10 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
   if ((J->flags & JIT_F_OPT_SINK)) {
 #if LJ_UNPACK_PATCH
     MSize maxindex = (MSize)(i + (rn - ra) - 1);
-    if ((MSize)t->asize <= maxindex)
+    if (tab_span(t) <= maxindex)
       lj_tab_reasize(J->L, t, (uint32_t)maxindex);
 #else
-    if (t->asize < i+rn-ra)
+    if (tab_span(t) < i+rn-ra)
       lj_tab_reasize(J->L, t, i+rn-ra);
 #endif
     setnilV(&ix.keyv);

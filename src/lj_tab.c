@@ -88,7 +88,7 @@ static LJ_AINLINE void clearhpart(GCtab *t)
 /* Clear array part of table. */
 static LJ_AINLINE void clearapart(GCtab *t)
 {
-  uint32_t i, asize = t->asize;
+  uint32_t i, asize = tab_slots(t);
   TValue *array = tvref(t->array);
   for (i = 0; i < asize; i++)
     setnilV(&array[i]);
@@ -98,6 +98,7 @@ static LJ_AINLINE void clearapart(GCtab *t)
 static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 {
   GCtab *t;
+  asize = tab_allocsize(asize);
   /* First try to colocate the array part. */
   if (LJ_MAX_COLOSIZE != 0 && asize > 0 && asize <= LJ_MAX_COLOSIZE) {
     Node *nilnode;
@@ -108,7 +109,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t->colo = (int8_t)asize;
     setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
     setgcrefnull(t->metatable);
-    t->asize = asize;
+    t->asize = tab_capacity(asize);
     t->hmask = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
@@ -134,7 +135,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       if (asize > LJ_MAX_ASIZE)
 	lj_err_msg(L, LJ_ERR_TABOV);
       setmref(t->array, lj_mem_newvec(L, asize, TValue));
-      t->asize = asize;
+      t->asize = tab_capacity(asize);
     }
   }
   if (hbits)
@@ -146,7 +147,8 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 **
 ** IMPORTANT NOTE: The API differs from lua_createtable()!
 **
-** The array size is non-inclusive. E.g. asize=128 creates array slots
+** With LJ_ARRAY_CAPACITY the same span requests keys 1..asize-1.
+** Otherwise the array size is non-inclusive. E.g. asize=128 creates array slots
 ** for 0..127, but not for 128. If you need slots 1..128, pass asize=129
 ** (slot 0 is wasted in this case).
 **
@@ -186,11 +188,11 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 {
   GCtab *t;
   uint32_t asize, hmask;
-  t = newtab(L, kt->asize, kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0);
+  t = newtab(L, tab_span(kt), kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0);
   lj_assertL(kt->asize == t->asize && kt->hmask == t->hmask,
 	     "mismatched size of table and template");
   t->nomm = 0;  /* Keys with metamethod names may be present. */
-  asize = kt->asize;
+  asize = tab_slots(kt);
   if (asize > 0) {
     TValue *array = tvref(t->array);
     TValue *karray = tvref(kt->array);
@@ -243,7 +245,7 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
   if (t->hmask > 0)
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
   if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
-    lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+    lj_mem_freevec(g, tvref(t->array), tab_slots(t), TValue);
   if (LJ_MAX_COLOSIZE != 0 && t->colo)
     lj_mem_freegco(g, t, sizetabcolo((uint32_t)t->colo & 0x7f));
   else
@@ -256,8 +258,9 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 {
   Node *oldnode = noderef(t->node);
-  uint32_t oldasize = t->asize;
+  uint32_t oldasize = tab_slots(t);
   uint32_t oldhmask = t->hmask;
+  asize = tab_allocsize(asize);
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
     uint32_t i;
@@ -275,7 +278,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 			  oldasize*sizeof(TValue), asize*sizeof(TValue));
     }
     setmref(t->array, array);
-    t->asize = asize;
+    t->asize = tab_capacity(asize);
     for (i = oldasize; i < asize; i++)  /* Clear newly allocated slots. */
       setnilV(&array[i]);
   }
@@ -294,7 +297,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   if (asize < oldasize) {  /* Array part shrinks? */
     TValue *array = tvref(t->array);
     uint32_t i;
-    t->asize = asize;  /* Note: This 'shrinks' even colocated arrays. */
+    t->asize = tab_capacity(asize);  /* Note: This 'shrinks' even colocated arrays. */
 #if LUA_COMPAT_TABLE_ITERATION
     for (i = asize ? asize : 1; i < oldasize; i++)  /* Reinsert old array values (1-based). */
 #else
@@ -349,14 +352,14 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
   for (na = 0, i = 1, b = 0; b < LJ_MAX_ABITS; b++) {
     uint32_t n, top = 1u << b;
     TValue *array;
-    if (top >= t->asize) {
-      top = t->asize - 1;
+    if (top >= tab_span(t)) {
+      top = tab_span(t) - 1;
       if (i > top)
 	break;
     }
     array = tvref(t->array);
     for (n = 0; i <= top; i++)
-      if (!tvisnil(&array[i]))
+      if (!tvisnil(&array[i-TAB_SHIFT]))
 	n++;
     bins[b] += n;
     na += n;
@@ -365,14 +368,14 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
   for (na = i = b = 0; b < LJ_MAX_ABITS; b++) {
     uint32_t n, top = 2u << b;
     TValue *array;
-    if (top >= t->asize) {
+    if (top >= tab_span(t)) {
       top = t->asize-1;
       if (i > top)
 	break;
     }
     array = tvref(t->array);
     for (n = 0; i <= top; i++)
-      if (!tvisnil(&array[i]))
+      if (!tvisnil(&array[i-TAB_SHIFT]))
 	n++;
     bins[b] += n;
     na += n;
@@ -689,18 +692,18 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
   if (tvisint(key)) {
     int32_t k = intV(key);
     if (inarray(t, k))
-      return (uint32_t)k + 1;
+      return (uint32_t)k + 1 - TAB_KEY_BASE;
     setnumV(&tmp, (lua_Number)k);
     key = &tmp;
   } else if (tvisnum(key)) {
     int64_t i64;
     int32_t k;
 #if LUA_COMPAT_TABLE_ITERATION
-    if (lj_num2int_cond(numV(key), i64, k, i64 > 0 && (uint32_t)i64 < t->asize))
+    if (lj_num2int_cond(numV(key), i64, k, inarray(t, i64)))
 #else
     if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < t->asize))
 #endif
-      return (uint32_t)k + 1;
+      return (uint32_t)k + 1 - TAB_KEY_BASE;
   }
   if (!tvisnil(key)) {
     Node *n = hashkey(t, key);
@@ -725,9 +728,9 @@ int lj_tab_next(GCtab *t, cTValue *key, TValue *o)
   uint32_t idx = lj_tab_keyindex(t, key);  /* Find successor index of key. */
   /* First traverse the array part. */
   for (; idx < t->asize; idx++) {
-    cTValue *a = arrayslot(t, idx);
+    cTValue *a = tab_keyslot(t, idx + TAB_KEY_BASE);
     if (LJ_LIKELY(!tvisnil(a))) {
-      setintV(o, idx);
+      setintV(o, idx + TAB_KEY_BASE);
       o[1] = *a;
       return 1;
     }
@@ -775,15 +778,15 @@ LJ_NOINLINE static MSize tab_len_slow(GCtab *t, size_t hi)
 /* Compute table length. Fast path. */
 MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 {
-  size_t hi = (size_t)t->asize;
+  size_t hi = (size_t)tab_span(t);
   if (hi) hi--;
   /* In a growing array the last array element is very likely nil. */
-  if (hi > 0 && LJ_LIKELY(tvisnil(arrayslot(t, hi)))) {
+  if (hi > 0 && LJ_LIKELY(tvisnil(tab_keyslot(t, hi)))) {
     /* Binary search to find a non-nil to nil transition in the array. */
     size_t lo = 0;
     while (hi - lo > 1) {
       size_t mid = (lo+hi) >> 1;
-      if (tvisnil(arrayslot(t, mid))) hi = mid; else lo = mid;
+      if (tvisnil(tab_keyslot(t, mid))) hi = mid; else lo = mid;
     }
     return (MSize)lo;
   }
@@ -796,8 +799,10 @@ MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 /* Verify hinted table length or compute it. */
 MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
 {
-  size_t asize = (size_t)t->asize;
-  cTValue *tv = arrayslot(t, hint);
+  size_t asize = (size_t)tab_span(t);
+  cTValue *tv;
+  if (!hint || hint >= asize) return lj_tab_len(t);
+  tv = tab_keyslot(t, hint);
   if (LJ_LIKELY(hint+1 < asize)) {
     if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) return (MSize)hint;
   } else if (hint+1 <= asize && LJ_LIKELY(t->hmask == 0) && !tvisnil(tv)) {

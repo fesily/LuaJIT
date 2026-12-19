@@ -1532,7 +1532,7 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   pt->sizekgc = fs->nkgc;
   kt = fs->kt;
   array = tvref(kt->array);
-  for (i = 0; i < kt->asize; i++)
+  for (i = 0; i < tab_slots(kt); i++)
     if (tvhaskslot(&array[i])) {
       TValue *tv = &((TValue *)kptr)[tvkslot(&array[i])];
       if (LJ_DUALNUM)
@@ -2013,7 +2013,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	settabV(L, L->top, log);
 	incr_top(L);
       }
-      if (count+2 >= log->asize)
+      if (count+2 >= tab_span(log))
 	lj_tab_reasize(L, log, count*2);
       count++;
       if (!vcall) expr_kvalue(fs, arrayslot(log, count), &key);

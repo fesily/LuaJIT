@@ -82,7 +82,7 @@ static void gc_edge_visit_obj(global_State *g, GCobj *o,
   int gct = o->gch.gct;
   if (gct == ~LJ_TTAB) {
     GCtab *t = gco2tab(o);
-    MSize i, asize = t->asize;
+    MSize i, asize = tab_slots(t);
     GCtab *mt = tabref(t->metatable);
     if (mt)
       gc_edge_child(g, fn, ud, o, obj2gco(mt), "tab.mt");
