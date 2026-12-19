@@ -1170,7 +1170,12 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
   RegSet taballow = sj_numhash
     ? (rset_exclude(allow, dest) & ~(RID2RSET(RID_EAX) | RID2RSET(RID_EDX)))
     : rset_exclude(allow, dest);
-  Reg tab = ra_alloc1(as, ir->op1, taballow);
+  Reg tab;
+  /* DIV clobbers both registers. ra_alloc1 ignores its allow set for
+  ** existing assignments, so evict them before allocating the table. */
+  if (sj_numhash)
+    ra_evictset(as, RID2RSET(RID_EAX) | RID2RSET(RID_EDX));
+  tab = ra_alloc1(as, ir->op1, taballow);
   rset_clear(allow, dest);
 #else
   Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
@@ -1291,13 +1296,13 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
 #ifdef STARVEJIT
   if (sj_numhash) {
     MCLabel l_zero;
-    if (dest != RID_EAX) ra_scratch(as, RID2RSET(RID_EAX));
-    if (dest != RID_EDX) ra_scratch(as, RID2RSET(RID_EDX));
+    checkmclim(as);
     emit_rmro(as, XO_ARITH(XOg_ADD), dest|REX_GC64, tab, offsetof(GCtab, node));
     emit_shifti(as, XOg_SHL, dest, 3);
     emit_rmrxo(as, XO_LEA, dest, dest, dest, XM_SCALE2, 0);
     if (dest != RID_EDX)
       emit_rr(as, XO_MOV, dest, RID_EDX);
+    checkmclim(as);
     l_zero = emit_label(as);
     emit_rr(as, XO_GROUP3, XOg_DIV, tmp);
     emit_rr(as, XO_ARITH(XOg_XOR), RID_EDX, RID_EDX);

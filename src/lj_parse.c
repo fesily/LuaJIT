@@ -1854,12 +1854,62 @@ static void expr_kvalue(FuncState *fs, TValue *v, ExpDesc *e)
   }
 }
 
+#ifdef STARVEJIT
+/* Lua 5.1 rounds constructor counts through its floating-byte encoding. */
+static uint32_t ctor_size(uint32_t n)
+{
+  uint32_t e = 0;
+  while (n >= 16) { n = (n+1) >> 1; e++; }
+  return n << e;
+}
+
+/* Replay the constant prefix at the final capacity. Inserting into a
+** growing template would reorder colliding keys at every resize. List
+** fields are committed in groups of 50 as in Lua 5.1 SETLIST.
+*/
+static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
+			  uint32_t count, uint32_t na, uint32_t nh)
+{
+  lua_State *L = fs->L;
+  GCtab *t = lj_tab_new(L, na, hsize2hbits(nh));
+  BCReg idx = const_gc(fs, obj2gco(t), LJ_TTAB);
+  uint32_t i, first = 1, pending = 0, list[50];
+  fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, reg, idx);
+  for (i = 1; i <= count; i += 2) {
+    cTValue *k = arrayslot(log, i);
+    if (tvisnil(k)) {
+      list[pending++] = i+1;
+    } else {
+      TValue *v = lj_tab_set(L, t, k);
+      copyTV(L, v, arrayslot(log, i+1));
+    }
+    if (pending == 50 || i+1 == count) {
+      uint32_t j;
+      for (j = 0; j < pending; j++)
+	copyTV(L, arrayslot(t, first+j), arrayslot(log, list[j]));
+      first += pending;
+      pending = 0;
+    }
+  }
+  lj_gc_anybarriert(L, t);
+  if (nh == 1) tab_singleton(t);
+  L->top--;  /* Drop the temporary field log. */
+  lj_gc_check(L);
+}
+#endif
+
 /* Parse table constructor expression. */
 static void expr_table(LexState *ls, ExpDesc *e)
 {
   FuncState *fs = ls->fs;
   BCLine line = ls->linenumber;
+#ifdef STARVEJIT
+  GCtab *log = NULL;
+  uint32_t count = 0;
+  int prefix = 1;
+#else
   GCtab *t = NULL;
+#endif
   int vcall = 0, needarr = 0;
   uint32_t narr = 1;  /* First array index. */
   uint32_t nhash = 0;  /* Number of hash entries. */
@@ -1892,7 +1942,26 @@ static void expr_table(LexState *ls, ExpDesc *e)
       needarr = vcall = 1;
     }
     expr(ls, &val, 0);
-#ifndef STARVEJIT
+#ifdef STARVEJIT
+    /* A dynamic field can alias any later key. Never move a store past it. */
+    if (prefix && expr_isk_nojump(&key) && key.k != VKNIL &&
+	expr_isk_nojump(&val) && val.k != VKNIL) {
+      lua_State *L = fs->L;
+      if (!log) {
+	log = lj_tab_new(L, 17, 0);
+	settabV(L, L->top, log);
+	incr_top(L);
+      }
+      if (count+2 >= log->asize)
+	lj_tab_reasize(L, log, count*2);
+      count++;
+      if (!vcall) expr_kvalue(fs, arrayslot(log, count), &key);
+      count++;
+      expr_kvalue(fs, arrayslot(log, count), &val);
+      lj_gc_anybarriert(L, log);
+      vcall = 0;
+    } else
+#else
     if (expr_isk(&key) && key.k != VKNIL &&
 	(key.k == VKSTR || expr_isk_nojump(&val))) {
       TValue k, *v;
@@ -1919,6 +1988,8 @@ static void expr_table(LexState *ls, ExpDesc *e)
     {
 #ifndef STARVEJIT
     nonconst:
+#else
+      prefix = 0;
 #endif
       if (val.k != VCALL) {
 	expr_toanyreg(fs, &val);
@@ -1951,36 +2022,30 @@ static void expr_table(LexState *ls, ExpDesc *e)
   } else {
     e->k = VNONRELOC;  /* May have been changed by expr_index. */
   }
+#ifdef STARVEJIT
+  {
+    uint32_t na = needarr ? ctor_size(narr-1)+1 : 0;
+    uint32_t nh = ctor_size(nhash);
+    if (log) {
+      ctor_template(fs, pc, freg-1, log, count, na, nh);
+    } else {
+      if (na > 0x7ff) na = 0x7ff;
+      setbc_d(&fs->bcbase[pc].ins, na|(hsize2hbits(nh)<<11));
+    }
+  }
+#else
   if (!t) {  /* Construct TNEW RD: hhhhhaaaaaaaaaaa. */
     BCIns *ip = &fs->bcbase[pc].ins;
-#ifdef STARVEJIT
-    /* Match PUC-Rio Lua 5.1 luaO_fb2int(luaO_int2fb(x)) table constructor sizing. */
-    uint32_t na = needarr ? (narr - 1) : 0;
-    uint32_t nh = nhash;
-    if (na >= 8) {
-      uint32_t e_na = 0, x = na;
-      while (x >= 16) { x = (x + 1) >> 1; e_na++; }
-      na = (x < 8) ? x : (((x & 7) + 8) << e_na);
-    }
-    if (nh >= 8) {
-      uint32_t e_nh = 0, x = nh;
-      while (x >= 16) { x = (x + 1) >> 1; e_nh++; }
-      nh = (x < 8) ? x : (((x & 7) + 8) << e_nh);
-    }
-    narr = na ? (na + 1) : 0;
-    if (narr > 0x7ff) narr = 0x7ff;
-    setbc_d(ip, narr|(hsize2hbits(nh)<<11));
-#else
     if (!needarr) narr = 0;
     else if (narr < 3) narr = 3;
     else if (narr > 0x7ff) narr = 0x7ff;
     setbc_d(ip, narr|(hsize2hbits(nhash)<<11));
-#endif
   } else {
     if (needarr && t->asize < narr)
       lj_tab_reasize(fs->L, t, narr-1);
     lj_gc_check(fs->L);
   }
+#endif
 }
 
 /* Parse function parameters. */

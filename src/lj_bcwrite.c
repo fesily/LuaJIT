@@ -19,6 +19,7 @@
 #endif
 #include "lj_strfmt.h"
 #include "lj_bcdump.h"
+#include "lj_tab.h"
 #include "lj_vm.h"
 
 /* Context for bytecode writer. */
@@ -153,6 +154,9 @@ static void bcwrite_ktab_sorted_hash(BCWriteCtx *ctx, Node *node, MSize nhash)
 static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
 {
   MSize narray = 0, nhash = 0;
+#ifdef STARVEJIT
+  narray = t->asize;  /* Trailing empty slots affect subsequent insertions. */
+#else
   if (t->asize > 0) {  /* Determine max. length of array part. */
     ptrdiff_t i;
     TValue *array = tvref(t->array);
@@ -161,6 +165,7 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
 	break;
     narray = (MSize)(i+1);
   }
+#endif
   if (t->hmask > 0) {  /* Count number of used hash slots. */
     MSize i, hmask = t->hmask;
     Node *node = noderef(t->node);
@@ -179,6 +184,23 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
   }
   if (nhash) {  /* Write hash entries. */
     Node *node = noderef(t->node) + t->hmask;
+#ifdef STARVEJIT
+    /* Rebuild the same slot order using the standard key/value format.
+    ** Reserve main positions first, then consume free slots top-down. */
+    if (nhash > 1 && hsize2hbits(nhash) == lj_fls(t->hmask)+1) {
+      int mainpos;
+      for (mainpos = 1; mainpos >= 0; mainpos--) {
+	MSize i;
+	for (i = t->hmask+1; i-- > 0; ) {
+	  Node *n = &noderef(t->node)[i];
+	  if (!tvisnil(&n->val) && lj_tab_ismain(t, n) == mainpos) {
+	    bcwrite_ktabk(ctx, &n->key, 0);
+	    bcwrite_ktabk(ctx, &n->val, 1);
+	  }
+	}
+      }
+    } else
+#endif
     if ((ctx->flags & BCDUMP_F_DETERMINISTIC) && nhash > 1) {
       if (ctx->heapsz < nhash)
 	bcwrite_heap_resize(ctx, t->hmask + 1);

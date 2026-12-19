@@ -31,6 +31,13 @@ static Node *hashkey(const GCtab *t, cTValue *key)
   /* Only hash 32 bits of lightuserdata on a 64 bit CPU. Good enough? */
 }
 
+#ifdef STARVEJIT
+int lj_tab_ismain(const GCtab *t, const Node *n)
+{
+  return hashkey(t, &n->key) == n;
+}
+#endif
+
 /* -- Table creation and destruction -------------------------------------- */
 
 /* Create new hash part for table. */
@@ -147,7 +154,11 @@ GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
 /* The API of this function conforms to lua_createtable(). */
 GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
 {
-  return lj_tab_new(L, a ? a+1 : 0, hsize2hbits(h));
+  GCtab *t = lj_tab_new(L, a ? a+1 : 0, hsize2hbits(h));
+#ifdef STARVEJIT
+  if (h == 1) tab_singleton(t);
+#endif
+  return t;
 }
 
 #if LJ_HASJIT
@@ -412,6 +423,9 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
   na = bestasize(bins, &asize);
   total -= na;
   lj_tab_resize(L, t, asize, hsize2hbits(total));
+#ifdef STARVEJIT
+  if (total == 1) tab_singleton(t);
+#endif
 }
 
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
@@ -482,6 +496,21 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 {
   Node *n = hashkey(t, key);
+#ifdef STARVEJIT
+  /* A logical singleton must rehash even if the second key happens to
+  ** hit the unused physical slot. A full two-node table has no nil keys. */
+  if (t->hmask == 1 && tvisnil(&n->key)) {
+    Node *base = noderef(t->node);
+    if (getfreetop(t, base) == base) {
+      Node *other = base + (n == base);
+      if (!tvisnil(&other->val)) {
+	rehashtab(L, t, key);
+	return lj_tab_set(L, t, key);
+      }
+      setnilV(&other->key);
+    }
+  }
+#endif
   if (!tvisnil(&n->val) || t->hmask == 0) {
     Node *nodebase = noderef(t->node);
     Node *collide, *freenode = getfreetop(t, nodebase);

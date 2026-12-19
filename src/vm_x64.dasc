@@ -4174,6 +4174,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |2:
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetr
+#ifdef STARVEJIT
+    |  test RCd, RCd
+    |  jz ->vmeta_tsetr
+#endif
     |  shl RCd, 3
     |  add RC, TAB:RB->array
     |  // Set array slot.

@@ -60,6 +60,18 @@ static LJ_AINLINE Node *hashnum(const GCtab *t, cTValue *o)
 
 #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
 
+#ifdef STARVEJIT
+LJ_FUNC int lj_tab_ismain(const GCtab *t, const Node *n);
+
+/* Lua 5.1 has singleton hashes. Keep two physical slots (hmask == 0
+** means no hash in LuaJIT), but mark the overflow space exhausted. */
+static LJ_AINLINE void tab_singleton(GCtab *t)
+{
+  Node *base = noderef(t->node);
+  setfreetop(t, base, base);
+}
+#endif
+
 LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
 LJ_FUNC GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h);
 #if LJ_HASJIT
