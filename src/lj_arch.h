@@ -632,7 +632,11 @@
 #define LJ_HASPROFILE		0
 #elif LJ_TARGET_POSIX
 #define LJ_HASPROFILE		1
+#ifdef STARVEJIT
+#define LJ_PROFILE_PTHREAD	1
+#else
 #define LJ_PROFILE_SIGPROF	1
+#endif
 #elif LJ_TARGET_PS3
 #define LJ_HASPROFILE		1
 #define LJ_PROFILE_PTHREAD	1

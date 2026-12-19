@@ -31,6 +31,7 @@
 #include "lj_vmevent.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#include "sj_profiler.h"
 
 /* -- Error handling ------------------------------------------------------ */
 
@@ -299,6 +300,10 @@ int lj_trace_flushall(lua_State *L)
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "flush"));
   );
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_flush(J);
+#endif
   return 0;
 }
 
@@ -563,6 +568,10 @@ static void trace_stop(jit_State *J)
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
   trace_save(J, T);
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_stop(J, T);
+#endif
 
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "stop"));
@@ -622,6 +631,10 @@ static int trace_abort(jit_State *J)
   /* Is there anything to abort? */
   traceno = J->cur.traceno;
   if (traceno) {
+#ifdef STARVEJIT
+    if (LJ_UNLIKELY(sj_prof_vm_flag))
+      sj_prof_trace_abort(J, e);
+#endif
     J->cur.link = 0;
     J->cur.linktype = LJ_TRLINK_NONE;
     lj_vmevent_send(J2G(J), TRACE,
@@ -723,6 +736,10 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
       break;
 
     case LJ_TRACE_END:
+#ifdef STARVEJIT
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+	sj_prof_trace_compile_begin(J);
+#endif
       trace_pendpatch(J, 1);
       J->loopref = 0;
       if ((J->flags & JIT_F_OPT_LOOP) &&
@@ -730,6 +747,10 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
 	setvmstate(J2G(J), OPT);
 	lj_opt_dce(J);
 	if (lj_opt_loop(J)) {  /* Loop optimization failed? */
+#ifdef STARVEJIT
+	  if (LJ_UNLIKELY(sj_prof_vm_flag))
+	    sj_prof_trace_compile_cancel(J);
+#endif
 	  J->cur.link = 0;
 	  J->cur.linktype = LJ_TRLINK_NONE;
 	  J->loopref = J->cur.nins;
@@ -924,6 +945,8 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   exd.J = J;
   exd.exptr = exptr;
   errcode = lj_vm_cpcall(L, NULL, &exd, trace_exit_cp);
+  if (LJ_UNLIKELY(sj_prof_vm_flag))
+    sj_prof_trace_exit(J, J->parent, J->exitno, errcode ? NULL : exd.pc);
   if (errcode)
     return -errcode;  /* Return negated error code. */
 

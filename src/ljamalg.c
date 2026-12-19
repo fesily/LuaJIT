@@ -42,6 +42,9 @@
 #include "lj_serialize.c"
 #include "lj_api.c"
 #include "lj_profile.c"
+#ifdef STARVEJIT
+#include "sj_profiler.c"
+#endif
 #include "lj_lex.c"
 #include "lj_parse.c"
 #include "lj_bcread.c"

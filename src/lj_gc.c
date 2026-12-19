@@ -25,6 +25,7 @@
 #include "lj_cdata.h"
 #endif
 #include "lj_trace.h"
+#include "sj_profiler.h"
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
@@ -621,6 +622,10 @@ void lj_gc_freeall(global_State *g)
 static void atomic(global_State *g, lua_State *L)
 {
   size_t udsize;
+  size_t sj_b0 = (size_t)g->gc.total;
+  uint64_t sj_t0 = sj_prof_vm_flag ? sj_prof_gc_begin(g, SJ_PROF_GC_ATOMIC) : 0;
+  uint64_t sj_c0 = sj_t0 ? sj_prof_fast_cpu_ns() : 0;
+
 
   gc_mark_uv(g);  /* Need to remark open upvalues (the thread may be dead). */
   gc_propagate_gray(g);  /* Propagate any left-overs. */
@@ -655,6 +660,7 @@ static void atomic(global_State *g, lua_State *L)
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
+  if (sj_t0) sj_prof_gc_end(g, SJ_PROF_GC_ATOMIC, sj_t0, sj_c0, sj_b0);
 }
 
 /* GC state machine. Returns a cost estimate for each step performed. */
@@ -730,6 +736,10 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   global_State *g = G(L);
   GCSize lim;
   int32_t ostate = g->vmstate;
+
+  size_t sj_b0 = (size_t)g->gc.total;
+  uint64_t sj_t0 = sj_prof_vm_flag ? sj_prof_gc_begin(g, SJ_PROF_GC_MAJOR_STEP) : 0;
+  uint64_t sj_c0 = sj_t0 ? sj_prof_fast_cpu_ns() : 0;
   setvmstate(g, GC);
   lim = (GCSTEPSIZE/100) * g->gc.stepmul;
   if (lim == 0)
@@ -740,17 +750,20 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
     lim -= (GCSize)gc_onestep(L);
     if (g->gc.state == GCSpause) {
       g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
+      if (sj_t0) sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
       g->vmstate = ostate;
       return 1;  /* Finished a GC cycle. */
     }
   } while (sizeof(lim) == 8 ? ((int64_t)lim > 0) : ((int32_t)lim > 0));
   if (g->gc.debt < GCSTEPSIZE) {
     g->gc.threshold = g->gc.total + GCSTEPSIZE;
+    if (sj_t0) sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
     g->vmstate = ostate;
     return -1;
   } else {
     g->gc.debt -= GCSTEPSIZE;
     g->gc.threshold = g->gc.total;
+    if (sj_t0) sj_prof_gc_end(g, SJ_PROF_GC_MAJOR_STEP, sj_t0, sj_c0, sj_b0);
     g->vmstate = ostate;
     return 0;
   }
@@ -782,6 +795,10 @@ void lj_gc_fullgc(lua_State *L)
 {
   global_State *g = G(L);
   int32_t ostate = g->vmstate;
+
+  size_t sj_b0 = (size_t)g->gc.total;
+  uint64_t sj_t0 = sj_prof_vm_flag ? sj_prof_gc_begin(g, SJ_PROF_GC_FULL) : 0;
+  uint64_t sj_c0 = sj_t0 ? sj_prof_fast_cpu_ns() : 0;
   setvmstate(g, GC);
   if (g->gc.state <= GCSatomic) {  /* Caught somewhere in the middle. */
     setmref(g->gc.sweep, &g->gc.root);  /* Sweep everything (preserving it). */
@@ -800,6 +817,7 @@ void lj_gc_fullgc(lua_State *L)
   do { gc_onestep(L); } while (g->gc.state != GCSpause);
   g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
   g->vmstate = ostate;
+  if (sj_t0) sj_prof_gc_end(g, SJ_PROF_GC_FULL, sj_t0, sj_c0, sj_b0);
 }
 
 /* -- Write barriers ------------------------------------------------------ */

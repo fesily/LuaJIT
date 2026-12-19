@@ -29,6 +29,9 @@
 #include "lj_lex.h"
 #include "lj_alloc.h"
 #include "luajit.h"
+#ifdef STARVEJIT
+#include "sj_profiler.h"
+#endif
 
 /* -- Stack handling ------------------------------------------------------ */
 
@@ -214,6 +217,9 @@ static TValue *cpluaopen(lua_State *L, lua_CFunction dummy, void *ud)
 static void close_state(lua_State *L)
 {
   global_State *g = G(L);
+#ifdef STARVEJIT
+  sj_prof_on_state_close(L);
+#endif
   lj_func_closeuv(L, tvref(L->stack));
   lj_gc_freeall(g);
   lj_assertG(gcref(g->gc.root) == obj2gco(L),
