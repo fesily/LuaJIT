@@ -123,6 +123,9 @@ static void gc_graythread_push(global_State *g, GCobj *o);
 static int gc_graythread_empty(global_State *g);
 static void gc_graythread_reset(global_State *g);
 static void gc_atomic_rescan_threads(global_State *g);
+#if LUA_COMPAT_DEADKEY
+static void gc_defer_deadkeys(global_State *g, GCtab *t);
+#endif
 static void gc_weak_push(global_State *g, GCobj *o, int weak);
 static void gc_weak_reset(global_State *g);
 static void gc_weak_redirect_all(global_State *g);
@@ -365,6 +368,9 @@ static void gc_mark_start(global_State *g)
   gc_hugegray_reset(g);
   gc_graythread_reset(g);
   gc_weak_reset(g);
+#if LUA_COMPAT_DEADKEY
+  g->gc.deadtop = 0;
+#endif
   g->gc.grayastop = 0;
   /* Cycle restart: marks are cleared below, so residual header GRAY without
   ** mark is harmless light-gray. Still drop SSB entries explicitly. */
@@ -1010,6 +1016,9 @@ size_t lj_gc_separateudata(global_State *g, int all)
 static int gc_traverse_tab(global_State *g, GCtab *t)
 {
   int weak = 0;
+#if LUA_COMPAT_DEADKEY
+  int deferred = 0;
+#endif
   cTValue *mode;
   GCtab *mt = tabref(t->metatable);
   if (mt)
@@ -1045,6 +1054,17 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
 	lj_assertG(!tvisnil(&n->key), "mark of nil key in non-empty slot");
 	if (!(weak & LJ_GC_WEAKKEY)) gc_marktv(g, &n->key);
 	if (!(weak & LJ_GC_WEAKVAL)) gc_marktv(g, &n->val);
+#if LUA_COMPAT_DEADKEY
+      } else if (tvisgcv(&n->key)) {
+	/* A trace may still use a hoisted slot. Recheck at atomic,
+	** without feeding the table back into the active gray queue. */
+	if (!tvref(g->jit_base))
+	  n->key.u64 = tab_deadbits(&n->key);
+	else if (!weak && !deferred) {
+	  gc_defer_deadkeys(g, t);
+	  deferred = 1;  /* Already queued for this traversal. */
+	}
+#endif
       }
     }
   }
@@ -1606,6 +1626,27 @@ static LJ_AINLINE void gc_graythread_reset(global_State *g)
 }
 
 /* Weak table worklists: split by mode for clearer atomic processing. */
+#if LUA_COMPAT_DEADKEY
+static void gc_defer_deadkeys(global_State *g, GCtab *t)
+{
+  gc_ptrstack_push(g, &g->gc.deadkeys, &g->gc.deadtop, &g->gc.deadsz, obj2gco(t));
+}
+
+static void gc_finish_deadkeys(global_State *g)
+{
+  GCobj **base = mref(g->gc.deadkeys, GCobj *);
+  while (g->gc.deadtop) {
+    GCtab *t = gco2tab(base[--g->gc.deadtop]);
+    MSize i;
+    for (i = 0; t->hmask && i <= t->hmask; i++) {
+      Node *n = &noderef(t->node)[i];
+      if (tvisnil(&n->val) && tvisgcv(&n->key))
+        n->key.u64 = tab_deadbits(&n->key);
+    }
+  }
+}
+#endif
+
 static LJ_AINLINE void gc_weak_push(global_State *g, GCobj *o, int weak)
 {
   if ((weak & LJ_GC_WEAK) == LJ_GC_WEAK) {
@@ -1677,6 +1718,9 @@ void lj_gc_graywork_free(global_State *g)
 		   &g->gc.weakvalsz);
   gc_ptrstack_free(g, &g->gc.weakall, &g->gc.weakalltop,
 		   &g->gc.weakallsz);
+#if LUA_COMPAT_DEADKEY
+  gc_ptrstack_free(g, &g->gc.deadkeys, &g->gc.deadtop, &g->gc.deadsz);
+#endif
   lj_gc_fin_free(g);
 }
 
@@ -2285,8 +2329,13 @@ static void gc_clearweak_tab(global_State *g, GCtab *t)
       Node *n = &node[i];
       /* Clear hash slot when key or value is about to be collected. */
       if (!tvisnil(&n->val) && (gc_mayclear(g, &n->key, 0) ||
-				gc_mayclear(g, &n->val, 1)))
+				gc_mayclear(g, &n->val, 1))) {
 	setnilV(&n->val);
+      }
+#if LUA_COMPAT_DEADKEY
+      if (tvisnil(&n->val) && tvisgcv(&n->key))
+	n->key.u64 = tab_deadbits(&n->key);
+#endif
     }
   }
   /* Weak tables stay mark∧GRAY through clearweak; drop GRAY for free window. */
@@ -2582,6 +2631,9 @@ static void atomic(global_State *g, lua_State *L)
 
   /* (7) All marking done, clear weak tables. */
   gc_clearweak_stacks(g);
+#if LUA_COMPAT_DEADKEY
+  gc_finish_deadkeys(g);
+#endif
 
   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
 

@@ -1,0 +1,171 @@
+local function keys(t)
+  local s = {}
+  for k,v in pairs(t) do
+    assert(t[k] == v)
+    s[#s+1] = k
+  end
+  return table.concat(s, ",")
+end
+
+-- PUC 5.1.5 fingerprints, including the singleton rehashes at 70 and 88.
+local expected = {
+  1287495375, 162462177, 1137024790, 407790167, 392275701, 1286554729, 654457664, 1252981663,
+  1941539735, 1334929654, 1798305596, 1206182221, 1304362784, 430640525, 790694821, 1506970678,
+  316515456, 805828526, 874266682, 826464205, 1493085422, 1390683335, 1751280668, 498382895,
+  1281843421, 323253124, 590267378, 1799267035, 1289704999, 443296098, 134445022, 792931849,
+  129512351, 1439668161, 728707410, 608085899, 1412257017, 1512050366, 1817745085, 1068614136,
+  1215284113, 98072128, 200206782, 1486393454, 2142266743, 227402643, 1593562816, 75269143,
+  519280104, 1304416609, 621221102, 916013468, 597309679, 1099258650, 1693870874, 1751564843,
+  92082549, 870796135, 28331963, 1412556852, 1164628077, 418280112, 1051559756, 1249326755,
+  1186509884, 1778103614, 693182153, 51009229, 500975909, 1641095944, 304402037, 380979334,
+  748324900, 1671936422, 492443245, 894909108, 1798952482, 1532717901, 466426041, 344297141,
+  275913702, 10048762, 1888055786, 2107262690, 376113979, 1785259695, 2020763246, 1101780705,
+  1621540168, 790408195, 1053288935, 1514695593, 415922769, 1777531325, 1263327844, 28816120,
+  2134387649, 1751084630, 915975396, 1816343113,
+}
+for n=1,100 do
+  local t = {}
+  for j=1,100 do t[(n*17+j*13)%101] = j end
+  for j=1,75 do t[(n*23+j*37)%101] = nil end
+  for j=1,40 do t["field"..j] = j end
+  local h = 0
+  for k in pairs(t) do
+    local id = type(k) == "number" and k or 100+tonumber(k:sub(6))
+    h = (h*257+id)%2147483647
+  end
+  assert(h == expected[n], n)
+end
+
+local function ctor() return {key50=1,key63=2,key76=3,key89=4} end
+local function mix() return {11,22,[0]=33,a=4,b=5} end
+local function dup() return {11,[1]=22} end
+local function dynamic(k,v) return {a=1,[k]=v,a=3} end
+local function pack(...) return {11,22,...} end
+for _,strip in ipairs{false,true} do
+  local function reload(f) return assert(loadstring(string.dump(f,strip))) end
+  for _,make in ipairs{ctor,reload(ctor)} do
+    local t = make()
+    assert(keys(t) == "key50,key89,key63,key76")
+    t.key50 = nil
+    assert(make().key50 == 1)
+  end
+  assert(keys(reload(mix)()) == "1,2,0,a,b")
+  assert(reload(dup)()[1] == 11)
+  assert(reload(dynamic)("a",2).a == 3)
+  local t = reload(pack)(33,nil,55)
+  assert(t[1] == 11 and t[3] == 33 and t[5] == 55)
+end
+
+-- Cross the 50-element SETLIST boundary with duplicate integer keys.
+local fields = {}
+for i=1,51 do fields[i] = i end
+local t = assert(loadstring("return {"..table.concat(fields,",")..",[1]=77,[51]=88}"))()
+assert(t[1] == 77 and t[51] == 51)
+
+local z = {1,2,3,[0]=4}
+for i=1,10000 do
+  local k = i%4
+  z[k] = i
+  assert(rawget(z,k) == i and z[k] == i)
+  if k == 0 then
+    assert(z[-0.0] == i)
+    rawset(z,-0.0,i+1)
+    assert(z[0] == i+1)
+  end
+end
+assert(keys(z) == "1,2,3,0" and next(z,0) == nil and #z == 3)
+local n = 0
+local proxy = setmetatable({1,2}, {
+  __index=function(_,k) assert(k==0); return 42 end,
+  __newindex=function(_,k,v) assert(k==0); n=n+v end
+})
+for i=1,1000 do proxy[0]=1; assert(proxy[0]==42) end
+assert(n==1000 and rawget(proxy,0)==nil)
+
+-- A descending loop and an indirect index must still guard against zero.
+for j=1,500 do
+  local total=0
+  for i=3,0,-1 do total=total+z[i] end
+  assert(total==z[3]+z[2]+z[1]+z[0])
+end
+if not jit then return end
+jit.off(true)
+local util = require("jit.util")
+local vm = arg[1] and dofile(arg[1]) or require("jit.vmdef")
+local function opcode(f,pc)
+  local pos = bit.band(util.funcbc(f,pc),255)*6
+  return vm.bcnames:sub(pos+1,pos+6):match("%S+")
+end
+assert(opcode(ctor,1)=="TDUP")
+
+-- TSETR/TGETR are raw bytecodes not normally emitted by the parser.
+local function access(t,k,v) t[k]=v; return t[k] end
+local function rawop(op)
+  return string.char((assert(vm.bcnames:find(op.." ",1,true))-1)/6)
+end
+local body = string.dump(access,true)
+local pc = assert(body:find(rawop("TSETV")..string.char(2,1,0),1,true))
+assert(opcode(access,1)=="TSETV" and opcode(access,2)=="TGETV")
+body = body:sub(1,pc-1)..rawop("TSETR")..body:sub(pc+1,pc+3)..
+       rawop("TGETR")..body:sub(pc+5)
+local raw = assert(loadstring(body))
+for i=1,1000 do assert(raw(proxy,0,i)==i and rawget(proxy,0)==i) end
+assert(n==1000 and keys(proxy)=="1,2,0")
+
+if not jit.status() then return end
+local function linear(t)
+  local s=0
+  for i=1,64 do s=s+t[i] end
+  return s
+end
+local function masked(t)
+  local s=0
+  for i=1,640 do s=s+t[i%64+1] end
+  return s
+end
+local a={}
+for i=1,64 do a[i]=i end
+jit.opt.start("hotloop=4")
+for _,f in ipairs{linear,masked} do
+  jit.flush()
+  assert(f(a)==(f==linear and 2080 or 20800))
+  local info=assert(util.traceinfo(1))
+  assert(info.linktype=="loop")
+  local abc=false
+  for i=1,info.nins do
+    local _,ot=util.traceir(1,i)
+    local pos=bit.rshift(ot,8)*6
+    local op=vm.irnames:sub(pos+1,pos+6)
+    assert(op~="GT    ", "redundant positive-index guard")
+    if op=="ABC   " then abc=true end
+  end
+  assert(abc)
+end
+
+-- An indirect index can change sign after the same trace has warmed up.
+local function indirect(t, indices)
+  local sum=0
+  for i=1,640 do sum=sum+t[indices[i%64+1]] end
+  return sum
+end
+local indices={}
+for i=1,64 do indices[i]=i end
+a[0],a[-1]=700,800
+jit.flush()
+assert(indirect(a,indices)==20800)
+local loop,checks=false,0
+for i=1,assert(util.traceinfo(1)).nins do
+  local _,ot=util.traceir(1,i)
+  local pos=bit.rshift(ot,8)*6
+  local op=vm.irnames:sub(pos+1,pos+6)
+  if op=="LOOP  " then loop=true end
+  if loop then
+    assert(op~="GT    ", "dynamic lower bound should be loop invariant")
+    if op=="ABC   " then checks=checks+1 end
+  end
+end
+assert(checks==2)
+indices[1],indices[2]=0,-1
+assert(indirect(a,indices)==20800+10*(700+800-3))
+local empty=setmetatable({}, {__index=function() return 42 end})
+assert(indirect(empty,indices)==640*42)

@@ -655,7 +655,10 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   s->gct = ~LJ_TSTR;
   s->len = len;
   s->hash = hash;
-#ifndef STRID_RESEED_INTERVAL
+#if LUA_COMPAT_TABLE_ITERATION && LJ_DS_STR_HASH_PATCH
+  /* Match the classic collector's stable Lua 5.1 table hash. */
+  s->sid = hash;
+#elif !defined(STRID_RESEED_INTERVAL)
   s->sid = g->str.id++;
 #elif STRID_RESEED_INTERVAL
   if (!g->str.idreseed--) {
