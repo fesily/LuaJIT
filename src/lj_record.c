@@ -1923,6 +1923,10 @@ static void rec_func_vararg(jit_State *J)
   GCproto *pt = J->pt;
   BCReg s, fixargs, vframe = J->maxslot+1+LJ_FR2;
   lj_assertJ((pt->flags & PROTO_VARARG), "FUNCV in non-vararg function");
+#ifdef STARVEJIT
+  if ((pt->sj_flags & SJ_PROTO_NEEDSARG))
+    lj_trace_err(J, LJ_TRERR_NYIBC);
+#endif
   if (J->baseslot + vframe + pt->framesize >= LJ_MAX_JSLOTS)
     lj_trace_err(J, LJ_TRERR_STACKOV);
   J->base[vframe-1-LJ_FR2] = J->base[-1-LJ_FR2];  /* Copy function up. */
@@ -1939,6 +1943,14 @@ static void rec_func_vararg(jit_State *J)
   J->framedepth++;
   J->base += vframe;
   J->baseslot += vframe;
+#ifdef STARVEJIT
+  if ((pt->sj_flags & SJ_PROTO_HASARG)) {
+    while (J->maxslot < pt->numparams)
+      J->base[J->maxslot++] = TREF_NIL;
+    J->base[pt->numparams] = TREF_NIL;
+    J->maxslot = pt->numparams + 1;
+  }
+#endif
 }
 
 /* Record entry to a Lua function. */
@@ -2573,6 +2585,30 @@ void lj_record_ins(jit_State *J)
       J->base[ra++] = TREF_NIL;
     if (rc >= J->maxslot) J->maxslot = rc+1;
     break;
+  case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
+  case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+  case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+  case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+  case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+  case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+  case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+  case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31: {
+#ifdef STARVEJIT
+    uint32_t kidx = ((uint32_t)(op - BC_KEXT0) << 16) + rc;
+    cTValue *tv = &J->pt->kext[kidx];
+    if (tvisstr(tv))
+      rc = lj_ir_kstr(J, strV(tv));
+    else if (tvisnum(tv))
+      rc = lj_ir_knum(J, numV(tv));
+    else if (tvispri(tv))
+      rc = TREF_PRI(itype2irt(tv));
+    else
+      lj_trace_err(J, LJ_TRERR_NYIBC);
+#else
+    lj_trace_err(J, LJ_TRERR_NYIBC);
+#endif
+    break;
+  }
 #if LJ_HASFFI
   case BC_KCDATA:
     rc = lj_ir_kgc(J, proto_kgc(J->pt, ~(ptrdiff_t)rc), IRT_CDATA);

@@ -259,3 +259,4 @@ host/buildvm_lib.o: host/buildvm_lib.c host/buildvm.h lj_def.h lua.h luaconf.h \
 host/buildvm_peobj.o: host/buildvm_peobj.c host/buildvm.h lj_def.h lua.h \
  luaconf.h lj_arch.h lj_bc.h lj_def.h lj_arch.h
 host/minilua.o: host/minilua.c
+sj_luac51.o: sj_luac51.h $(wildcard luac51/*.inc) lj_obj.h lj_bc.h lj_lex.h lj_ffdef.h

@@ -26,6 +26,7 @@
 #include "lj_char.h"
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
+#include "sj_luac51.h"
 
 /* Lua lexer token names. */
 static const char *const tokennames[] = {
@@ -543,6 +544,7 @@ int lj_lex_setup(lua_State *L, LexState *ls)
 void lj_lex_cleanup(lua_State *L, LexState *ls)
 {
   global_State *g = G(L);
+  if (ls->sj_l51_root || ls->sj_l51_tr) sj_luac51_cleanup(ls);
   lj_mem_freevec(g, ls->bcstack, ls->sizebcstack, BCInsLine);
   lj_mem_freevec(g, ls->vstack, ls->sizevstack, VarInfo);
   lj_buf_free(g, &ls->sb);

@@ -1727,6 +1727,11 @@ static GCproto *fs_finish(LexState *ls)
   pt = (GCproto *)lj_mem_newgco(L, (MSize)sizept);
   pt->gct = ~LJ_TPROTO;
   pt->sizept = (MSize)sizept;
+  pt->kext = NULL;
+  pt->sizekext = 0;
+  pt->sj_luac51 = NULL;
+  pt->sj_luac51_len = pt->sj_luac51_offset = 0;
+  pt->sj_flags = 0;
   pt->trace = 0;
   pt->flags = (uint8_t)(fs->flags & ~(PROTO_HAS_RETURN|PROTO_FIXUP_RETURN));
   pt->numparams = fs->numparams;

@@ -46,6 +46,7 @@
 #include "lj_parse.c"
 #include "lj_bcread.c"
 #include "lj_bcwrite.c"
+#include "sj_luac51.c"
 #include "lj_load.c"
 #include "lj_ctype.c"
 #include "lj_cdata.c"
