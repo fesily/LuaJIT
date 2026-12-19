@@ -15,11 +15,11 @@ def verify(name):
     if name not in NAMES:
         raise SystemExit("Unknown feature " + name)
     for prefix in ("refs/heads/", "refs/remotes/origin/"):
-        ref = prefix + "feature/" + name
+        ref = prefix + "starvejit/feature/" + name
         if subprocess.run(["git", "show-ref", "--verify", "--quiet", ref]).returncode == 0:
             break
     else:
-        raise SystemExit("Missing branch feature/" + name)
+        raise SystemExit("Missing branch starvejit/feature/" + name)
     commit = git("rev-parse", ref)
     if git("show", "-s", "--format=%P", commit) != BASE:
         raise SystemExit("Unexpected parent of " + ref)
