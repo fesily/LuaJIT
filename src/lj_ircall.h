@@ -131,6 +131,14 @@ typedef struct CCallInfo {
 #define IRCALLCOND_BUFFFI(x)		NULL
 #endif
 
+#if LJ_OPT_STRING_CASE && LJ_HASJIT
+#define IRCALL_STRING_CASE(_) \
+  _(ANY, lj_str_lower_fast, 2, FA, STR, CCI_L|CCI_T) \
+  _(ANY, lj_str_upper_fast, 2, FA, STR, CCI_L|CCI_T)
+#else
+#define IRCALL_STRING_CASE(_)
+#endif
+
 #if LJ_SOFTFP
 #define XA_FP		CCI_XA
 #define XA2_FP		(CCI_XA+CCI_XA)
@@ -176,6 +184,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_buf_putmem,		3,   S, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr,		2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putchar,		2,  FL, PGC, CCI_T) \
+  IRCALL_STRING_CASE(_) \
   _(ANY,	lj_buf_putstr_reverse,	2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr_lower,	2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr_upper,	2,  FL, PGC, CCI_T) \
