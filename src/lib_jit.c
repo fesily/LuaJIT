@@ -407,6 +407,15 @@ LJLIB_CF(jit_util_traceexitstub)
 }
 
 /* local addr = jit.util.ircalladdr(idx) */
+LJLIB_CF(jit_util_mcodeinfo)
+{
+  jit_State *J = L2J(L);
+  lua_pushnumber(L, (lua_Number)J->szallmcarea);
+  lua_pushnumber(L, (lua_Number)J->sj_mcfree_bytes);
+  lua_pushnumber(L, (lua_Number)J->sj_reclaimed);
+  return 3;
+}
+
 LJLIB_CF(jit_util_ircalladdr)
 {
   uint32_t idx = (uint32_t)lj_lib_checkint(L, 1);

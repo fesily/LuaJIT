@@ -107,6 +107,10 @@ typedef struct GG_State {
 #endif
   ASMFunction dispatch[GG_LEN_DISP];	/* Instruction dispatch tables. */
   BCIns bcff[GG_NUM_ASMFF];		/* Bytecode for ASM fast functions. */
+  struct MCFreeBlock *sj_mcbin_head[24]; /* O(1) segregated MCode free-block bins. */
+  uint32_t sj_mcbin_mask;                /* Bitmask of non-empty MCode free-block bins. */
+  uint8_t sj_mchuge_boot_done;           /* 1 once boot-time 2MB THP pool attempted (never mid-tick). */
+  struct MCHugeSuper *sj_mchuge;         /* 2 MB huge-page Tier-2 MCode superblocks. */
 } GG_State;
 
 #define GG_OFS(field)	((int)offsetof(GG_State, field))

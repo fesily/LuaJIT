@@ -174,6 +174,10 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
   jit_State *J = G2J(g);
   if (T->traceno) {
     lj_gdbjit_deltrace(J, T);
+    if (J->sj_mcslabs) {
+      J->sj_reclaimed += lj_mcode_free_block(J, T->mcode, T->sj_mcode_alloc_sz);
+      J->sj_reclaimed += lj_mcode_free_block(J, T->sj_mcode_kbot, T->sj_mcode_kbot_sz);
+    }
     if (T->traceno < J->freetrace)
       J->freetrace = T->traceno;
     setgcrefnull(J->trace[T->traceno]);
@@ -368,6 +372,7 @@ void lj_trace_freestate(global_State *g)
   }
 #endif
   lj_mcode_free(J);
+  lj_mcode_huge_free_all(J);
   lj_mem_freevec(g, J->snapmapbuf, J->sizesnapmap, SnapEntry);
   lj_mem_freevec(g, J->snapbuf, J->sizesnap, SnapShot);
   lj_mem_freevec(g, J->irbuf + J->irbotlim, J->irtoplim - J->irbotlim, IRIns);
@@ -595,6 +600,7 @@ static int trace_abort(jit_State *J)
 
   J->postproc = LJ_POST_NONE;
   lj_mcode_abort(J);
+  if (e != LJ_TRERR_MCODELM) J->sj_mcres_minneed = 0;
   if (J->curfinal) {
     lj_trace_free(J2G(J), J->curfinal);
     J->curfinal = NULL;

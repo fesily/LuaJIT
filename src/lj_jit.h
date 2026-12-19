@@ -263,6 +263,9 @@ typedef struct GCtrace {
   GCRef startpt;	/* Starting prototype. */
   MRef startpc;		/* Bytecode PC of starting instruction. */
   BCIns startins;	/* Original bytecode of starting instruction. */
+  MSize sj_mcode_alloc_sz;	/* Exact reserved MCode span: mctoporig - mcode. */
+  MSize sj_mcode_kbot_sz;	/* Size of bottom constant pool (emit_loadk64). */
+  MCode *sj_mcode_kbot;		/* Base of bottom constant pool (or NULL). */
   MSize szmcode;	/* Size of machine code. */
   MCode *mcode;		/* Start of machine code. */
 #if LJ_ABI_PAUTH
@@ -508,6 +511,19 @@ typedef struct jit_State {
   MCode *mcbot;		/* Bottom of current mcode area. */
   size_t szmcarea;	/* Size of current mcode area. */
   size_t szallmcarea;	/* Total size of all allocated mcode areas. */
+  struct MCSlab *sj_mcslabs;	/* Linked list of all regular MCode slabs. */
+  struct MCSlab *sj_mcres_slab;	/* Currently reserved slab during ASM. */
+  MCode *sj_mcres_bot_orig;	/* Original bottom of reserved free block. */
+  MCode *sj_mcres_bot;		/* Current bottom of reserved block (emit_loadk64). */
+  MCode *sj_mcres_top_orig;	/* Original top of reserved free block. */
+  size_t sj_mcres_minneed;	/* Minimum bytes required on LJ_TRERR_MCODELM retry. */
+  size_t sj_mcfree_bytes;	/* Total free bytes across all regular slabs. */
+  MCode *sj_estub_area;		/* Dedicated 16 KB exit-stub MCode slab. */
+  MCode *sj_estub_cur;		/* Next write cursor in exit-stub slab. */
+  MCode *sj_estub_end;		/* End of exit-stub slab. */
+  size_t sj_estub_size;		/* Size of exit-stub slab in bytes. */
+  uint8_t sj_mc_has_empty;	/* Non-zero if at least one regular slab became 100% empty. */
+  uint64_t sj_reclaimed;
   uintptr_t mcmin, mcmax;	/* Mcode allocation range. */
 
   TValue errinfo;	/* Additional info element for trace errors. */

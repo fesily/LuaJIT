@@ -10,12 +10,21 @@ static MCode *asm_exitstub_gen(ASMState *as, ExitNo group)
 {
   ExitNo i, groupofs = (group*EXITSTUBS_PER_GROUP) & 0xff;
   MCode *target = (MCode *)(void *)lj_vm_exit_handler;
+#ifdef STARVEJIT
+  MCode *mxp = as->J->sj_estub_cur;
+  MCode *mxpstart = mxp;
+  lj_assertA(mxp + ((2+2)*EXITSTUBS_PER_GROUP +
+	     (LJ_GC64 ? 0 : 8) +
+	     (LJ_64 ? 6 : 5)) <= as->J->sj_estub_end,
+	     "dedicated exitstub slab overflow");
+#else
   MCode *mxp = as->mcbot;
   MCode *mxpstart = mxp;
   if (mxp + ((2+2)*EXITSTUBS_PER_GROUP +
 	     (LJ_GC64 ? 0 : 8) +
 	     (LJ_64 ? 6 : 5)) >= as->mctop)
     asm_mclimit(as);
+#endif
   /* Push low byte of exitno for each exit stub. */
   *mxp++ = XI_PUSHi8; *mxp++ = (MCode)groupofs;
   for (i = 1; i < EXITSTUBS_PER_GROUP; i++) {
@@ -40,19 +49,52 @@ static MCode *asm_exitstub_gen(ASMState *as, ExitNo group)
     *mxp++ = XI_GROUP5; *mxp++ = XM_OFS0 + (XOg_JMP<<3) + RID_EBP; mxp += 4;
     *((int32_t *)(mxp-4)) = (int32_t)((group ? as->J->exitstubgroup[0] : mxpstart) - 8 - mxp);
   }
+#ifdef STARVEJIT
+  as->J->sj_estub_cur = mxp;
+#else
   /* Commit the code for this group (even if assembly fails later on). */
   lj_mcode_commitbot(as->J, mxp);
   as->mcbot = mxp;
   as->mclim = as->mcbot + MCLIM_REDZONE;
+#endif
   return mxpstart;
 }
 
 /* Setup all needed exit stubs. */
 static void asm_exitstub_setup(ASMState *as, ExitNo nexits)
 {
-  ExitNo i;
+  ExitNo i, ngroups;
   if (nexits >= EXITSTUBS_PER_GROUP*LJ_MAX_EXITSTUBGR)
     lj_trace_err(as->J, LJ_TRERR_SNAPOV);
+  ngroups = (nexits+EXITSTUBS_PER_GROUP-1)/EXITSTUBS_PER_GROUP;
+#ifdef STARVEJIT
+  {
+    int need = 0;
+    for (i = 0; i < ngroups; i++) {
+      if (as->J->exitstubgroup[i] == NULL) {
+	need = 1;
+	break;
+      }
+    }
+    if (need) {
+      MCode *estub_start = lj_mcode_estub_begin(as->J);
+#if LJ_64
+      if (as->J->exitstubgroup[0] == NULL) {
+	/* Store the two potentially out-of-range targets below group 0. */
+	MCode *mxp = as->J->sj_estub_cur;
+	while ((uintptr_t)mxp & 7) *mxp++ = XI_INT3;
+	*((void **)mxp) = (void *)lj_vm_exit_interp; mxp += 8;
+	*((void **)mxp) = (void *)lj_vm_exit_handler; mxp += 8;
+	as->J->sj_estub_cur = mxp;
+      }
+#endif
+      for (i = 0; i < ngroups; i++)
+	if (as->J->exitstubgroup[i] == NULL)
+	  as->J->exitstubgroup[i] = asm_exitstub_gen(as, i);
+      lj_mcode_estub_end(as->J, estub_start);
+    }
+  }
+#else
 #if LJ_64
   if (as->J->exitstubgroup[0] == NULL) {
     /* Store the two potentially out-of-range targets below group 0. */
@@ -63,9 +105,10 @@ static void asm_exitstub_setup(ASMState *as, ExitNo nexits)
     as->mcbot = mxp;  /* Don't bother to commit, done in asm_exitstub_gen. */
   }
 #endif
-  for (i = 0; i < (nexits+EXITSTUBS_PER_GROUP-1)/EXITSTUBS_PER_GROUP; i++)
+  for (i = 0; i < ngroups; i++)
     if (as->J->exitstubgroup[i] == NULL)
       as->J->exitstubgroup[i] = asm_exitstub_gen(as, i);
+#endif
 }
 
 /* Emit conditional branch to exit for guard.
