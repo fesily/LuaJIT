@@ -905,6 +905,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_LEX_XESC LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Lua 5.1 treats %g and %G as literals in string patterns. */
+#ifndef LUA_COMPAT_PATTERN_G
+#define LUA_COMPAT_PATTERN_G (LUAJIT_ENABLE_LUA51COMPAT && !LJ_52)
+#endif
+
 #ifndef LUA_COMPAT_STRFMT
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
 #endif
