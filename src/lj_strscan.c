@@ -12,6 +12,41 @@
 #include "lj_char.h"
 #include "lj_strscan.h"
 
+#include "sj_msvcr90_strtod.h"
+
+static void sj_strscan_apply_msvcr90(const char *s, MSize len, TValue *o)
+{
+  const char *p = s, *pe = s + len;
+  const char *start;
+  int is_dec_float = 0;
+  MSize body_len;
+  while (p < pe && lj_char_isspace((unsigned char)*p)) p++;
+  if (p < pe && (*p == '+' || *p == '-')) p++;
+  if (p >= pe) return;
+  /* Exclude inf/nan, hex 0x..., and binary 0b... */
+  if (*p >= 'A') return;
+  if (*p == '0' && p + 1 < pe &&
+      (((p[1] | 0x20) == 'x') || ((p[1] | 0x20) == 'b')))
+    return;
+  start = p;
+  while (p < pe && !lj_char_isspace((unsigned char)*p)) {
+    char ch = *p;
+    if (ch == '.' || ch == 'e' || ch == 'E')
+      is_dec_float = 1;
+    p++;
+  }
+  body_len = (MSize)(p - start);
+  if (is_dec_float || body_len >= 16u) {
+    char *endp = NULL;
+    double d = sj_msvcr90_strtod(s, &endp, NULL);
+    if (endp >= p) {
+      while (endp < pe && lj_char_isspace((unsigned char)*endp)) endp++;
+      if (endp == pe && d == d)
+        setnumV(o, d);
+    }
+  }
+}
+
 /* -- Scanning numbers ---------------------------------------------------- */
 
 /*
@@ -376,6 +411,7 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 			   uint32_t opt)
 {
   int32_t neg = 0;
+  const char *original = (const char *)p;
   const uint8_t *pe = p + len;
 
   /* Remove leading space, parse sign and non-numbers. */
@@ -521,6 +557,9 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
       fmt = strscan_bin(sp, o, fmt, opt, ex, neg, dig);
     else
       fmt = strscan_dec(sp, o, fmt, opt, ex, neg, dig);
+
+    if (fmt == STRSCAN_NUM && base == 10)
+      sj_strscan_apply_msvcr90(original, len, o);
 
     /* Try to convert number to integer, if requested. */
     if (fmt == STRSCAN_NUM && (opt & STRSCAN_OPT_TOINT)) {
