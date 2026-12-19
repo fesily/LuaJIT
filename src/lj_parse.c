@@ -25,6 +25,7 @@
 #include "lj_strfmt.h"
 #include "lj_lex.h"
 #include "lj_parse.h"
+#include "lj_bcdump.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
 
@@ -1786,6 +1787,9 @@ static GCproto *fs_finish(LexState *ls)
   fs_fixup_uv1(fs, pt, (uint16_t *)((char *)pt + ofsuv));
   fs_fixup_line(fs, pt, (void *)((char *)pt + ofsli), numline);
   fs_fixup_var(ls, pt, (uint8_t *)((char *)pt + ofsdbg), ofsvar);
+#if LUA_COMPAT_ARG51
+  if (fs->need_vararg) lj_bc_patcharg(pt);
+#endif
 
   lj_vmevent_send(G(L), BC,
     setprotoV(V, V->top++, pt);
@@ -3217,9 +3221,7 @@ static int parse_stmt(LexState *ls)
 static void add_argstmt(LexState* ls)
 {
   ExpDesc argtab, key, val, en;
-#if LUA_COMPAT_ARG51
-  ExpDesc nfield;
-#elif LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
   ExpDesc selectfn, hasharg, nfield;
 #endif
   FuncState *fs = ls->fs;
@@ -3227,10 +3229,7 @@ static void add_argstmt(LexState* ls)
   BCIns *ip;
   BCReg argslot;
   BCReg base;
-#if LUA_COMPAT_ARG51
-  BCPos pc;
-  GCstr *n_name = lj_parse_keepstr(ls, "n", sizeof("n")-1);
-#elif LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
   BCLine line = ls->linenumber;
   BCReg callbase, hashslot, vargslot;
   BCPos pc, pcvarg;
@@ -3272,14 +3271,7 @@ static void add_argstmt(LexState* ls)
   ip = &fs->bcbase[pc].ins;
   setbc_d(ip, 3|(hsize2hbits(1)<<11));
 
-#if LUA_COMPAT_ARG51
-  /* Reuse the first MULTRES slot after TSETM. No global lookup or call. */
-  lj_assertFS(base == fs->numparams+1, "bad VARG count slot");
-  expr_init(&nfield, VKSTR, 0);
-  nfield.u.sval = n_name;
-  bcemit_ABC(fs, BC_VARG, base, 2, BC_VARG_COUNT);
-  bcemit_ABC(fs, BC_TSETS, base, argslot, const_str(fs, &nfield));
-#elif LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
   expr_init(&selectfn, VGLOBAL, 0);
   selectfn.u.sval = select_name;
   expr_init(&hasharg, VKSTR, 0);
@@ -3292,6 +3284,12 @@ static void add_argstmt(LexState* ls)
   vargslot = hashslot + 1;
   bcreg_reserve(fs, (BCReg)(vargslot - fs->freereg + 1));
 
+#if LUA_COMPAT_ARG51
+  /* A stock VM ignores this marker and executes select("#", ...).
+  ** Native prototypes are specialized once all constants are finalized.
+  */
+  bcemit_AD(fs, BC_MOV, 0, 0);
+#endif
   bcemit_AD(fs, BC_GGET, callbase, const_str(fs, &selectfn));
   bcemit_AD(fs, BC_KSTR, hashslot, const_str(fs, &hasharg));
   pcvarg = bcemit_ABC(fs, BC_VARG, vargslot, 2, fs->numparams);

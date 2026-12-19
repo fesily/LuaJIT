@@ -27,7 +27,7 @@
 #define BCMAX_C		0xff
 #define BCMAX_D		0xffff
 #define BCBIAS_J	0x8000
-/* VARG A 2 255 writes the frame's vararg count to A = numparams+1.
+/* Runtime only. VARG A 2 255 writes the frame's vararg count to A = numparams+1.
 ** C is otherwise numparams, always below LJ_MAX_SLOTS.
 */
 #define BC_VARG_COUNT	BCMAX_C

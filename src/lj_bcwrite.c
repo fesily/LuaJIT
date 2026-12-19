@@ -297,6 +297,22 @@ static char *bcwrite_bytecode(BCWriteCtx *ctx, char *p, GCproto *pt)
 #endif
   p = lj_buf_wmem(p, proto_bc(pt)+1, nbc*(MSize)sizeof(BCIns));
   UNUSED(ctx);
+#if LUA_COMPAT_ARG51
+  /* Only undo the two patched instructions in the unaligned output copy.
+  ** The running prototype must stay specialized, even if the writer fails.
+  */
+  if ((pt->flags & PROTO_VARARG) && nbc >= 10) {
+    BCReg b = pt->numparams+1;
+    BCIns *pc = proto_bc(pt)+ARG51_MARKER_PC;
+    if (pc[0] == BCINS_ABC(BC_VARG, b, 2, BC_VARG_COUNT) &&
+	pc[1] == BCINS_AJ(BC_JMP, b+1, 3)) {
+      BCIns fallback[2];
+      fallback[0] = BCINS_AD(BC_MOV, 0, 0);
+      fallback[1] = BCINS_AD(BC_GGET, b, 0);
+      memcpy(p-(nbc-ARG51_MARKER_PC+1)*sizeof(BCIns), fallback, sizeof(fallback));
+    }
+  }
+#endif
 #if LJ_HASJIT
   /* Unpatch modified bytecode containing ILOOP/JLOOP etc. */
   if ((pt->flags & PROTO_ILOOP) || pt->trace) {

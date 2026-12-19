@@ -825,6 +825,8 @@ if(LUA_COMPAT_ARG51_ON)
 elseif(LUA_COMPAT_VARARG_N)
   set(_lj_arg_mode legacy_n)
 endif()
+set(LUAJIT_ARG51_PEER "" CACHE FILEPATH
+    "Optional unpatched LuaJIT executable with matching bytecode version and frame layout")
 foreach(_lj_arg_vm luajit luajit-arenagc)
   set(_lj_arg_test "${LUAJIT_DIR}/test/compat51/implicit_arg.lua")
   add_test(NAME ${_lj_arg_vm}_implicit_arg
@@ -832,6 +834,24 @@ foreach(_lj_arg_vm luajit luajit-arenagc)
   if(NOT LUAJIT_DISABLE_JIT)
     add_test(NAME ${_lj_arg_vm}_implicit_arg_jit_off
       COMMAND ${_lj_arg_vm} -joff "${_lj_arg_test}" ${_lj_arg_mode})
+  endif()
+  if(LUA_COMPAT_ARG51_ON)
+    set(_arg_bc "${LUAJIT_DIR}/test/compat51/arg_bytecode.lua")
+    add_test(NAME ${_lj_arg_vm}_arg_bytecode COMMAND ${_lj_arg_vm} "${_arg_bc}")
+    if(LUAJIT_ARG51_PEER)
+      set(_modes default)
+      if(NOT LUAJIT_DISABLE_JIT)
+        list(APPEND _modes interpreter)
+      endif()
+      foreach(_mode IN LISTS _modes)
+        set(_name "${_lj_arg_vm}_arg_cross_${_mode}")
+        add_test(NAME ${_name} COMMAND "${CMAKE_COMMAND}"
+          "-DVM=$<TARGET_FILE:${_lj_arg_vm}>" "-DPEER=${LUAJIT_ARG51_PEER}"
+          "-DSCRIPT=${_arg_bc}" "-DPREFIX=${CMAKE_CURRENT_BINARY_DIR}/${_name}-"
+          "-DJIT_FLAG=$<$<STREQUAL:${_mode},interpreter>:-joff>"
+          -P "${LUAJIT_DIR}/test/compat51/arg_bytecode.cmake")
+      endforeach()
+    endif()
   endif()
 endforeach()
 
