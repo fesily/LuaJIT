@@ -7,6 +7,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lj_mjit.h"
 #include "lj_err.h"
 #include "lj_buf.h"
 #include "lj_func.h"
@@ -121,6 +122,10 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   mode |= (g->hookmask & (LUA_MASKLINE|LUA_MASKCOUNT)) ? DISPMODE_INS : 0;
   mode |= (g->hookmask & LUA_MASKCALL) ? DISPMODE_CALL : 0;
   mode |= (g->hookmask & LUA_MASKRET) ? DISPMODE_RET : 0;
+#ifdef STARVEJIT
+  g->sj_mjit_active = (uint8_t)(g->sj_mjit_enabled &&
+    (mode & (DISPMODE_JIT|DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL|DISPMODE_RET|DISPMODE_PROF)) == DISPMODE_JIT);
+#endif
   if (oldmode != mode) {  /* Mode changed? */
     ASMFunction *disp = G2GG(g)->dispatch;
     ASMFunction f_forl, f_iterl, f_itern, f_loop, f_funcf, f_funcv;
@@ -226,10 +231,16 @@ static void setptmode(global_State *g, GCproto *pt, int mode)
 {
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
     pt->flags &= ~PROTO_NOJIT;
+#ifdef STARVEJIT
+    pt->sj_mjit_flags &= ~(uint16_t)SJ_MJIT_F_DISABLED;
+#endif
     lj_trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
   } else {  /* Flush and/or disable JIT compilation. */
     if (!(mode & LUAJIT_MODE_FLUSH))
       pt->flags |= PROTO_NOJIT;
+#ifdef STARVEJIT
+    lj_mjit_flushproto(g, pt, !(mode & LUAJIT_MODE_FLUSH));
+#endif
     lj_trace_flushproto(g, pt);  /* Flush all traces of prototype. */
   }
 }
@@ -262,6 +273,7 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
 #if LJ_HASJIT
   case LUAJIT_MODE_ENGINE:
     if ((mode & LUAJIT_MODE_FLUSH)) {
+      lj_mjit_flushall(g);
       lj_trace_flushall(L);
     } else {
       if (!(mode & LUAJIT_MODE_ON))
