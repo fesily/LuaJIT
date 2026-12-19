@@ -2673,6 +2673,18 @@ void lj_record_ins(jit_State *J)
     break;
 
   case BC_VARG:
+#if LUA_COMPAT_ARG51
+    if (rc == BC_VARG_COUNT) {
+      ptrdiff_t n = frame_delta(J->L->base-1) - ra - LJ_FR2;
+      if (!J->framedepth) {
+	TRef fr = emitir(IRTI(IR_SLOAD), LJ_FR2, IRSLOAD_READONLY|IRSLOAD_FRAME);
+	emitir(IRTGI(IR_EQ), fr, lj_ir_kint(J, (int32_t)frame_ftsz(J->L->base-1)));
+      }
+      J->base[ra] = lj_ir_kint(J, n > 0 ? (int32_t)n : 0);
+      J->maxslot = ra+1;
+      break;
+    }
+#endif
     rec_varg(J, ra, (ptrdiff_t)rb-1);
     break;
 

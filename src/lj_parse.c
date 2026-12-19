@@ -164,6 +164,9 @@ typedef struct FuncState {
 #if LUA_COMPAT_VARARG
   uint8_t need_vararg;		/* Implicit 'arg' is referenced (or captured). */
   uint8_t has_compat_arg;	/* Function has the implicit 5.1 'arg' local. */
+#if LUA_COMPAT_ARG51
+  uint8_t uses_dots;		/* Explicit ... disables the implicit table. */
+#endif
   VarIndex argvidx;		/* Variable index of the implicit 'arg'. */
   BCPos argpc, argpcend;	/* Bytecode range that builds the 'arg' table. */
 #endif
@@ -1737,10 +1740,11 @@ static GCproto *fs_finish(LexState *ls)
   fs_fixup_ret(fs);
 
 #if LUA_COMPAT_VARARG
+#if LUA_COMPAT_ARG51
+  if (fs->uses_dots) fs->need_vararg = 0;
+#endif
   if (fs->argpcend != fs->argpc && !fs->need_vararg) {
-    /* Nothing names the implicit 'arg', so don't build its table on every
-    ** call. The local keeps its slot and debug name, but stays nil.
-    */
+    /* Keep the implicit local's slot and debug name, but leave it nil. */
     BCReg argslot = fs->numparams;
     lj_assertFS(fs->argpcend - fs->argpc >= 2, "bad arg prologue");
     fs->bcbase[fs->argpc].ins = BCINS_AD(BC_KPRI, argslot, VKNIL);
@@ -1823,6 +1827,9 @@ static void fs_init(LexState *ls, FuncState *fs)
 #endif
 #if LUA_COMPAT_VARARG
   fs->need_vararg = 0;
+#if LUA_COMPAT_ARG51
+  fs->uses_dots = 0;
+#endif
   fs->has_compat_arg = 0;
   fs->argvidx = 0;
   fs->argpc = fs->argpcend = 0;
@@ -2347,6 +2354,9 @@ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
     FuncState *fs = ls->fs;
     BCReg base;
     checkcond(ls, fs->flags & PROTO_VARARG, LJ_ERR_XDOTS);
+#if LUA_COMPAT_ARG51
+    fs->uses_dots = 1;  /* PUC clears VARARG_NEEDSARG even in dead code. */
+#endif
     bcreg_reserve(fs, 1);
     base = fs->freereg-1;
     expr_init(v, VCALL, bcemit_ABC(fs, BC_VARG, base, 2, fs->numparams));
@@ -3207,16 +3217,21 @@ static int parse_stmt(LexState *ls)
 static void add_argstmt(LexState* ls)
 {
   ExpDesc argtab, key, val, en;
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51
+  ExpDesc nfield;
+#elif LUA_COMPAT_VARARG_N
   ExpDesc selectfn, hasharg, nfield;
 #endif
   FuncState *fs = ls->fs;
-  BCLine line = ls->linenumber;
   BCInsLine *ilp;
   BCIns *ip;
   BCReg argslot;
   BCReg base;
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51
+  BCPos pc;
+  GCstr *n_name = lj_parse_keepstr(ls, "n", sizeof("n")-1);
+#elif LUA_COMPAT_VARARG_N
+  BCLine line = ls->linenumber;
   BCReg callbase, hashslot, vargslot;
   BCPos pc, pcvarg;
   GCstr *select_name = lj_parse_keepstr(ls, "select", sizeof("select")-1);
@@ -3257,7 +3272,14 @@ static void add_argstmt(LexState* ls)
   ip = &fs->bcbase[pc].ins;
   setbc_d(ip, 3|(hsize2hbits(1)<<11));
 
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51
+  /* Reuse the first MULTRES slot after TSETM. No global lookup or call. */
+  lj_assertFS(base == fs->numparams+1, "bad VARG count slot");
+  expr_init(&nfield, VKSTR, 0);
+  nfield.u.sval = n_name;
+  bcemit_ABC(fs, BC_VARG, base, 2, BC_VARG_COUNT);
+  bcemit_ABC(fs, BC_TSETS, base, argslot, const_str(fs, &nfield));
+#elif LUA_COMPAT_VARARG_N
   expr_init(&selectfn, VGLOBAL, 0);
   selectfn.u.sval = select_name;
   expr_init(&hasharg, VKSTR, 0);

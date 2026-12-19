@@ -81,6 +81,17 @@ IF(LUAJIT_CPU_NOCMOV)
   ADD_DEFINITIONS(-DLUAJIT_CPU_NOCMOV)
 ENDIF()
 
+# Leave the architecture-dependent default in lj_arch.h unless overridden.
+if(DEFINED LUA_COMPAT_ARG51)
+  if(LUA_COMPAT_ARG51)
+    set(_arg51 1)
+  else()
+    set(_arg51 0)
+  endif()
+  add_definitions(-DLUA_COMPAT_ARG51=${_arg51})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLUA_COMPAT_ARG51=${_arg51})
+endif()
+
 IF(LUA_COMPAT_VARARG_N)
   ADD_DEFINITIONS(-DLUA_COMPAT_VARARG_N=1)
 ENDIF()
@@ -239,6 +250,15 @@ IF(LJ_NO_UNWIND_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D NO_UNWIND)
   LIST(APPEND TARGET_ARCH "LUAJIT_NO_UNWIND=1")
 ENDIF()
+unset(LUA_COMPAT_ARG51_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LUA_COMPAT_ARG51
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LUA_COMPAT_ARG51_ON)
+
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
 CHECK_C_SOURCE_COMPILES("
@@ -799,6 +819,22 @@ add_luajit_variant(
 # str_escapes pins Lua 5.1 escape lexing: unknown escapes keep the character
 # (LUA_COMPAT_LEX_XESC), '\x'/'\u'/'\z' stay literal (LUA_COMPAT_LEX_UNICODE
 # off), and an out-of-range decimal escape reports the 5.1 wording.
+set(_lj_arg_mode legacy)
+if(LUA_COMPAT_ARG51_ON)
+  set(_lj_arg_mode puc51)
+elseif(LUA_COMPAT_VARARG_N)
+  set(_lj_arg_mode legacy_n)
+endif()
+foreach(_lj_arg_vm luajit luajit-arenagc)
+  set(_lj_arg_test "${LUAJIT_DIR}/test/compat51/implicit_arg.lua")
+  add_test(NAME ${_lj_arg_vm}_implicit_arg
+    COMMAND ${_lj_arg_vm} "${_lj_arg_test}" ${_lj_arg_mode})
+  if(NOT LUAJIT_DISABLE_JIT)
+    add_test(NAME ${_lj_arg_vm}_implicit_arg_jit_off
+      COMMAND ${_lj_arg_vm} -joff "${_lj_arg_test}" ${_lj_arg_mode})
+  endif()
+endforeach()
+
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
         getlocal_tail_frame load_eof_retry str_escapes str_order51
@@ -811,8 +847,12 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
       _lj_compat51_case MATCHES "^(getlocal_tail_frame|tailcall_debug)$")
     continue() # These cases explicitly require virtual tail frames.
   endif()
+  set(_lj_args)
+  if(_lj_compat51_case MATCHES "^(arg_bug|function_args.*)$")
+    set(_lj_args ${_lj_arg_mode})
+  endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
-    COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua)
+    COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua ${_lj_args})
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
