@@ -208,7 +208,7 @@ SBuf * LJ_FASTCALL lj_strfmt_putptr(SBuf *sb, const void *v)
 }
 
 /* Add quoted string to buffer. */
-static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len, int lua51)
+static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len)
 {
   lj_buf_putb(sb, '"');
   while (len--) {
@@ -216,12 +216,6 @@ static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len, int lua51)
     char *w = lj_buf_more(sb, 4);
     if (c == '"' || c == '\\' || c == '\n') {
       *w++ = '\\';
-    } else if (lua51) {
-      if (c == '\r') {
-	*w++ = '\\'; c = 'r';
-      } else if (c == 0) {
-	*w++ = '\\'; *w++ = '0'; *w++ = '0'; c = '0';
-      }
     } else if (lj_char_iscntrl(c)) {  /* This can only be 0-31 or 127. */
       uint32_t d;
       *w++ = '\\';
@@ -244,7 +238,7 @@ static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len, int lua51)
 #if LJ_HASJIT
 SBuf * LJ_FASTCALL lj_strfmt_putquoted(SBuf *sb, GCstr *str)
 {
-  return strfmt_putquotedlen(sb, strdata(str), str->len, 0);
+  return strfmt_putquotedlen(sb, strdata(str), str->len);
 }
 #endif
 
@@ -277,14 +271,39 @@ static SBuf *strfmt_putfstrlen(SBuf *sb, SFormat sf, const char *s, MSize len)
 }
 
 #if LUA_COMPAT_STRFMT
-/* PUC 5.1 addquoted and the %s path in str_format. */
+/* PUC 5.1 addquoted: only escape quotes, backslashes, LF, CR and NUL. */
+static SBuf *strfmt_putquotedlen51(SBuf *sb, const char *s, MSize len)
+{
+  lj_buf_putb(sb, '"');
+  while (len--) {
+    char c = *s++;
+    char *w = lj_buf_more(sb, 4);
+    switch (c) {
+    case '"': case '\\': case '\n':
+      *w++ = '\\';
+      break;
+    case '\r':
+      *w++ = '\\'; c = 'r';
+      break;
+    case '\0':
+      *w++ = '\\'; *w++ = '0'; *w++ = '0'; c = '0';
+      break;
+    }
+    *w++ = c;
+    sb->w = w;
+  }
+  lj_buf_putb(sb, '"');
+  return sb;
+}
+
+/* PUC 5.1 %s and %q conversions. */
 static SBuf *strfmt_putstr51(SBuf *sb, SFormat sf, GCstr *str)
 {
   const char *s = strdata(str);
   MSize len = str->len;
   const char *nul;
   if (sf & STRFMT_T_QUOTED)
-    return strfmt_putquotedlen(sb, s, len, 1);
+    return strfmt_putquotedlen51(sb, s, len);
   /* Without precision PUC bypasses sprintf for strings of 100+ bytes. */
   if (len >= 100 && STRFMT_PREC(sf) == (MSize)-1)
     return lj_buf_putmem(sb, s, len);
@@ -503,7 +522,7 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 	  s = strdata(str);
 	}
 	if ((sf & STRFMT_T_QUOTED))
-	  strfmt_putquotedlen(sb, s, len, 0);  /* No formatting. */
+	  strfmt_putquotedlen(sb, s, len);  /* No formatting. */
 	else
 	  strfmt_putfstrlen(sb, sf, s, len);
 	break;
