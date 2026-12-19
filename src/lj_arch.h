@@ -887,7 +887,7 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_VARARG LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
-/* PUC 5.1 implicit arg semantics. The count form of VARG uses vm_x64. */
+/* PUC 5.1 implicit arg semantics. The fused prologue uses vm_x64. */
 #ifndef LUA_COMPAT_ARG51
 #define LUA_COMPAT_ARG51 (LJ_DS && LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
 #endif

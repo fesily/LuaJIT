@@ -166,6 +166,7 @@ typedef struct FuncState {
   uint8_t need_vararg;		/* Implicit 'arg' is referenced (or captured). */
   uint8_t has_compat_arg;	/* Function has the implicit 5.1 'arg' local. */
 #if LUA_COMPAT_ARG51
+  uint8_t arg_replaced;	/* A dominating store replaced the unread initial value. */
   uint8_t uses_dots;		/* Explicit ... disables the implicit table. */
 #endif
   VarIndex argvidx;		/* Variable index of the implicit 'arg'. */
@@ -1742,7 +1743,7 @@ static GCproto *fs_finish(LexState *ls)
 
 #if LUA_COMPAT_VARARG
 #if LUA_COMPAT_ARG51
-  if (fs->uses_dots) fs->need_vararg = 0;
+  if (fs->uses_dots || fs->arg_replaced) fs->need_vararg = 0;
 #endif
   if (fs->argpcend != fs->argpc && !fs->need_vararg) {
     /* Keep the implicit local's slot and debug name, but leave it nil. */
@@ -1832,7 +1833,7 @@ static void fs_init(LexState *ls, FuncState *fs)
 #if LUA_COMPAT_VARARG
   fs->need_vararg = 0;
 #if LUA_COMPAT_ARG51
-  fs->uses_dots = 0;
+  fs->uses_dots = fs->arg_replaced = 0;
 #endif
   fs->has_compat_arg = 0;
   fs->argvidx = 0;
@@ -2682,6 +2683,9 @@ static void parse_call_assign(LexState *ls)
 {
   FuncState *fs = ls->fs;
   LHSVarList vl;
+#if LUA_COMPAT_ARG51
+  int unread = fs->has_compat_arg && !fs->need_vararg;
+#endif
   BCReg xpc = expr_primary_nav(ls, &vl.v, EXPR_F_NORES);
   if (vl.v.k == VCALL) {  /* Function call statement. */
     setbc_b(bcptr(fs, &vl.v), 1);  /* No results. */
@@ -2690,8 +2694,20 @@ static void parse_call_assign(LexState *ls)
     /* Safe navigation is incompatible with parallel assignment. */
     checkcond(ls, xpc == NO_JMP || ls->tok != ',', LJ_ERR_XSYNTAX);
     if (!parse_compound(ls, &vl.v)) {
+#if LUA_COMPAT_ARG51
+      /* Undo only the lookup of a plain, unconditional assignment target.
+      ** RHS reads and upvalue captures can set need_vararg again. Keep
+      ** parallel stores, branches, loops and possible jumps conservative.
+      */
+      int replace = unread && vl.v.k == VLOCAL && vl.v.u.s.aux == fs->argvidx &&
+                    ls->tok == '=' && !fs->bl->prev && !(fs->bl->flags & FSCOPE_GOLA);
+      if (replace) fs->need_vararg = 0;
+#endif
       vl.prev = NULL;
       parse_assignment(ls, &vl, 1);
+#if LUA_COMPAT_ARG51
+      if (replace && !fs->need_vararg) fs->arg_replaced = 1;
+#endif
     }
   }
   if (xpc != NO_JMP) jmp_tohere(fs, xpc);

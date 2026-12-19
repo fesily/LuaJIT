@@ -3879,6 +3879,18 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   /* -- Table ops --------------------------------------------------------- */
 
+#if LUA_COMPAT_ARG51
+  case BC_ARG:
+    |  mov L:RB, SAVE_L
+    |  mov L:RB->base, BASE
+    |  mov SAVE_PC, PC
+    |  mov CARG1, L:RB
+    |  call extern lj_tab_arg51
+    |  mov BASE, L:RB->base
+    |  add PC, 32		// Skip the remaining eight fallback instructions.
+    |  ins_next
+    break;
+#endif
   case BC_TNEW:
     |  ins_AD	// RA = dst, RD = hbits|asize
     |  mov L:RB, SAVE_L
@@ -4627,10 +4639,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_VARG:
     |  ins_ABC	// RA = base, RB = nresults+1, RC = numparams
-#if LUA_COMPAT_ARG51
-    |  cmp RCd, BC_VARG_COUNT
-    |  je >8
-#endif
     |  lea TMPR, [BASE+RC*8+(16+FRAME_VARG)]
     |  lea RA, [BASE+RA*8]
     |  sub TMPR, [BASE-8]
@@ -4694,24 +4702,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov RA, L:RB->top
     |  add TMPR, BASE
     |  jmp <6
-#if LUA_COMPAT_ARG51
-    |8:  // A = numparams+1. Clamp missing fixed arguments to zero.
-    |  mov RBd, [BASE-8]
-    |  sub RBd, 8+FRAME_VARG
-    |  shr RBd, 3
-    |  sub RBd, RAd
-    |  jnb >9
-    |  xor RBd, RBd
-    |9:
-    |.if DUALNUM
-    |  setint RB
-    |  mov [BASE+RA*8], RB
-    |.else
-    |  cvtsi2sd xmm0, RBd
-    |  movsd qword [BASE+RA*8], xmm0
-    |.endif
-    |  ins_next
-#endif
     break;
 
   /* -- Returns ----------------------------------------------------------- */

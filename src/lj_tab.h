@@ -53,6 +53,10 @@ static LJ_AINLINE Node *hashmask(const GCtab *t, uint32_t hash)
 #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
 #define hsize2hmask(s)  ((s) ? (1u <<hsize2hbits(nhash)) - 1 : 0)
 
+#if LUA_COMPAT_ARG51
+LJ_FUNC GCtab *lj_tab_argtemplate(lua_State *L, GCproto *pt, uint32_t count);
+LJ_FUNCA void lj_tab_arg51(lua_State *L);
+#endif
 LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
 LJ_FUNC GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h);
 #if LJ_HASJIT

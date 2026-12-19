@@ -311,8 +311,7 @@ void lj_bc_patcharg(GCproto *pt)
       bc[9] == BCINS_ABC(BC_TSETS, b, a, 2) &&
       bcread_argkey(pt, 0, "select") && bcread_argkey(pt, 1, "#") &&
       bcread_argkey(pt, 2, "n")) {
-    bc[ARG51_MARKER_PC] = BCINS_ABC(BC_VARG, b, 2, BC_VARG_COUNT);
-    bc[ARG51_MARKER_PC+1] = BCINS_AJ(BC_JMP, b+1, 3);  /* Skip to TSETS. */
+    bc[1] = BCINS_AD(BC_ARG, a, 2);  /* KGC[2] is "n". */
   }
 }
 #endif

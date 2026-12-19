@@ -696,6 +696,17 @@ function(add_luajit_variant)
   add_buildvm_target_for_variant(${buildvm_target} "${variant_binary_dir}" vmdef.lua vmdef ${SRC_LJLIB})
 
   set(variant_vmdef_lua "${variant_binary_dir}/vmdef.lua")
+  if(LUA_COMPAT_ARG51_ON)
+    foreach(_case arg_replace arg_template)
+      set(_script "${LUAJIT_DIR}/test/compat51/${_case}.lua")
+      add_test(NAME ${LJVAR_EXE_TARGET}_${_case}
+        COMMAND ${LJVAR_EXE_TARGET} "${_script}" "${variant_vmdef_lua}")
+      if(NOT LUAJIT_DISABLE_JIT)
+        add_test(NAME ${LJVAR_EXE_TARGET}_${_case}_jit_off
+          COMMAND ${LJVAR_EXE_TARGET} -joff "${_script}" "${variant_vmdef_lua}")
+      endif()
+    endforeach()
+  endif()
   add_stale_generated_header_guard("clear-stale-headers-${LJVAR_NAME}" "${variant_binary_dir}")
 
   set(variant_deps
