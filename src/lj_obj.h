@@ -903,6 +903,7 @@ typedef struct global_State {
 #if LJ_DS_REGISTRY2
   TValue registry2tv;	/* Anchor for the private registry. */
 #endif
+  lua_PRNG mathprng;  /* Optional host source, separate from the VM PRNG. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
