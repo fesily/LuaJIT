@@ -1435,6 +1435,29 @@ static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
   emitir(IRTGI(IR_ABC), asizeref, ikey);  /* Emit regular bounds check. */
 }
 
+#if LUA_COMPAT_TABLE_ITERATION
+/* Prove a positive lower bound for common one-based index expressions.
+** The regular ABC still checks the upper bound. */
+static int rec_idx_positive(jit_State *J, TRef key)
+{
+  IRRef ref = tref_ref(key);
+  IRIns *ir = IR(ref);
+  int32_t ofs = 0;
+  if (ir->o == IR_KINT) return ir->i > 0;
+  if (ir->o == IR_ADD && irref_isk(ir->op2)) {
+    ofs = IR(ir->op2)->i;
+    ref = ir->op1;
+    ir = IR(ref);
+  }
+  if (ir->o == IR_BAND && irref_isk(ir->op2) && ofs > 0)
+    return (uint32_t)IR(ir->op2)->i <= (uint32_t)(INT32_MAX-ofs);
+  if (ref == J->scev.idx && J->scev.dir && J->scev.start &&
+      irt_isint(J->scev.t) && ir->o == IR_SLOAD)
+    return (int64_t)IR(J->scev.start)->i + ofs > 0;
+  return 0;
+}
+#endif
+
 /* Record indexed key lookup. */
 static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 			IRType1 *rbguard)
@@ -1458,6 +1481,33 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     if ((MSize)k < LJ_MAX_ASIZE) {  /* Potential array key? */
       TRef ikey = lj_opt_narrow_index(J, key);
       TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+#if LUA_COMPAT_TABLE_ITERATION
+      if (k > 0 && (MSize)k < t->asize) {  /* Currently an array key (1-based)? */
+	TRef arrayref;
+	if (rec_idx_positive(J, ikey)) {
+	  rec_idx_abc(J, asizeref, ikey, t->asize);
+	} else {
+	  /* One unsigned comparison covers both bounds. Keep the
+	  ** underflow guard on the loop-invariant array size. */
+	  TRef minusone = lj_ir_kint(J, -1);
+	  TRef limit, offset;
+	  emitir(IRTGI(IR_GT), asizeref, lj_ir_kint(J, 0));
+	  limit = emitir(IRTI(IR_ADD), asizeref, minusone);
+	  offset = emitir(IRTI(IR_ADD), ikey, minusone);
+	  emitir(IRTGI(IR_ABC), limit, offset);
+	}
+	arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+	return emitir(IRT(IR_AREF, IRT_PGC), arrayref, ikey);
+      } else {  /* Currently not in array (may be an array extension or key 0)? */
+	if (k == 0) {
+	  emitir(IRTGI(IR_EQ), ikey, lj_ir_kint(J, 0));
+	  key = lj_ir_knum_zero(J);  /* Guarded above, including -0. */
+	} else {
+	  emitir(IRTGI(IR_ULE), asizeref, ikey);  /* Inv. bounds check. */
+	}
+	/* And continue with the hash lookup. */
+      }
+#else
       if ((MSize)k < t->asize) {  /* Currently an array key? */
 	TRef arrayref;
 	rec_idx_abc(J, asizeref, ikey, t->asize);
@@ -1469,6 +1519,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 	  key = lj_ir_knum_zero(J);  /* Canonicalize 0 or +-0.0 to +0.0. */
 	/* And continue with the hash lookup. */
       }
+#endif
     } else if (!tref_isk(key)) {
       /* We can rule out const numbers which failed the integerness test
       ** above. But all other numbers are potential array keys.

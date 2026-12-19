@@ -220,6 +220,16 @@ static GCtab *bcread_ktab(LexState *ls)
       bcread_ktabk(ls, lj_tab_set(ls->L, t, &key), t);
     }
   }
+#if LUA_COMPAT_TABLE_ITERATION
+  /* A stock LuaJIT template can carry key zero in its array. */
+  if (narray && !tvisnil(arrayslot(t, 0))) {
+    TValue v = *arrayslot(t, 0);
+    setnilV(arrayslot(t, 0));
+    copyTV(ls->L, lj_tab_setint(ls->L, t, 0), &v);
+  } else if (nhash == 1) {
+    tab_singleton(t);
+  }
+#endif
   return t;
 }
 
