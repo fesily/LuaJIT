@@ -1,5 +1,8 @@
 local has_ffi, ffi = pcall(require, "ffi")
 local compat_vararg_n = has_ffi and ffi.abi("compat_vararg_n")
+    or arg[1] == "puc51" or arg[1] == "legacy_n"
+
+local puc51 = has_ffi and ffi.abi("compat_arg51") or arg[1] == "puc51"
 
 local function assert_compat_argn(value, expected)
     if compat_vararg_n then
@@ -56,6 +59,7 @@ local function test1(...)
     until true
 end
 local function test3(a,b,...)
+    if puc51 then assert(arg == nil) return end
     assert(arg)
     assert_compat_argn(rawget(arg, "n"), select("#", ...))
 end

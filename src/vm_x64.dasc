@@ -3879,6 +3879,18 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   /* -- Table ops --------------------------------------------------------- */
 
+#if LUA_COMPAT_ARG51
+  case BC_ARG:
+    |  mov L:RB, SAVE_L
+    |  mov L:RB->base, BASE
+    |  mov SAVE_PC, PC
+    |  mov CARG1, L:RB
+    |  call extern lj_tab_arg51
+    |  mov BASE, L:RB->base
+    |  add PC, 32		// Skip the remaining eight fallback instructions.
+    |  ins_next
+    break;
+#endif
   case BC_TNEW:
     |  ins_AD	// RA = dst, RD = hbits|asize
     |  mov L:RB, SAVE_L

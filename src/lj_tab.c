@@ -13,6 +13,7 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#include "lj_frame.h"
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -723,3 +724,34 @@ MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
 }
 #endif
 
+#if LUA_COMPAT_ARG51
+/* Only reached for the fully matched implicit arg prologue. */
+GCtab *lj_tab_argtemplate(lua_State *L, GCproto *pt, uint32_t count)
+{
+  GCtab *t = lj_tab_new(L, count ? count+1 : 0, 1);
+  GCstr *key = gco2str(proto_kgc(pt, ~(ptrdiff_t)2));
+  /* Only key of a fresh hash. Its main position is guaranteed empty. */
+  Node *node = hashstr(t, key);
+  setstrV(L, &node->key, key);
+  setintV(&node->val, (int32_t)count);
+  lj_gc_anybarriert(L, t);
+  return t;
+}
+
+void lj_tab_arg51(lua_State *L)
+{
+  GCproto *pt = curr_proto(L);
+  BCReg a = pt->numparams;
+  GCtab *t;
+  TValue *src;
+  ptrdiff_t n = frame_delta(L->base-1) - a - 1 - LJ_FR2;
+  uint32_t count = n > 0 ? (uint32_t)n : 0;
+  L->top = L->base+a;
+  lj_gc_check(L);
+  t = lj_tab_argtemplate(L, pt, count);
+  settabV(L, L->base+a, t);
+  L->top = L->base+a+1;
+  src = L->base-1-LJ_FR2-count;
+  if (count) memcpy(tvref(t->array)+1, src, count*sizeof(TValue));
+}
+#endif

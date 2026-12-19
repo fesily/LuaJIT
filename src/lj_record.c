@@ -2616,6 +2616,37 @@ void lj_record_ins(jit_State *J)
     rc = lj_record_idx(J, &ix);
     break;
 
+#if LUA_COMPAT_ARG51
+  case BC_ARG: {
+    TRef tab, ref;
+    GCtab *kt;
+    ptrdiff_t n = frame_delta(J->L->base-1) - ra - 1 - LJ_FR2;
+    ptrdiff_t i;
+    if (!J->framedepth) lj_trace_err(J, LJ_TRERR_NYIBC);
+    if (n < 0) n = 0;
+    if (n >= LJ_MAX_JSLOTS) lj_trace_err(J, LJ_TRERR_STACKOV);
+    /* A trace-owned constant template makes both n and asize immutable
+    ** until the first conflicting store. TDUP preserves table identity.
+    */
+    kt = lj_tab_argtemplate(J->L, J->pt, (uint32_t)n);
+    tab = emitir(IRTG(IR_TDUP, IRT_TAB), lj_ir_ktab(J, kt), 0);
+    if (n) {
+      TRef arr = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
+      for (i = 0; i < n; i++) {
+        TRef v = getslot(J, i-n-1-LJ_FR2);
+        if (v == TREF_NIL) continue;
+        ref = emitir(IRT(IR_AREF, IRT_PGC), arr, lj_ir_kint(J, (int32_t)i+1));
+        if (!LJ_DUALNUM && tref_isinteger(v)) v = lj_ir_tonum(J, v);
+        emitir(IRT(IR_ASTORE, tref_type(v)), ref, v);
+        if (tref_isgcv(v)) emitir(IRT(IR_TBAR, IRT_NIL), tab, 0);
+      }
+    }
+    J->maxslot = ra+1;
+    rc = tab;
+    J->needsnap = 1;
+    break;
+  }
+#endif
   case BC_TSETM:
     rec_tsetm(J, ra, (BCReg)(J->L->top - J->L->base), (int32_t)rcv->u32.lo);
     J->maxslot = ra;  /* The table slot at ra-1 is the highest used slot. */

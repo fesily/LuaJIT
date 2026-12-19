@@ -1,5 +1,8 @@
 local has_ffi, ffi = pcall(require, "ffi")
 local compat_vararg_n = has_ffi and ffi.abi("compat_vararg_n")
+    or arg[1] == "puc51" or arg[1] == "legacy_n"
+
+local puc51 = has_ffi and ffi.abi("compat_arg51") or arg[1] == "puc51"
 
 local function assert_compat_argn(value, expected)
     if compat_vararg_n then
@@ -39,15 +42,21 @@ do
 end
 
 local function trailing_nil(...)
-    return arg[1], arg[2], arg[3], arg[4], rawget(arg, "n"), select("#", ...)
+    return arg[1], arg[2], arg[3], arg[4], rawget(arg, "n")
 end
 
 do
-    local v1, v2, v3, v4, argn, count = trailing_nil(nil, 2, nil, nil)
+    local v1, v2, v3, v4, argn = trailing_nil(nil, 2, nil, nil)
     assert(v1 == nil)
     assert(v2 == 2)
     assert(v3 == nil)
     assert(v4 == nil)
     assert_compat_argn(argn, 4)
+    local function mixed(...)
+        local function capture() return arg end
+        return capture(), select("#", ...)
+    end
+    local t, count = mixed(nil, 2, nil, nil)
     assert(count == 4)
+    if puc51 then assert(t == nil) else assert(t[2] == 2) end
 end
