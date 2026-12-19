@@ -1,13 +1,13 @@
 # StarveJIT 功能分支
 
-所有 feature/* 的唯一父提交都是官方 [LuaJIT 2.1 b82d612f](https://github.com/LuaJIT/LuaJIT/commit/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180)。upstream 保存该基线，starvejit 保存原仓库 [88885cf9 的 vm/](https://github.com/f1sherb0y/StarveJIT/tree/88885cf9eed7fe84195a353a3eeb46c8232f019a/vm) 全量实现。feature-index-v2 只添加说明、复测工具和结果。
+所有 feature/* 的唯一父提交都是官方 [LuaJIT 2.1 b82d612f](https://github.com/LuaJIT/LuaJIT/commit/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180)。upstream 保存该基线，starvejit 保存原仓库 [88885cf9 的 vm/](https://github.com/f1sherb0y/StarveJIT/tree/88885cf9eed7fe84195a353a3eeb46c8232f019a/vm) 全量实现。feature-index-v3 只添加说明、复测工具和结果。
 
 ## 使用
 
 从 bundle 普通克隆时，其他分支在 origin 下。以下命令在独立目录编译一个功能，不影响原工作树。
 
 ```sh
-git clone -b feature-index-v2 LuaJIT-features-v2.bundle ports
+git clone -b feature-index-v3 LuaJIT-features-v3.bundle ports
 cd ports
 git branch -r
 git worktree add --detach ../vm-gc origin/feature/gengc
@@ -20,30 +20,29 @@ src/luajit -e 'print(jit.version)'
 当前云端仓库已建本地分支，可直接将 origin/feature/gengc 改为 feature/gengc。若已经有干净的上游检出，可在其中执行以下命令。
 
 ```sh
-git fetch /workspace/LuaJIT-features-v2.bundle refs/heads/feature/gengc
+git fetch /workspace/LuaJIT-features-v3.bundle refs/heads/feature/gengc
 git switch -c my-gc FETCH_HEAD
 ```
 
-在 feature-index-v2 根目录运行 `python3 verify-features.py gengc pic` 可自动导出、构建并验证指定分支。省略名称可跑全部。每个分支的 features/功能名/ 下有单独的使用说明、来源、授权和测试。不要在未经清理的不同虚拟机分支之间复用构建产物。分支可单独使用，组合时仍可能存在源码冲突、GC 屏障、ABI 或字节码格式差异。
+在 feature-index-v3 根目录运行 `python3 verify-features.py gengc pic` 可自动导出、构建并验证指定分支。省略名称可跑全部。每个分支的 features/功能名/ 下有单独的使用说明、来源、授权和测试。不要在未经清理的不同虚拟机分支之间复用构建产物。分支可单独使用，组合时仍可能存在源码冲突、GC 屏障、ABI 或字节码格式差异。
 
 ## 第二批独立分支
 
 ```sh
-python3 verify-features.py mjit-late direct-call closures shapes mcode
+python3 verify-features.py mjit direct-call closures shapes mcode
 ```
 
-五个分支均以 upstream 为唯一父提交。mjit-late 已包含运行所需的 Tier 1 和最新移植的局部优化，无需预先合并 mjit。详细边界、接口与运行示例见对应分支的 features/名称/README.md 和测试源码。
+五个分支均以 upstream 为唯一父提交。MJIT 编译器、重新启用修复和后期优化统一在 feature/mjit。旧版分支保存在 archive/v2/ 下。详细边界、接口与运行示例见对应分支的 features/名称/README.md 和测试源码。
 
 ## 功能目录
 
 | 分支 | 功能 | 提交 | 使用说明与范围 |
 | --- | --- | --- | --- |
-| `feature/mjit-late` | MJIT 访问点缓存与循环恢复 | fe30b2b3d7 | 独立包含固定参数 Tier 1。移植最新版 GGET、GSET、TGETS、TSETS 的按站点缓存思路，共享 x64 探测代码，核对 hmask 和真实键，沿用原来的 nil、元方法和写屏障路径。移植跳转目标处寄存器失效、常量和 MOV 的 RAX 复用及 JLOOP 原指令恢复。 |
+| `feature/mjit` | Method JIT（含后期优化） | 07fdacd40e | 固定参数 Tier 1，含重新启用修复。Linux x64 GC64 单数值模式，使用可读写执行代码区。移植最新版 GGET、GSET、TGETS、TSETS 的按站点缓存思路，共享 x64 探测代码，核对 hmask 和真实键，沿用原来的 nil、元方法和写屏障路径。移植跳转目标处寄存器失效、常量和 MOV 的 RAX 复用及 JLOOP 原指令恢复。 |
 | `feature/direct-call` | C 叶子函数直连 | 469b38cb8e | 采用最新版 SJDirectCFuncDesc 和 starvejit_register_direct_cfunc 接口的受限子集。已注册的纯函数可走 IR_CALLXS，按精确参数数目识别无上值 C 闭包，支持 double、受检查的 int32、布尔值、参数重排，返回单个 double。 |
 | `feature/closures` | 闭包预关闭与录制 | 72f69cfcc2 | 移植最新版解析器的局部写入、循环生存期和多重捕获分析，录制 FNEW 和 UCLO。处理预先存在的开放上值，在关闭上值时限制跨调用读写消除。无法证明安全时退出录制。 |
 | `feature/shapes` | 表形状缓存 | 21f4d2bc4c | 移植最新版形状池、迁移图、键槽索引和 GC 标记。保留原版 Node 布局，C 路径检查共享槽提示，x64 解释器 TGETS 检查最近添加的键。每次均验证边界与实际键，失配使用普通哈希查询。 |
 | `feature/mcode` | 机器码子分配器 | 06cc217f71 | 移植最新版 lj_mcode.c 的 slab、分桶空闲块、相邻区间合并、空页回收和大页策略。跟踪机器码及常量池的实际范围，Trace 被 GC 回收时归还空间。 |
-| `feature/mjit` | Method JIT | 867c626d20 | Linux x64 GC64 单数值模式。通过 require("jit.util").mjitstats() 查看编译次数。以早期 Tier 1 为主体，移植重新启用修复。保留原版表布局，移除游戏 Direct Bridge、Bloom 和尾调用调试依赖。仅固定参数入口，未移植后期 Win64、树遍历和分层桥接优化。使用可读写执行的代码区。 |
 | `feature/pic` | 多态内联缓存 | e644a49f71 | 针对多种方法目标和异构表布局，使用上游机器码生命周期，独立于冷 Trace 回收。 |
 | `feature/eviction` | 冷 Trace 选择性回收 | 42562ccd42 | 达到 maxtrace 或 maxmcode 上限时按活跃度回收。未合入后期机器码子分配器。 |
 | `feature/vararg-trace` | 可变参数展开的 Trace 录制 | 8016db08fc | 录制帧深度为零的多返回值展开，保留普通 LuaJIT 参数语义。 |
@@ -79,19 +78,19 @@ python3 verify-features.py mjit-late direct-call closures shapes mcode
 
 ## 验证范围
 
-Linux x86-64、GCC、静态构建。38 个分支通过各自的功能用例。见 feature-tests.log。性能类测试覆盖执行结果与压力场景，未测量加速比。仅使用受信任的测试输入。没有验证 Windows、ARM、其他构建模式或跨分支组合。
+Linux x86-64、GCC、静态构建。37 个分支通过各自的功能用例。见 feature-tests.log。性能类测试覆盖执行结果与压力场景，未测量加速比。仅使用受信任的测试输入。没有验证 Windows、ARM、其他构建模式或跨分支组合。
 
 另外从 StarveJIT 88885cf9 的 tests/upstream/luajit 目录对每个虚拟机运行 `路径/luajit test.lua -ffi`。未套用 StarveJIT 的跳过清单。原始测试结果见 regression.tsv，编号仅在对应测试清单内有效。
 
-- upstream 通过 406/409。282、284、285 为 lib/contents.lua 对 math、string、table 成员的检查。34 个功能分支与这个基线完全一致。
+- upstream 通过 406/409。282、284、285 为 lib/contents.lua 对 math、string、table 成员的检查。33 个功能分支与这个基线完全一致。
 - stdlib51 通过 408/409，仅 table 成员检查失败。
 - random 通过 405/409，额外失败项 196 检查随机分布。
 - luac51 通过 405/409，额外失败项 210 要求 dump 后重新读取再 dump 的字节完全相同。
 - namespace 改变了 jit 模块发现方式，测试框架仅选择 296 项，通过 291 项。失败项为 base、math、string、table、package.loaded 的成员检查。不能据此判断未选择的 JIT 用例。
 - Method JIT 另外跑过原项目的组合测试。重启编译、表缓存、桥接脚本通过。core_osr 和 waves_soundness 要求额外尾调用栈，tree 要求调试钩子精确计数，独立移植未通过这些断言。组合测试用 jit 和 jit.util 作为 StarveJIT 名称的别名。
 
-mjit-late 使用 STARVEJIT_MJIT=1 和 STARVEJIT_MJIT_HOTFUNC=4 重跑上述 6 个项目测试，结果相同。core_osr 第 316 行缺尾调用栈，tree 第 86 行丢失调用计数，waves_soundness 第 108 行栈层级不符。单独功能用例观察到 139 次缓存命中、2992 次 JIT 闭包构造，C 直连的 10000 次循环与一次回退合计执行 7 次包装函数。这些是单次验证结果，具体计数会变化。
+上述 MJIT 项目测试使用 STARVEJIT_MJIT=1 和 STARVEJIT_MJIT_HOTFUNC=4。core_osr 第 316 行缺尾调用栈，tree 第 86 行丢失调用计数，waves_soundness 第 108 行栈层级不符。单独功能用例观察到 139 次缓存命中、2992 次 JIT 闭包构造，C 直连的 10000 次循环与一次回退合计执行 7 次包装函数。这些是单次验证结果，具体计数会变化。
 
 ## 未覆盖部分
 
-以上是局部移植。完整后期 MJIT 调度、Win64 展开、C 重入与复杂对象 ABI、闭包专用分配、紧凑形状表与模板、机器码校验器、时间预算 GC 和完整调试栈仍未全部拆出。starvejit 保留完整 vm 源码，第一批 33 个分支未改动。
+以上是局部移植。完整后期 MJIT 调度、Win64 展开、C 重入与复杂对象 ABI、闭包专用分配、紧凑形状表与模板、机器码校验器、时间预算 GC 和完整调试栈仍未全部拆出。starvejit 保留完整 vm 源码，除 MJIT 外，其他 36 个功能分支保持原样。
