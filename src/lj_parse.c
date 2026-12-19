@@ -25,6 +25,7 @@
 #include "lj_strfmt.h"
 #include "lj_lex.h"
 #include "lj_parse.h"
+#include "sj_bc_verify.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
 
@@ -1749,6 +1750,7 @@ static GCproto *fs_finish(LexState *ls)
   ls->vtop = fs->vbase;  /* Reset variable stack. */
   ls->fs = fs->prev;
   lj_assertL(ls->fs != NULL || ls->tok == TK_eof, "bad parser state");
+  sj_bc_verify_proto(pt, "lj_parse");
   return pt;
 }
 

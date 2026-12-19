@@ -19,6 +19,7 @@
 #include "lualib.h"
 #endif
 #include "lj_lex.h"
+#include "lj_parse.h"
 #include "lj_bcdump.h"
 #include "lj_state.h"
 #include "lj_strfmt.h"
@@ -387,6 +388,7 @@ GCproto *lj_bcread_proto(LexState *ls)
     setmref(pt->uvinfo, NULL);
     setmref(pt->varinfo, NULL);
   }
+  sj_bc_verify_proto(pt, "lj_bcread");
   return pt;
 }
 
