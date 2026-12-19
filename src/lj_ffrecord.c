@@ -1128,6 +1128,15 @@ static void recff_format(jit_State *J, RecordFFData *rd, TRef hdr, int sbufx)
 	/* NYI: also buffers. */
 	return;
       }
+#if LUA_COMPAT_STRFMT
+      /* Plain %s can truncate at NUL too. Use the same helper for traces
+      ** and constant folding, leaving buffer:putf on its usual path. */
+      if (!sbufx) {
+	trsf = lj_ir_kint(J, (int32_t)(sf | STRFMT_T_LUA51));
+	tr = lj_ir_call(J, IRCALL_lj_strfmt_putfstr, tr, trsf, tra);
+	break;
+      }
+#endif
       if (sf == STRFMT_STR)  /* Shortcut for plain %s. */
 	tr = emitir(IRTG(IR_BUFPUT, IRT_PGC), tr, tra);
       else if ((sf & STRFMT_T_QUOTED))

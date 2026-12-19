@@ -32,6 +32,7 @@ typedef enum FormatType {
 #define STRFMT_T_FP_F	0x0020	/* STRFMT_NUM */
 #define STRFMT_T_FP_G	0x0030	/* STRFMT_NUM */
 #define STRFMT_T_QUOTED	0x0010	/* STRFMT_STR */
+#define STRFMT_T_LUA51	0x0020	/* STRFMT_STR: string.format, not buffer:putf. */
 
 /* Format flags. */
 #define STRFMT_F_LEFT	0x0100
