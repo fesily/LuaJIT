@@ -58,6 +58,42 @@ const char *lj_str_find(const char *s, const char *p, MSize slen, MSize plen)
   return NULL;
 }
 
+#if LJ_OPT_STRING_PATTERNS
+/* Scan backwards in s[0..len-1] for the rightmost occurrence of byte ch.
+** Returns offset right after that ch (in 0..len), or 0 if ch is not found.
+*/
+int32_t lj_str_find_notchar_end(const char *s, MSize len, int32_t ch)
+{
+  const uint8_t *p = (const uint8_t *)s;
+  uint8_t c = (uint8_t)ch;
+#if LJ_LE && (defined(__GNUC__) || defined(__clang__))
+  if (len >= 8u) {
+    uint64_t pat = (uint64_t)c * 0x0101010101010101ULL;
+    while (len >= 8u) {
+      uint64_t w, x, hi, z;
+      len -= 8u;
+      memcpy(&w, p + len, 8);
+      x = w ^ pat;
+      /* Exact borrow-free per-byte zero mask: bit 8*k+7 is 1 iff byte k == 0. */
+      hi = (x & 0x7f7f7f7f7f7f7f7fULL) + 0x7f7f7f7f7f7f7f7fULL;
+      z = ~(hi | x | 0x7f7f7f7f7f7f7f7fULL);
+      if (z != 0) {
+        uint32_t pos = 7u - (uint32_t)(__builtin_clzll(z) >> 3);
+        return (int32_t)(len + pos + 1u);
+      }
+    }
+  }
+#endif
+  while (len > 0) {
+    if (p[len - 1u] == c)
+      return (int32_t)len;
+    len--;
+  }
+  return 0;
+}
+
+#endif
+
 /* Check whether a string has a pattern matching character. */
 int lj_str_haspattern(GCstr *s)
 {

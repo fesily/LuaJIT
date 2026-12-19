@@ -224,6 +224,8 @@ HOST_XCFLAGS= -I.
 HOST_XLDFLAGS=
 HOST_XLIBS=
 HOST_ACFLAGS= $(CCOPTIONS) $(HOST_XCFLAGS) $(TARGET_ARCH) $(HOST_CFLAGS)
+# Keep buildvm IR call IDs in sync with the target.
+HOST_ACFLAGS+= $(filter -DLJ_OPT_STRING_PATTERNS=%,$(TARGET_CFLAGS))
 # buildvm bakes GCproto/global_State offsets into the generated interpreter.
 # XCFLAGS already reaches HOST_ACFLAGS through CCOPTIONS; forward the
 # layout-affecting -D subset of TARGET_CFLAGS too (e.g.

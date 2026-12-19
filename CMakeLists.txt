@@ -239,6 +239,25 @@ IF(LJ_NO_UNWIND_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D NO_UNWIND)
   LIST(APPEND TARGET_ARCH "LUAJIT_NO_UNWIND=1")
 ENDIF()
+# Leave the default to lj_arch.h unless explicitly overridden by CMake.
+if(DEFINED LJ_OPT_STRING_PATTERNS)
+  if(LJ_OPT_STRING_PATTERNS)
+    set(_lj_patterns 1)
+  else()
+    set(_lj_patterns 0)
+  endif()
+  add_definitions(-DLJ_OPT_STRING_PATTERNS=${_lj_patterns})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_STRING_PATTERNS=${_lj_patterns})
+endif()
+unset(LJ_OPT_STRING_PATTERNS_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LJ_OPT_STRING_PATTERNS
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_OPT_STRING_PATTERNS_ON)
+
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
 CHECK_C_SOURCE_COMPILES("
@@ -753,6 +772,19 @@ function(add_luajit_variant)
     endif()
     target_link_libraries(${LJVAR_EXE_TARGET} ${LIBS})
     set_target_properties(${LJVAR_EXE_TARGET} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
+
+  set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
+  add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns
+    COMMAND ${LJVAR_EXE_TARGET} "${pattern_test}")
+  if(NOT LUAJIT_DISABLE_JIT)
+    add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${pattern_test}")
+    if(LJ_OPT_STRING_PATTERNS_ON)
+      add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_patterns.lua"
+                "${variant_vmdef_lua}")
+    endif()
   endif()
 
   add_dependencies(${LJVAR_EXE_TARGET} clear-stale-headers-${LJVAR_NAME})
