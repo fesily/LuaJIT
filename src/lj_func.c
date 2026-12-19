@@ -154,6 +154,29 @@ GCfunc *lj_func_newL_empty(lua_State *L, GCproto *pt, GCtab *env)
 }
 
 /* Do a GC check and create a new Lua function with inherited upvalues. */
+GCfunc *sj_func_newL_imm(lua_State *L, GCproto *pt, GCfuncL *parent)
+{
+  G(L)->sj_closed_count++;
+  GCfunc *fn = func_newL(L, pt, tabref(parent->env));
+  GCRef *puv = parent->uvptr;
+  MSize i, nuv = pt->sizeuv;
+  /* NOBARRIER: The GCfunc and newly allocated GCupvals are white. */
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    GCupval *uv;
+    if ((v & PROTO_UV_LOCAL)) {
+      uv = func_emptyuv(L);
+      uv->immutable = ((v / PROTO_UV_IMMUTABLE) & 1);
+      uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
+    } else {
+      uv = &gcref(puv[v])->uv;
+    }
+    setgcref(fn->l.uvptr[i], obj2gco(uv));
+  }
+  fn->l.nupvalues = (uint8_t)nuv;
+  return fn;
+}
+
 GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
 {
   GCfunc *fn;

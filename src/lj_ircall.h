@@ -182,6 +182,8 @@ typedef struct CCallInfo {
   _(BUFFER,	lj_serialize_encode,	2,  FA, STR, CCI_L|CCI_T) \
   _(BUFFER,	lj_serialize_decode,	3,   A, INT, CCI_L|CCI_T) \
   _(ANY,	lj_buf_tostr,		1,  FL, STR, CCI_T) \
+  _(ANY,	sj_func_newL_imm,	3,   A, FUNC, CCI_L|CCI_T) \
+  _(ANY,	lj_func_closeuv,	2,  FS, NIL, CCI_L) \
   _(ANY,	lj_tab_new_ah,		3,   A, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \

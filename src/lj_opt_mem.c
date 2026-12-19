@@ -510,6 +510,15 @@ static AliasRet aa_uref(IRIns *refa, IRIns *refb)
   }
 }
 
+/* Closing upvalues may change both the address and the live value. */
+static IRRef sj_last_uv_barrier(jit_State *J, IRRef lim)
+{
+  IRRef ref;
+  for (ref = J->chain[IR_CALLS]; ref > lim; ref = IR(ref)->prev)
+    if (IR(ref)->op2 == IRCALL_lj_func_closeuv) return ref;
+  return lim;
+}
+
 /* ULOAD forwarding. */
 TRef LJ_FASTCALL lj_opt_fwd_uload(jit_State *J)
 {
@@ -519,6 +528,7 @@ TRef LJ_FASTCALL lj_opt_fwd_uload(jit_State *J)
   IRRef ref;
 
   /* Search for conflicting stores. */
+  lim = sj_last_uv_barrier(J, lim);
   ref = J->chain[IR_USTORE];
   while (ref > lim) {
     IRIns *store = IR(ref);
@@ -550,8 +560,9 @@ TRef LJ_FASTCALL lj_opt_dse_ustore(jit_State *J)
   IRRef val = fins->op2;  /* Stored value reference. */
   IRIns *xr = IR(xref);
   IRRef1 *refp = &J->chain[IR_USTORE];
+  IRRef lim = sj_last_uv_barrier(J, xref);
   IRRef ref = *refp;
-  while (ref > xref) {  /* Search for redundant or conflicting stores. */
+  while (ref > lim) {  /* Search for redundant or conflicting stores. */
     IRIns *store = IR(ref);
     switch (aa_uref(xr, IR(store->op1))) {
     case ALIAS_NO:
@@ -620,8 +631,10 @@ TRef LJ_FASTCALL lj_opt_fwd_fload(jit_State *J)
   IRRef ref;
 
   /* Search for conflicting stores. */
+  if (fid == IRFL_THREAD_OPENUPVAL || fid == IRFL_UV_V)
+    lim = sj_last_uv_barrier(J, lim);
   ref = J->chain[IR_FSTORE];
-  while (ref > oref) {
+  while (ref > lim) {
     IRIns *store = IR(ref);
     switch (aa_fref(J, fins, IR(store->op1))) {
     case ALIAS_NO:   break;  /* Continue searching. */

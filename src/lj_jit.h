@@ -517,6 +517,7 @@ typedef struct jit_State {
   BCLine prev_line;	/* Previous line. */
   int prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
 #endif
+  uint32_t sj_preclosed_uv[8];
 } jit_State;
 
 #ifdef LUA_USE_ASSERT

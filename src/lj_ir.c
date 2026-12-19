@@ -11,6 +11,7 @@
 #include <math.h>
 
 #include "lj_obj.h"
+#include "lj_func.h"
 
 #if LJ_HASJIT
 
