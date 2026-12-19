@@ -72,9 +72,35 @@ static AliasRet aa_table(jit_State *J, IRRef ta, IRRef tb)
   return aa_escape(J, taba, tabb);
 }
 
+#if LJ_OPT_TABLE_REMOVE
+/* A shift reads and rewrites array slots and changes the length. Walk
+** CALLS directly so IR rollback and loop replay need no extra state. */
+static IRRef array_call_limit(jit_State *J, IRRef lim, IRRef tab)
+{
+  IRRef ref;
+  for (ref = J->chain[IR_CALLS]; ref > lim; ref = IR(ref)->prev) {
+    IRIns *call = IR(ref);
+    IRRef other;
+    if (call->op2 == IRCALL_lj_tab_remove_shift ||
+        call->op2 == IRCALL_lj_vm_tab_remove_shift)
+      other = IR(IR(call->op1)->op1)->op1;  /* CARG(CARG(tab,pos),len) */
+    else if (call->op2 == IRCALL_lj_tab_clear)
+      other = call->op1;
+    else
+      continue;
+    if (tab == other || aa_table(J, tab, other) != ALIAS_NO)
+      return ref;
+  }
+  return lim;
+}
+#endif
+
 /* Check whether there's no aliasing table.clear. */
 static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
+#if LJ_OPT_TABLE_REMOVE
+  return array_call_limit(J, lim, ta) == lim;
+#else
   IRRef ref = J->chain[IR_CALLS];
   while (ref > lim) {
     IRIns *calls = IR(ref);
@@ -84,6 +110,7 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
     ref = calls->prev;
   }
   return 1;  /* No conflict. Can safely FOLD/CSE. */
+#endif
 }
 
 /* Check whether there's no aliasing NEWREF/table.clear for the left operand. */
@@ -166,8 +193,12 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
   IRRef ref;
 
   /* Search for conflicting stores. */
+#if LJ_OPT_TABLE_REMOVE
+  if (fins->o == IR_ALOAD && J->chain[IR_CALLS] > lim)
+    lim = array_call_limit(J, lim, IR(xr->op1)->op1);
+#endif
   ref = J->chain[fins->o+IRDELTA_L2S];
-  while (ref > xref) {
+  while (ref > lim) {
     IRIns *store = IR(ref);
     switch (aa_ahref(J, xr, IR(store->op1))) {
     case ALIAS_NO:   break;  /* Continue searching. */
@@ -356,7 +387,12 @@ TRef LJ_FASTCALL lj_opt_dse_ahstore(jit_State *J)
   IRIns *xr = IR(xref);
   IRRef1 *refp = &J->chain[fins->o];
   IRRef ref = *refp;
-  while (ref > xref) {  /* Search for redundant or conflicting stores. */
+  IRRef lim = xref;
+#if LJ_OPT_TABLE_REMOVE
+  if (fins->o == IR_ASTORE && J->chain[IR_CALLS] > lim)
+    lim = array_call_limit(J, lim, IR(xr->op1)->op1);
+#endif
+  while (ref > lim) {  /* Search for redundant or conflicting stores. */
     IRIns *store = IR(ref);
     switch (aa_ahref(J, xr, IR(store->op1))) {
     case ALIAS_NO:
@@ -974,8 +1010,13 @@ doemit:
 int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
 {
   /* First check stores. */
+  IRRef lim = xref;
   IRRef ref = J->chain[loadop+IRDELTA_L2S];
-  while (ref > xref) {
+#if LJ_OPT_TABLE_REMOVE
+  if (loadop == IR_ALOAD && J->chain[IR_CALLS] > lim)
+    lim = array_call_limit(J, lim, IR(IR(xref)->op1)->op1);
+#endif
+  while (ref > lim) {
     IRIns *store = IR(ref);
     if (store->op1 == xref) {  /* Same xREF. */
       /* A nil store MAY alias, but a non-nil store MUST alias. */
@@ -997,7 +1038,7 @@ int lj_opt_fwd_wasnonnil(jit_State *J, IROpT loadop, IRRef xref)
 
   /* Check loads since nothing could be derived from stores. */
   ref = J->chain[loadop];
-  while (ref > xref) {
+  while (ref > lim) {
     IRIns *load = IR(ref);
     if (load->op1 == xref) {  /* Same xREF. */
       /* A nil load MAY alias, but a non-nil load MUST alias. */

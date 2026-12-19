@@ -875,6 +875,15 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Use the native table.remove and its trace recorder in DS builds. */
+#ifndef LJ_OPT_TABLE_REMOVE
+#if LJ_DS
+#define LJ_OPT_TABLE_REMOVE 1
+#else
+#define LJ_OPT_TABLE_REMOVE 0
+#endif
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
 #endif
