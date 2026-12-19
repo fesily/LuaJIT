@@ -1992,8 +1992,13 @@ static void rec_varg(jit_State *J, BCReg dst, ptrdiff_t nresults)
   int32_t numparams = J->pt->numparams;
   ptrdiff_t nvararg = frame_delta(J->L->base-1) - numparams - 1 - LJ_FR2;
   lj_assertJ(frame_isvarg(J->L->base-1), "VARG in non-vararg frame");
-  if (LJ_FR2 && dst > J->maxslot)
+  if (LJ_FR2 && dst > J->maxslot) {
+#ifdef STARVEJIT
+    memset(J->base + J->maxslot, 0, (dst - J->maxslot) * sizeof(TRef));
+#else
     J->base[dst-1] = 0;  /* Prevent resurrection of unrelated slot. */
+#endif
+  }
   if (J->framedepth > 0) {  /* Simple case: varargs defined on-trace. */
     ptrdiff_t i;
     if (nvararg < 0) nvararg = 0;
@@ -2074,6 +2079,28 @@ static void rec_varg(jit_State *J, BCReg dst, ptrdiff_t nresults)
       J->base[dst-2-LJ_FR2] = tr;
       J->maxslot = dst-1-LJ_FR2;
       J->bcskip = 2;  /* Skip CALLM + select. */
+#ifdef STARVEJIT
+    } else if (nresults == -1) {  /* MULTRES vararg expansion at framedepth == 0. */
+      ptrdiff_t i;
+      if (nvararg <= 0) {
+	emitir(IRTGI(IR_LE), fr, lj_ir_kint(J, frofs));
+	nvararg = 0;
+      } else {
+	TRef vbase;
+	if (J->baseslot + dst + (BCReg)nvararg >= LJ_MAX_JSLOTS)
+	  lj_trace_err(J, LJ_TRERR_STACKOV);
+	emitir(IRTGI(IR_EQ), fr,
+	       lj_ir_kint(J, (int32_t)frame_ftsz(J->L->base-1)));
+	vbase = emitir(IRT(IR_SUB, IRT_IGC), REF_BASE, fr);
+	vbase = emitir(IRT(IR_ADD, IRT_PGC), vbase,
+		       lj_ir_kintpgc(J, frofs-8*(1+LJ_FR2)));
+	for (i = 0; i < nvararg; i++) {
+	  IRType t = itype2irt(&J->L->base[i-1-LJ_FR2-nvararg]);
+	  J->base[dst+i] = lj_record_vload(J, vbase, (MSize)i, t);
+	}
+      }
+      J->maxslot = dst + (BCReg)nvararg;
+#endif
     } else {
     nyivarg:
       setintV(&J->errinfo, BC_VARG);
@@ -2567,8 +2594,13 @@ void lj_record_ins(jit_State *J)
     rc = lj_ir_kint(J, (int32_t)(int16_t)rc);
     break;
   case BC_KNIL:
-    if (LJ_FR2 && ra > J->maxslot)
+    if (LJ_FR2 && ra > J->maxslot) {
+#ifdef STARVEJIT
+      memset(J->base + J->maxslot, 0, (ra - J->maxslot) * sizeof(TRef));
+#else
       J->base[ra-1] = 0;
+#endif
+    }
     while (ra <= rc)
       J->base[ra++] = TREF_NIL;
     if (rc >= J->maxslot) J->maxslot = rc+1;
