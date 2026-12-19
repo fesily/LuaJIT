@@ -229,6 +229,8 @@ static void loop_subst_snap(jit_State *J, SnapShot *osnap,
   snap->nslots = nslots;
   snap->topslot = osnap->topslot;
   snap->count = 0;
+  snap->sj_pic_kind = osnap->sj_pic_kind;
+  snap->sj_pic_reg = 0xff;
   nmap = &J->cur.snapmap[nmapofs];
   /* Substitute snapshot slots. */
   on = ln = nn = 0;
