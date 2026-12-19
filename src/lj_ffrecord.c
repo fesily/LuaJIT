@@ -1058,6 +1058,29 @@ static void LJ_FASTCALL recff_string_find(jit_State *J, RecordFFData *rd)
       emitir(IRTG(IR_EQ, IRT_PGC), tr, trp0);
       J->base[0] = TREF_NIL;
     }
+#if LJ_OPT_STRING_PATTERNS
+  } else if (lj_str_issuffixpat(pat)) {
+    /* The pattern equality guard above specializes the byte and quantifier. */
+    int32_t ch = (uint8_t)strdata(pat)[2];
+    TRef ptr = emitir(IRT(IR_STRREF, IRT_PGC), trstr, trstart);
+    TRef len = emitir(IRTI(IR_SUB), trlen, trstart);
+    TRef ofs = lj_ir_call(J, IRCALL_lj_str_find_notchar_end,
+                          ptr, len, lj_ir_kint(J, ch));
+    TRef pos;
+    if (strdata(pat)[4] == '+') {
+      MSize n = str->len - (MSize)start;
+      if ((MSize)lj_str_find_notchar_end(strdata(str) + start, n, ch) >= n) {
+        emitir(IRTGI(IR_UGE), ofs, len);
+        J->base[0] = TREF_NIL;
+        return;
+      }
+      emitir(IRTGI(IR_ULT), ofs, len);
+    }
+    pos = emitir(IRTI(IR_ADD), trstart, ofs);
+    J->base[0] = emitir(IRTI(IR_ADD), pos, lj_ir_kint(J, 1));
+    J->base[1] = trlen;
+    rd->nres = 2;
+#endif
   } else {  /* Search for pattern. */
     recff_nyiu(J, rd);
     return;
