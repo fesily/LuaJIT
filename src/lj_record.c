@@ -873,9 +873,199 @@ void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
     lj_trace_err(J, LJ_TRERR_STACKOV);
 }
 
+#ifdef STARVEJIT
+static void sj_clear_preclosed_from(jit_State *J, uint32_t from_aslot)
+{
+  uint32_t w = from_aslot >> 5;
+  uint32_t b = from_aslot & 31;
+  if (w >= 8) return;
+  if (b) {
+    J->sj_preclosed_uv[w] &= (1u << b) - 1u;
+    w++;
+  }
+  while (w < 8)
+    J->sj_preclosed_uv[w++] = 0;
+}
+
+static int sj_has_openuv_slot(lua_State *L, TValue *slot)
+{
+  GCobj *o = gcref(L->openupval);
+  while (o != NULL) {
+    GCupval *uv = gco2uv(o);
+    if (uvval(uv) == slot) return 1;
+    if (uvval(uv) < slot) return 0;
+    o = gcref(uv->nextgc);
+  }
+  return 0;
+}
+
+/* Check whether slot `s` (relative to J->base, with J->framedepth == 0) is
+** guaranteed unmodified on this trace (so L->stack holds its true live value).
+*/
+static int sj_slot_unmodified(jit_State *J, BCReg s)
+{
+  TRef tr = J->base[s];
+  if (tr == 0)
+    return 1;
+  if (!tref_isk(tr) && !tref_ispri(tr)) {
+    IRRef ref = tref_ref(tr);
+    IRIns *ir = IR(ref);
+    if (ir->o == IR_SLOAD && ir->op1 == (IRRef1)(J->baseslot + s) &&
+	!(ir->op2 & (IRSLOAD_PARENT | IRSLOAD_CONVERT |
+		     IRSLOAD_FRAME | IRSLOAD_KEYINDEX)) &&
+	(J->retdepth == 0 || ref > J->chain[IR_RETF]))
+      return 1;
+  }
+  return 0;
+}
+
+/* Guard that L->openupval has no open upvalues at or above base + ra,
+** or (when allow_close is set for BC_UCLO) safely close unmodified open
+** upvalues via IRCALL_lj_func_closeuv(L, lim).
+*/
+static void rec_guard_no_openuv(jit_State *J, BCReg ra, int allow_close)
+{
+  TValue *root_base = J->L->base - J->baseslot;
+  TValue *lim_tv = J->L->base + ra;
+  GCobj *ou = gcref(J->L->openupval);
+  GCobj *real_ou = NULL;
+  TRef trl, trou;
+  /* Walk past any open upvalues that only exist in the interpreter during
+  ** recording because rec_fnew pre-closed them in compiled code.
+  */
+  while (ou != NULL) {
+    TValue *uvp = uvval(gco2uv(ou));
+    if (uvp < lim_tv) break;
+    if (uvp >= root_base && uvp < root_base + 256) {
+      uint32_t aslot = (uint32_t)(uvp - root_base);
+      if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31))) {
+	ou = gcref(gco2uv(ou)->nextgc);
+	continue;
+      }
+    }
+    if (!allow_close || J->framedepth != 0 || J->pt == NULL) {
+      setintV(&J->errinfo, (int32_t)BC_UCLO);
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    }
+    real_ou = ou;
+    break;
+  }
+  if (real_ou != NULL) {
+    BCReg framesz = J->pt->framesize > J->maxslot ? J->pt->framesize : J->maxslot;
+    BCReg max_scan = LJ_MAX_JSLOTS - J->baseslot;
+    BCReg limit_scan = framesz < max_scan ? framesz : max_scan;
+    BCReg first_mod;
+    int32_t ofs;
+    TRef lim;
+    for (first_mod = ra; first_mod < limit_scan; first_mod++) {
+      if (!sj_slot_unmodified(J, first_mod))
+	break;
+    }
+    if (first_mod <= ra || uvval(gco2uv(real_ou)) >= J->L->base + first_mod) {
+      setintV(&J->errinfo, (int32_t)BC_UCLO);
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    }
+    lj_assertJ(J->baseslot == 1 + LJ_FR2, "bad baseslot for UCLO close");
+    ofs = (int32_t)ra * 8;
+    lim = ofs ? emitir(IRT(IR_ADD, IRT_PGC), REF_BASE, lj_ir_kintpgc(J, ofs))
+	      : REF_BASE;
+    if (first_mod < framesz || framesz > max_scan) {
+      int32_t mod_ofs = (int32_t)first_mod * 8;
+      TRef uv_v, mod_lim;
+      trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+      trou = emitir(IRT(IR_FLOAD, IRT_PGC), trl, IRFL_THREAD_OPENUPVAL);
+      emitir(IRTG(IR_NE, IRT_PGC), trou, lj_ir_knull(J, IRT_PGC));
+      uv_v = emitir(IRT(IR_FLOAD, IRT_PGC), trou, IRFL_UV_V);
+      mod_lim = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+		       lj_ir_kintpgc(J, mod_ofs));
+      emitir(IRTG(IR_ULT, IRT_PGC), uv_v, mod_lim);
+    }
+    lj_ir_call(J, IRCALL_lj_func_closeuv, lim);
+    J->needsnap = 1;
+    return;
+  }
+  trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+  trou = emitir(IRT(IR_FLOAD, IRT_PGC), trl, IRFL_THREAD_OPENUPVAL);
+  if (ou == NULL) {
+    emitir(IRTG(IR_EQ, IRT_PGC), trou, lj_ir_knull(J, IRT_PGC));
+  } else {
+    int32_t ofs = (int32_t)(J->baseslot + ra - (1 + LJ_FR2)) * 8;
+    TRef uv_v, lim;
+    emitir(IRTG(IR_NE, IRT_PGC), trou, lj_ir_knull(J, IRT_PGC));
+    uv_v = emitir(IRT(IR_FLOAD, IRT_PGC), trou, IRFL_UV_V);
+    lim = ofs ? emitir(IRT(IR_ADD, IRT_PGC), REF_BASE, lj_ir_kintpgc(J, ofs))
+              : REF_BASE;
+    emitir(IRTG(IR_ULT, IRT_PGC), uv_v, lim);
+  }
+}
+
+
+static TRef rec_fnew(jit_State *J, BCReg ra, BCReg rd)
+{
+  GCproto *pt = gco2pt(proto_kgc(J->pt, ~(ptrdiff_t)rd));
+  uint32_t i, nuv = pt->sizeuv;
+  uint32_t preexist[4] = {0, 0, 0, 0};
+  TRef fn, ptref;
+  if (nuv >= 128) goto nyi;
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    if ((v & PROTO_UV_LOCAL)) {
+      BCReg slot = (BCReg)(v & 0xff);
+      uint32_t aslot = J->baseslot + slot;
+      if (!(v & PROTO_UV_PRECLOSE) || slot >= ra)
+	goto nyi;
+      if (aslot >= 256)
+	goto nyi;
+      if (!(J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31))) &&
+	  sj_has_openuv_slot(J->L, J->L->base + slot)) {
+	if (!(v & PROTO_UV_IMMUTABLE))
+	  goto nyi;
+	/* Immutable local already has a real open upvalue from before this
+	** trace: safe to pre-close this closure's copy, but do NOT mark
+	** sj_preclosed_uv[aslot] so rec_guard_no_openuv & rec_upvalue still
+	** see the pre-existing open upvalue accurately!
+	*/
+	preexist[i >> 5] |= (1u << (i & 31));
+      }
+      (void)getslot(J, slot);
+    }
+  }
+  ptref = lj_ir_kgc(J, obj2gco(pt), IRT_PROTO);
+  fn = lj_ir_call(J, IRCALL_sj_func_newL_imm, ptref, getcurrf(J));
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    if ((v & PROTO_UV_LOCAL)) {
+      BCReg slot = (BCReg)(v & 0xff);
+      uint32_t aslot = J->baseslot + slot;
+      uint32_t dhash = (uint32_t)(uintptr_t)mref(J->fn->l.pc, char) ^ (v << 24);
+      uint32_t uv_op2 = (i << 8) | (hashrot(dhash, dhash + HASH_BIAS) & 0xff);
+      TRef val = getslot(J, slot);
+      TRef uref;
+      if (!(preexist[i >> 5] & (1u << (i & 31))))
+	J->sj_preclosed_uv[aslot >> 5] |= (1u << (aslot & 31));
+      if (!LJ_DUALNUM && tref_isinteger(val))
+	val = emitir(IRTN(IR_CONV), val, IRCONV_NUM_INT);
+      uref = emitir(IRT(IR_UREFC, IRT_PGC), fn, uv_op2);
+      emitir(IRT(IR_USTORE, tref_type(val)), uref, val);
+      if (tref_isgcv(val))
+	emitir(IRT(IR_OBAR, IRT_NIL), uref, val);
+    }
+  }
+  J->needsnap = 1;
+  return fn;
+nyi:
+  setintV(&J->errinfo, (int32_t)BC_FNEW);
+  lj_trace_err_info(J, LJ_TRERR_NYIBC);
+  return 0;
+}
+#endif
+
 /* Record tail call. */
 void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
+  if (J->pt && (J->pt->flags & PROTO_CHILD))
+    rec_guard_no_openuv(J, 0, 0);
+  sj_clear_preclosed_from(J, J->baseslot);
   rec_call_setup(J, func, nargs);
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
@@ -984,6 +1174,7 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     for (i = 0; i < nresults; i++)  /* Adjust results. */
       J->base[i-1-LJ_FR2] = i < gotresults ? J->base[rbase+i] : TREF_NIL;
     J->maxslot = cbase+(BCReg)nresults;
+    sj_clear_preclosed_from(J, J->baseslot);
     if (J->framedepth > 0) {  /* Return to a frame that is part of the trace. */
       J->framedepth--;
       lj_assertJ(J->baseslot > cbase+1+LJ_FR2, "bad baseslot for return");
@@ -1006,6 +1197,9 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
       J->needsnap = 1;
       J->scev.idx = REF_NIL;
       lj_assertJ(J->baseslot == 1+LJ_FR2, "bad baseslot for return");
+#ifdef STARVEJIT
+      memset(J->sj_preclosed_uv, 0, sizeof(J->sj_preclosed_uv));
+#endif
       /* Shift result slots up and clear the slots of the new frame below. */
       memmove(J->base + cbase, J->base-1-LJ_FR2, sizeof(TRef)*nresults);
       memset(J->base-1-LJ_FR2, 0, sizeof(TRef)*(cbase+1+LJ_FR2));
@@ -1793,8 +1987,23 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
     TRef tr, kfunc;
     lj_assertJ(val == 0, "bad usage");
     if (!tref_isk(fn)) {  /* Late specialization of current function. */
+#ifdef STARVEJIT
+      if (J->pt->flags >= PROTO_CLC_POLY ||
+          IR(tref_ref(fn))->o == IR_CALLA)
+	goto noconstify;
+      if (!uvp->closed) {
+        TValue *root_base = J->L->base - J->baseslot;
+        TValue *uvloc = uvval(uvp);
+        if (uvloc >= root_base && uvloc < root_base + 256) {
+          uint32_t aslot = (uint32_t)(uvloc - root_base);
+          if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31)))
+            goto noconstify;
+        }
+      }
+#else
       if (J->pt->flags >= PROTO_CLC_POLY)
 	goto noconstify;
+#endif
       kfunc = lj_ir_kfunc(J, J->fn);
       emitir(IRTG(IR_EQ, IRT_FUNC), fn, kfunc);
 #if LJ_FR2
@@ -1809,9 +2018,33 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
       return tr;
   }
 noconstify:
-  /* Note: this effectively limits LJ_MAX_UPVAL to 127. */
+  if (uv >= 128) lj_trace_err(J, LJ_TRERR_NYIBC);
+  /* Note: this effectively limits LJ_MAX_UPVAL to 127 for JIT IR_UREF. */
+#ifdef STARVEJIT
+  {
+    int sj_is_preclosed = 0;
+    if (!uvp->closed) {
+      if (!tref_isk(fn) &&
+          IR(tref_ref(fn))->o == IR_CALLA &&
+          IR(tref_ref(fn))->op2 == IRCALL_sj_func_newL_imm &&
+          (proto_uv(J->pt)[uv] & PROTO_UV_PRECLOSE)) {
+        sj_is_preclosed = 1;
+      } else {
+        TValue *root_base = J->L->base - J->baseslot;
+        TValue *uvloc = uvval(uvp);
+        if (uvloc >= root_base && uvloc < root_base + 256) {
+          uint32_t aslot = (uint32_t)(uvloc - root_base);
+          if (J->sj_preclosed_uv[aslot >> 5] & (1u << (aslot & 31)))
+            sj_is_preclosed = 1;
+        }
+      }
+    }
+    uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
+    if (!uvp->closed && !sj_is_preclosed) {
+#else
   uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
   if (!uvp->closed) {
+#endif
     /* In current stack? */
     if (uvval(uvp) >= tvref(J->L->stack) &&
 	uvval(uvp) < tvref(J->L->maxstack)) {
@@ -1848,6 +2081,9 @@ noconstify:
     uref = tref_ref(emitir(IRT(IR_UREFC, t), fn, uv));
     needbarrier = 1;
   }
+#ifdef STARVEJIT
+  }
+#endif
   if (val == 0) {  /* Upvalue load */
     IRType t = itype2irt(uvval(uvp));
     TRef res = emitir(IRTG(IR_ULOAD, t), uref, 0);
@@ -2665,6 +2901,7 @@ void lj_record_ins(jit_State *J)
   /* -- Returns ----------------------------------------------------------- */
 
   case BC_RETM:
+    if (J->pt && (J->pt->flags & PROTO_CHILD)) rec_guard_no_openuv(J, 0, 0);
     /* L->top is set to L->base+ra+rc+NRESULTS-1, see lj_dispatch_ins(). */
     rc = (BCReg)(J->L->top - J->L->base) - ra + 1;
     /* fallthrough */
@@ -2759,19 +2996,41 @@ void lj_record_ins(jit_State *J)
       lj_ffrecord_func(J);
       break;
     }
-    /* fallthrough */
-  case BC_UCLO:
-  case BC_FNEW:
     setintV(&J->errinfo, (int32_t)op);
     lj_trace_err_info(J, LJ_TRERR_NYIBC);
     break;
+  case BC_UCLO:
+#ifdef STARVEJIT
+    rec_guard_no_openuv(J, ra, 1);
+    sj_clear_preclosed_from(J, J->baseslot + ra);
+    /* Do NOT shrink J->maxslot here: BC_UCLO 0,0 precedes BC_RET* while
+    ** return values still live in slots >= ra. lj_snap_purge handles liveness.
+    */
+    break;
+#else
+    setintV(&J->errinfo, (int32_t)op);
+    lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    break;
+#endif
+  case BC_FNEW:
+#ifdef STARVEJIT
+    rc = rec_fnew(J, ra, rc);
+    break;
+#else
+    setintV(&J->errinfo, (int32_t)op);
+    lj_trace_err_info(J, LJ_TRERR_NYIBC);
+    break;
+#endif
   }
 
   /* rc == 0 if we have no result yet, e.g. pending __index metamethod call. */
   if (bcmode_a(op) == BCMdst && rc) {
     J->base[ra] = rc;
     if (ra >= J->maxslot) {
-#if LJ_FR2
+#ifdef STARVEJIT
+      BCReg s;
+      for (s = J->maxslot; s < ra; s++) J->base[s] = 0;
+#elif LJ_FR2
       if (ra > J->maxslot) J->base[ra-1] = 0;
 #endif
       J->maxslot = ra+1;
@@ -2867,6 +3126,9 @@ void lj_record_setup(jit_State *J)
   memset(J->rbchash, 0, sizeof(J->rbchash));
 #endif
   memset(J->bpropcache, 0, sizeof(J->bpropcache));
+#ifdef STARVEJIT
+  memset(J->sj_preclosed_uv, 0, sizeof(J->sj_preclosed_uv));
+#endif
   J->scev.idx = REF_NIL;
   setmref(J->scev.pc, NULL);
 

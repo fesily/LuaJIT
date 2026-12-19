@@ -407,6 +407,12 @@ LJLIB_CF(jit_util_traceexitstub)
 }
 
 /* local addr = jit.util.ircalladdr(idx) */
+LJLIB_CF(jit_util_preclosed)
+{
+  lua_pushinteger(L, G(L)->sj_closed_count);
+  return 1;
+}
+
 LJLIB_CF(jit_util_ircalladdr)
 {
   uint32_t idx = (uint32_t)lj_lib_checkint(L, 1);

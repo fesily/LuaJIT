@@ -52,6 +52,9 @@ typedef struct VarInfo {
   GCRef name;		/* Local variable name or goto/label name. */
   BCPos startpc;	/* First point where the local variable is active. */
   BCPos endpc;		/* First point where the local variable is dead. */
+#ifdef STARVEJIT
+  BCPos last_write_pc;	/* Highest PC where local is written via bcemit_store. */
+#endif
   uint8_t slot;		/* Variable slot. */
   uint8_t info;		/* Variable/goto/label info. */
   VarIndex prev;	/* Previous entry in variable hash chain. */

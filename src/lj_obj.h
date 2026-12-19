@@ -410,6 +410,7 @@ typedef struct GCproto {
 #define PROTO_CLC_BITS		3
 #define PROTO_CLC_POLY		(3*PROTO_CLCOUNT)  /* Polymorphic threshold. */
 
+#define PROTO_UV_PRECLOSE	0x2000	/* Already-initialized immutable local. */
 #define PROTO_UV_LOCAL		0x8000	/* Upvalue for local slot. */
 #define PROTO_UV_IMMUTABLE	0x4000	/* Immutable upvalue. */
 
@@ -662,6 +663,7 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+  uint32_t sj_closed_count;
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
