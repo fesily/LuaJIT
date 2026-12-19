@@ -9,6 +9,7 @@
 #include "lj_obj.h"
 
 /* Entry points for ASM parts of VM. */
+LJ_ASMF void lj_vm_mjit_osr_exit(void);
 LJ_ASMF void lj_vm_call(lua_State *L, TValue *base, int nres1);
 LJ_ASMF int lj_vm_pcall(lua_State *L, TValue *base, int nres1, ptrdiff_t ef);
 typedef TValue *(*lua_CPFunction)(lua_State *L, lua_CFunction func, void *ud);
