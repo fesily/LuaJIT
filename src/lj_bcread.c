@@ -205,10 +205,14 @@ static GCtab *bcread_ktab(LexState *ls)
   MSize narray = bcread_uleb128(ls);
   MSize nhash = bcread_uleb128(ls);
   GCtab *t = lj_tab_new(ls->L, narray, hsize2hbits(nhash));
+#if LJ_ARRAY_CAPACITY
+  TValue zero;
+  if (narray) bcread_ktabk(ls, &zero, NULL);
+#endif
   if (narray) {  /* Read array entries. */
     MSize i;
     TValue *o = tvref(t->array);
-    for (i = 0; i < narray; i++, o++)
+    for (i = TAB_SHIFT; i < narray; i++, o++)
       bcread_ktabk(ls, o, NULL);
   }
   if (nhash) {  /* Read hash entries. */
@@ -220,7 +224,13 @@ static GCtab *bcread_ktab(LexState *ls)
       bcread_ktabk(ls, lj_tab_set(ls->L, t, &key), t);
     }
   }
-#if LUA_COMPAT_TABLE_ITERATION
+#if LJ_ARRAY_CAPACITY
+  if (narray && !tvisnil(&zero)) {
+    copyTV(ls->L, lj_tab_setint(ls->L, t, 0), &zero);
+  } else if (nhash == 1) {
+    tab_singleton(t);
+  }
+#elif LUA_COMPAT_TABLE_ITERATION
   /* A stock LuaJIT template can carry key zero in its array. */
   if (narray && !tvisnil(arrayslot(t, 0))) {
     TValue v = *arrayslot(t, 0);

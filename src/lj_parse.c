@@ -1532,13 +1532,13 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   pt->sizekgc = fs->nkgc;
   kt = fs->kt;
   array = tvref(kt->array);
-  for (i = 0; i < kt->asize; i++)
+  for (i = 0; i < tab_slots(kt); i++)
     if (tvhaskslot(&array[i])) {
       TValue *tv = &((TValue *)kptr)[tvkslot(&array[i])];
       if (LJ_DUALNUM)
-	setintV(tv, (int32_t)i);
+	setintV(tv, (int32_t)i+TAB_SHIFT);
       else
-	setnumV(tv, (lua_Number)i);
+	setnumV(tv, (lua_Number)(i+TAB_SHIFT));
     }
   node = noderef(kt->node);
   hmask = kt->hmask;
@@ -1931,17 +1931,17 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
   uint32_t i, first = 1, pending = 0, list[50];
   fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, reg, idx);
   for (i = 1; i <= count; i += 2) {
-    cTValue *k = arrayslot(log, i);
+    cTValue *k = tab_keyslot(log, i);
     if (tvisnil(k)) {
       list[pending++] = i+1;
     } else {
       TValue *v = lj_tab_set(L, t, k);
-      copyTV(L, v, arrayslot(log, i+1));
+      copyTV(L, v, tab_keyslot(log, i+1));
     }
     if (pending == 50 || i+1 == count) {
       uint32_t j;
       for (j = 0; j < pending; j++)
-	copyTV(L, arrayslot(t, first+j), arrayslot(log, list[j]));
+	copyTV(L, tab_keyslot(t, first+j), tab_keyslot(log, list[j]));
       first += pending;
       pending = 0;
     }
@@ -2013,12 +2013,12 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	settabV(L, L->top, log);
 	incr_top(L);
       }
-      if (count+2 >= log->asize)
+      if (count+2 >= tab_span(log))
 	lj_tab_reasize(L, log, count*2);
       count++;
-      if (!vcall) expr_kvalue(fs, arrayslot(log, count), &key);
+      if (!vcall) expr_kvalue(fs, tab_keyslot(log, count), &key);
       count++;
-      expr_kvalue(fs, arrayslot(log, count), &val);
+      expr_kvalue(fs, tab_keyslot(log, count), &val);
       lj_gc_anybarriert(L, log);
       vcall = 0;
     } else

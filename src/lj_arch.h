@@ -887,6 +887,9 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #error "LUA_COMPAT_TABLE_ITERATION requires the x64 backend"
 #endif
 
+/* Experimental capacity-based array addressing on the GC64 VM. */
+#define LJ_ARRAY_CAPACITY (LUA_COMPAT_TABLE_ITERATION && LJ_GC64)
+
 /* GC timing can affect reinsert order. Keep this opt-in. */
 #ifndef LUA_COMPAT_DEADKEY
 #define LUA_COMPAT_DEADKEY 0

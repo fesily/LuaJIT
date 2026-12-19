@@ -155,7 +155,7 @@ static IRRef asm_fuseabase(ASMState *as, IRRef ref)
     /* We can avoid the FLOAD of t->array for colocated arrays. */
     if (ira->o == IR_TNEW && ira->op1 <= LJ_MAX_COLOSIZE &&
 	!neverfuse(as) && noconflict(as, irb->op1, IR_NEWREF, 0)) {
-      as->mrm.ofs = (int32_t)sizeof(GCtab);  /* Ofs to colocated array. */
+      as->mrm.ofs = (int32_t)sizeof(GCtab) - 8*TAB_SHIFT;  /* Ofs to colocated array. */
       return irb->op1;  /* Table obj. */
     }
   } else if (irb->o == IR_ADD && irref_isk(irb->op2)) {
@@ -1505,6 +1505,12 @@ static void asm_fxload(ASMState *as, IRIns *ir)
 {
   Reg dest = ra_dest(as, ir, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
   x86Op xo;
+#if LJ_ARRAY_CAPACITY
+  /* AREF carries a Lua key. Bias the register once on array load, so
+  ** loop-invariant bases keep the hot address at [base+key*8]. */
+  if (ir->o == IR_FLOAD && ir->op2 == IRFL_TAB_ARRAY)
+    emit_rmro(as, XO_LEA, dest|REX_64, dest, -8);
+#endif
   if (ir->o == IR_FLOAD)
     asm_fusefref(as, ir, RSET_GPR);
   else

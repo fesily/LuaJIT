@@ -129,9 +129,9 @@ void LJ_FASTCALL lj_serialize_dict_prep_str(lua_State *L, GCtab *dict)
   if (!dict->hmask) {  /* No hash part means not prepared, yet. */
     MSize i, len = lj_tab_len(dict);
     if (!len) return;
-    lj_tab_resize(L, dict, dict->asize, hsize2hbits(len));
-    for (i = 1; i <= len && i < dict->asize; i++) {
-      cTValue *o = arrayslot(dict, i);
+    lj_tab_resize(L, dict, tab_span(dict), hsize2hbits(len));
+    for (i = 1; i <= len && i < tab_span(dict); i++) {
+      cTValue *o = tab_keyslot(dict, i);
       if (tvisstr(o)) {
 	if (!lj_tab_getstr(dict, strV(o))) {  /* Ignore dups. */
 	  lj_tab_newkey(L, dict, o)->u64 = (uint64_t)(i-1);
@@ -149,9 +149,9 @@ void LJ_FASTCALL lj_serialize_dict_prep_mt(lua_State *L, GCtab *dict)
   if (!dict->hmask) {  /* No hash part means not prepared, yet. */
     MSize i, len = lj_tab_len(dict);
     if (!len) return;
-    lj_tab_resize(L, dict, dict->asize, hsize2hbits(len));
-    for (i = 1; i <= len && i < dict->asize; i++) {
-      cTValue *o = arrayslot(dict, i);
+    lj_tab_resize(L, dict, tab_span(dict), hsize2hbits(len));
+    for (i = 1; i <= len && i < tab_span(dict); i++) {
+      cTValue *o = tab_keyslot(dict, i);
       if (tvistab(o)) {
 	if (tvisnil(lj_tab_get(L, dict, o))) {  /* Ignore dups. */
 	  lj_tab_newkey(L, dict, o)->u64 = (uint64_t)(i-1);
@@ -193,11 +193,11 @@ static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
     if (t->asize > 0) {  /* Determine max. length of array part. */
       ptrdiff_t i;
       TValue *array = tvref(t->array);
-      for (i = (ptrdiff_t)t->asize-1; i >= 0; i--)
+      for (i = (ptrdiff_t)tab_slots(t)-1; i >= 0; i--)
 	if (!tvisnil(&array[i]))
 	  break;
-      narray = (uint32_t)(i+1);
-      if (narray && tvisnil(&array[0])) one = 4;
+      narray = i < 0 ? 0 : (uint32_t)(i+1+TAB_SHIFT);
+      if (narray && (TAB_SHIFT || tvisnil(&array[0]))) one = 4;
     }
     if (t->hmask > 0) {  /* Count number of used hash slots. */
       uint32_t i, hmask = t->hmask;
@@ -227,8 +227,8 @@ static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
     if (narray) w = serialize_wu124(w, narray);
     if (nhash) w = serialize_wu124(w, nhash);
     if (narray) {  /* Write array entries. */
-      cTValue *oa = tvref(t->array) + (one >> 2);
-      cTValue *oe = tvref(t->array) + narray;
+      cTValue *oa = tvref(t->array) + ((one >> 2)-TAB_SHIFT);
+      cTValue *oe = tvref(t->array) + (narray-TAB_SHIFT);
       while (oa < oe) w = serialize_put(w, sbx, oa++);
     }
     if (nhash) {  /* Write hash entries. */
@@ -364,8 +364,8 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
     r = serialize_ru124(r, w, &idx); if (LJ_UNLIKELY(!r)) goto eob;
     idx++;
     dict_str = tabref(sbx->dict_str);
-    if (dict_str && idx < dict_str->asize && tvisstr(arrayslot(dict_str, idx)))
-      copyTV(sbufL(sbx), o, arrayslot(dict_str, idx));
+    if (dict_str && inarray(dict_str, idx) && tvisstr(tab_keyslot(dict_str, idx)))
+      copyTV(sbufL(sbx), o, tab_keyslot(dict_str, idx));
     else
       lj_err_callerv(sbufL(sbx), LJ_ERR_BUFFER_BADDICTX, idx);
   } else if (tp >= SER_TAG_TAB && tp <= SER_TAG_DICT_MT) {
@@ -379,8 +379,8 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
       r = serialize_ru124(r, w, &idx); if (LJ_UNLIKELY(!r)) goto eob;
       idx++;
       dict_mt = tabref(sbx->dict_mt);
-      if (dict_mt && idx < dict_mt->asize && tvistab(arrayslot(dict_mt, idx)))
-	mt = tabV(arrayslot(dict_mt, idx));
+      if (dict_mt && inarray(dict_mt, idx) && tvistab(tab_keyslot(dict_mt, idx)))
+	mt = tabV(tab_keyslot(dict_mt, idx));
       else
 	lj_err_callerv(sbufL(sbx), LJ_ERR_BUFFER_BADDICTX, idx);
       r = serialize_ru124(r, w, &tp); if (LJ_UNLIKELY(!r)) goto eob;
@@ -397,9 +397,17 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
     setgcref(t->metatable, obj2gco(mt));
     settabV(sbufL(sbx), o, t);
     if (narray) {
+#if LJ_ARRAY_CAPACITY
+      uint32_t i;
+      for (i = (tp >= SER_TAG_TAB+4); i < narray; i++) {
+        TValue *slot = lj_tab_setint(sbufL(sbx), t, (int32_t)i);
+        r = serialize_get(r, sbx, slot);
+      }
+#else
       TValue *oa = tvref(t->array) + (tp >= SER_TAG_TAB+4);
-      TValue *oe = tvref(t->array) + narray;
+      TValue *oe = tvref(t->array) + (narray-TAB_SHIFT);
       while (oa < oe) r = serialize_get(r, sbx, oa++);
+#endif
     }
     if (nhash) {
       do {

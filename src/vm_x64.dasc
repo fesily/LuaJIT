@@ -865,6 +865,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp ->vm_call_dispatch_f
   |
   |->vmeta_tgetr:
+#if LJ_ARRAY_CAPACITY
+  |  add RCd, 1			// Restore raw Lua key.
+#endif
   |  mov CARG1, TAB:RB
   |  mov RB, BASE			// Save BASE.
   |  mov CARG2d, RCd			// Caveat: CARG2 == BASE
@@ -947,6 +950,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp ->vm_call_dispatch_f
   |
   |->vmeta_tsetr:
+#if LJ_ARRAY_CAPACITY
+  |  add RCd, 1			// Restore raw Lua key.
+#endif
   |.if X64WIN
   |  mov L:CARG1, SAVE_L
   |  mov CARG3d, RCd
@@ -1530,9 +1536,16 @@ static void build_subroutines(BuildCtx *ctx)
   |  cvtsi2sd xmm0, RAd
   |  movsd qword [BASE-16], xmm0
   |.endif
+#if LJ_ARRAY_CAPACITY
+  |  lea RDd, [RA-1]
+  |  cmp RDd, TAB:RB->asize; jae >2
+  |  mov RD, TAB:RB->array
+  |  lea RD, [RD+RA*8-8]
+#else
   |  cmp RAd, TAB:RB->asize;  jae >2	// Not in array part?
   |  mov RD, TAB:RB->array
   |  lea RD, [RD+RA*8]
+#endif
   |1:
   |  cmp aword [RD], LJ_TNIL;  je ->fff_res0
   |  // Copy array slot.
@@ -2821,6 +2834,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp NEXT_TMP, LJ_TNIL;  je >2
   |  lea NEXT_PTR, NEXT_RES_PTR
   |  mov qword [NEXT_PTR], NEXT_TMP
+#if LJ_ARRAY_CAPACITY
+  |  add NEXT_IDX, 1
+#endif
   |.if DUALNUM
   |  setint NEXT_TMP, NEXT_IDXa
   |  mov qword [NEXT_PTR+qword*1], NEXT_TMP
@@ -2828,7 +2844,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  cvtsi2sd xmm0, NEXT_IDX
   |  movsd qword [NEXT_PTR+qword*1], xmm0
   |.endif
+#if LJ_ARRAY_CAPACITY
+  |  NEXT_RES_IDX 0
+#else
   |  NEXT_RES_IDX 1
+#endif
   |  ret
   |2:  // Skip holes in array part.
   |  add NEXT_IDX, 1
@@ -3973,6 +3993,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tgetv		// Generic numeric key? Use fallback.
     |.endif
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tgetv
+    |  shl RCd, 3
+#else
 #if LUA_COMPAT_TABLE_ITERATION
     |  test RCd, RCd
     |  jz ->vmeta_tgetv			// Key 0 lives in hash part (Lua 5.1 parity).
@@ -3980,6 +4006,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
     |  jae ->vmeta_tgetv		// Not in array part? Use fallback.
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  // Get array slot.
     |  mov ITYPE, [RC]
@@ -4044,6 +4071,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
     |  mov TAB:RB, [BASE+RB*8]
     |  checktab TAB:RB, ->vmeta_tgetb
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tgetb
+    |  shl RCd, 3
+#else
 #if LUA_COMPAT_TABLE_ITERATION
     |  test RCd, RCd
     |  jz ->vmeta_tgetb
@@ -4051,6 +4084,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tgetb
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  // Get array slot.
     |  mov ITYPE, [RC]
@@ -4077,6 +4111,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.else
     |  cvttsd2si RCd, qword [BASE+RC*8]
     |.endif
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tgetr
+    |  shl RCd, 3
+#else
 #if LUA_COMPAT_TABLE_ITERATION
     |  test RCd, RCd
     |  jz ->vmeta_tgetr
@@ -4084,6 +4124,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tgetr		// Not in array part? Use fallback.
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  // Get array slot.
     |->BC_TGETR_Z:
@@ -4111,6 +4152,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tsetv		// Generic numeric key? Use fallback.
     |.endif
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tsetv
+    |  shl RCd, 3
+#else
 #if LUA_COMPAT_TABLE_ITERATION
     |  test RCd, RCd
     |  jz ->vmeta_tsetv
@@ -4118,6 +4165,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RCd, TAB:RB->asize		// Takes care of unordered, too.
     |  jae ->vmeta_tsetv
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
@@ -4226,6 +4274,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = src, RB = table, RC = byte literal
     |  mov TAB:RB, [BASE+RB*8]
     |  checktab TAB:RB, ->vmeta_tsetb
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tsetb
+    |  shl RCd, 3
+#else
 #if LUA_COMPAT_TABLE_ITERATION
     |  test RCd, RCd
     |  jz ->vmeta_tsetb
@@ -4233,6 +4287,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetb
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  cmp aword [RC], LJ_TNIL
     |  je >3				// Previous value is nil?
@@ -4278,6 +4333,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jnz >7
     |.endif
     |2:
+#if LJ_ARRAY_CAPACITY
+    |  sub RCd, 1
+    |  cmp RCd, TAB:RB->asize
+    |  jae ->vmeta_tsetr
+    |  shl RCd, 3
+#else
     |  cmp RCd, TAB:RB->asize
     |  jae ->vmeta_tsetr
 #if LUA_COMPAT_TABLE_ITERATION
@@ -4285,6 +4346,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jz ->vmeta_tsetr
 #endif
     |  shl RCd, 3
+#endif
     |  add RC, TAB:RB->array
     |  // Set array slot.
     |->BC_TSETR_Z:
@@ -4315,6 +4377,15 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov RDd, MULTRES
     |  sub RDd, 1
     |  jz >4				// Nothing to copy?
+#if LJ_ARRAY_CAPACITY
+    |  add RDd, TMPRd
+    |  sub RDd, 1                    // Last Lua index.
+    |  cmp RDd, TAB:RB->asize
+    |  ja >5
+    |  sub RDd, TMPRd
+    |  add RDd, 1
+    |  sub TMPRd, 1
+#else
   #if LJ_UNPACK_PATCH
     |  add RDd, TMPRd
     |  // RD = last Lua index written by TSETM. LuaJIT array sizes are
@@ -4331,6 +4402,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ja >5				// Doesn't fit into array part?
     |  sub RDd, TMPRd
   #endif
+#endif
     |  shl TMPRd, 3
     |  add TMPR, TAB:RB->array
     |3:  // Copy result slots to table.
@@ -4569,6 +4641,23 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov ITYPE, TAB:RB->array
     |1:  // Traverse array part.
     |  cmp RCd, TMPRd; jae >5		// Index points after array part?
+#if LJ_ARRAY_CAPACITY
+    |  cmp aword [ITYPE+RC*8], LJ_TNIL; je >4
+    |  mov RB, [ITYPE+RC*8]
+    |  add RCd, 1
+    |.if not DUALNUM
+    |  cvtsi2sd xmm0, RCd
+    |.endif
+    |  // Copy array slot to returned value.
+    |  mov [BASE+RA*8+8], RB
+    |  // Return array index as a numeric key.
+    |.if DUALNUM
+    |  setint ITYPE, RC
+    |  mov [BASE+RA*8], ITYPE
+    |.else
+    |  movsd qword [BASE+RA*8], xmm0
+    |.endif
+#else
     |  cmp aword [ITYPE+RC*8], LJ_TNIL; je >4
     |.if not DUALNUM
     |  cvtsi2sd xmm0, RCd
@@ -4584,6 +4673,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  movsd qword [BASE+RA*8], xmm0
     |.endif
     |  add RCd, 1
+#endif
     |  mov [BASE+RA*8-8], RCd		// Update control var.
     |2:
     |  movzx RDd, PC_RD			// Get target from ITERL.

@@ -2244,7 +2244,7 @@ LJFOLD(FLOAD TNEW IRFL_TAB_ASIZE)
 LJFOLDF(fload_tab_tnew_asize)
 {
   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && lj_opt_fwd_tptr(J, fins->op1))
-    return INTFOLD(fleft->op1);
+    return INTFOLD(tab_capacity(fleft->op1));
   return NEXTFOLD;
 }
 
