@@ -375,7 +375,9 @@ typedef struct GCproto {
   uint8_t framesize;	/* Fixed frame size. */
   MSize sizebc;		/* Number of bytecode instructions. */
 #if LJ_GC64
-  uint32_t unused_gc64;
+  uint32_t sj_flags;	/* StarveJIT per-prototype flags (reuses GC64 pad). */
+#elif defined(STARVEJIT)
+  uint32_t sj_flags;
 #endif
   GCRef gclist;
   MRef k;		/* Split constant array (points to the middle). */
@@ -398,6 +400,10 @@ typedef struct GCproto {
 /* Flags for prototype. */
 #define PROTO_CHILD		0x01	/* Has child prototypes. */
 #define PROTO_VARARG		0x02	/* Vararg function. */
+#ifdef STARVEJIT
+#define SJ_PROTO_HASARG		0x01	/* Vararg func has implicit local 'arg'. */
+#define SJ_PROTO_NEEDSARG	0x02	/* Populate implicit 'arg' table on entry. */
+#endif
 #define PROTO_FFI		0x04	/* Uses BC_KCDATA for FFI datatypes. */
 #define PROTO_NOJIT		0x08	/* JIT disabled for this function. */
 #define PROTO_ILOOP		0x10	/* Patched bytecode with ILOOP etc. */

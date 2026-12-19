@@ -13,6 +13,11 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#ifdef STARVEJIT
+#include "lj_frame.h"
+#include "lj_state.h"
+#include "lj_str.h"
+#endif
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -149,6 +154,55 @@ GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
 {
   return lj_tab_new(L, a ? a+1 : 0, hsize2hbits(h));
 }
+
+#ifdef STARVEJIT
+/* Build Lua 5.1 implicit 'arg' table ({ [1..n], n = n }) into BASE[numparams]. */
+void LJ_FASTCALL lj_tab_new_arg(lua_State *L)
+{
+  TValue *base = L->base;
+  TValue *frame = base - 1;
+  GCfunc *fn = frame_func(frame);
+  GCproto *pt = funcproto(fn);
+  ptrdiff_t ftsz = frame_ftsz(frame);
+  TValue *vframe = (TValue *)((char *)base - (ftsz & ~(ptrdiff_t)FRAME_TYPEP));
+  TValue *vstart = vframe + pt->numparams;
+  TValue *vend = base - (1 + LJ_FR2);
+  int32_t nvararg = (vend > vstart) ? (int32_t)(vend - vstart) : 0;
+  ptrdiff_t base_off = savestack(L, base);
+  ptrdiff_t vstart_off = savestack(L, vstart);
+  GCtab *t;
+  GCstr *nkey;
+  int32_t i;
+
+  /* Ensure GC sees only initialized fixed params in current frame. */
+  L->top = base + pt->numparams;
+  lj_gc_check(L);
+  t = lj_tab_new(L, nvararg > 0 ? (uint32_t)(nvararg + 1) : 0u, 1);
+  /* Anchor table on stack during population. */
+  base = restorestack(L, base_off);
+  L->top = base + pt->numparams;
+  settabV(L, L->top++, t);
+
+  for (i = 0; i < nvararg; i++) {
+    TValue *src = restorestack(L, vstart_off) + i;
+    if (!tvisnil(src)) {
+      TValue *dst = lj_tab_setint(L, t, i + 1);
+      copyTV(L, dst, src);
+      lj_gc_anybarriert(L, t);
+    }
+  }
+  nkey = lj_str_newlit(L, "n");
+  {
+    TValue *dst = lj_tab_setstr(L, t, nkey);
+    setnumV(dst, (lua_Number)nvararg);
+    lj_gc_anybarriert(L, t);
+  }
+  base = restorestack(L, base_off);
+  settabV(L, base + pt->numparams, t);
+  L->base = base;
+  L->top = base + pt->framesize;
+}
+#endif
 
 #if LJ_HASJIT
 GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize)

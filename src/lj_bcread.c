@@ -358,6 +358,9 @@ GCproto *lj_bcread_proto(LexState *ls)
   pt->sizept = sizept;
   pt->sizeuv = (uint8_t)sizeuv;
   pt->flags = (uint8_t)flags;
+#ifdef STARVEJIT
+  pt->sj_flags = 0;
+#endif
   pt->trace = 0;
   setgcref(pt->chunkname, obj2gco(ls->chunkname));
 

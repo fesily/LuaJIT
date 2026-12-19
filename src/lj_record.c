@@ -1923,6 +1923,10 @@ static void rec_func_vararg(jit_State *J)
   GCproto *pt = J->pt;
   BCReg s, fixargs, vframe = J->maxslot+1+LJ_FR2;
   lj_assertJ((pt->flags & PROTO_VARARG), "FUNCV in non-vararg function");
+#ifdef STARVEJIT
+  if ((pt->sj_flags & SJ_PROTO_NEEDSARG))
+    lj_trace_err(J, LJ_TRERR_NYIBC);
+#endif
   if (J->baseslot + vframe + pt->framesize >= LJ_MAX_JSLOTS)
     lj_trace_err(J, LJ_TRERR_STACKOV);
   J->base[vframe-1-LJ_FR2] = J->base[-1-LJ_FR2];  /* Copy function up. */
@@ -1939,6 +1943,14 @@ static void rec_func_vararg(jit_State *J)
   J->framedepth++;
   J->base += vframe;
   J->baseslot += vframe;
+#ifdef STARVEJIT
+  if ((pt->sj_flags & SJ_PROTO_HASARG)) {
+    while (J->maxslot < pt->numparams)
+      J->base[J->maxslot++] = TREF_NIL;
+    J->base[pt->numparams] = TREF_NIL;
+    J->maxslot = pt->numparams + 1;
+  }
+#endif
 }
 
 /* Record entry to a Lua function. */

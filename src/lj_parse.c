@@ -155,6 +155,9 @@ typedef struct FuncState {
   BCLine minline, maxline;	/* Min/max line number. */
   MSize vbase;			/* Base of variable stack for this function. */
   uint8_t flags;		/* Prototype flags. */
+#ifdef STARVEJIT
+  uint8_t sj_flags;		/* StarveJIT prototype flags. */
+#endif
   uint8_t numparams;		/* Number of parameters. */
   uint8_t framesize;		/* Fixed frame size. */
   uint8_t nuv;			/* Number of upvalues */
@@ -1729,6 +1732,9 @@ static GCproto *fs_finish(LexState *ls)
   pt->sizept = (MSize)sizept;
   pt->trace = 0;
   pt->flags = (uint8_t)(fs->flags & ~(PROTO_HAS_RETURN|PROTO_FIXUP_RETURN));
+#ifdef STARVEJIT
+  pt->sj_flags = fs->sj_flags;
+#endif
   pt->numparams = fs->numparams;
   pt->framesize = fs->framesize;
   setgcref(pt->chunkname, obj2gco(ls->chunkname));
@@ -1770,6 +1776,9 @@ static void fs_init(LexState *ls, FuncState *fs)
   fs->nuv = 0;
   fs->bl = NULL;
   fs->flags = 0;
+#ifdef STARVEJIT
+  fs->sj_flags = 0;
+#endif
   fs->framesize = 1;  /* Minimum frame size. */
   fs->kt = lj_tab_new(L, 0, 0);
   /* Anchor table of constants in stack to avoid being collected. */
@@ -1971,6 +1980,9 @@ static BCReg parse_params(LexState *ls, int needself,
       } else if (ls->tok == TK_dots) {
 	lj_lex_next(ls);
 	fs->flags |= PROTO_VARARG;
+#ifdef STARVEJIT
+	fs->sj_flags |= (SJ_PROTO_HASARG | SJ_PROTO_NEEDSARG);
+#endif
 	break;
       } else {
 	err_syntax(ls, LJ_ERR_XPARAM);
@@ -1997,6 +2009,13 @@ static void proto_begin(FuncState *fs, BCLine line, BCReg nparams)
   fs->bcbase = pfs->bcbase + pfs->pc;
   fs->bclim = pfs->bclim - pfs->pc;
   bcemit_AD(fs, BC_FUNCF, 0, 0);  /* Placeholder. */
+#ifdef STARVEJIT
+  if ((fs->sj_flags & SJ_PROTO_HASARG)) {
+    var_new_lit(fs->ls, 0, "arg");
+    var_add(fs->ls, 1);
+    bcreg_reserve(fs, 1);
+  }
+#endif
 }
 
 /* Finish a function prototype. */
@@ -2247,6 +2266,9 @@ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
     FuncState *fs = ls->fs;
     BCReg base;
     checkcond(ls, fs->flags & PROTO_VARARG, LJ_ERR_XDOTS);
+#ifdef STARVEJIT
+    fs->sj_flags &= ~SJ_PROTO_NEEDSARG;
+#endif
     bcreg_reserve(fs, 1);
     base = fs->freereg-1;
     expr_init(v, VCALL, bcemit_ABC(fs, BC_VARG, base, 2, fs->numparams));
