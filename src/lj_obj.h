@@ -632,6 +632,36 @@ typedef struct StrInternState {
 } StrInternState;
 
 /* Global state, shared by all threads of a Lua universe. */
+#if !defined(LUAJIT_USE_VALGRIND)
+#define SJ_USE_SLAB		1
+#define SJ_SLAB_NCLASSES	22u
+#define SJ_SLAB_MAX_SIZE	1536u
+
+typedef struct SJSlabChunk {
+  struct SJSlabChunk *next;
+  uint32_t chunk_size;
+  uint32_t total_slots;
+} SJSlabChunk;
+
+typedef struct SJSlabBin {
+  void *freelist;
+  char *bump;
+  char *bump_end;
+  uint32_t free_cnt;
+  uint32_t nchunks;
+} SJSlabBin;
+
+typedef struct SJSlabState {
+  SJSlabBin bins[SJ_SLAB_NCLASSES];
+  SJSlabChunk *chunks[SJ_SLAB_NCLASSES];
+} SJSlabState;
+
+#if LJ_64
+LJ_STATIC_ASSERT(sizeof(SJSlabChunk) == 16);
+LJ_STATIC_ASSERT(sizeof(SJSlabBin) == 32);
+#endif
+#endif
+
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
   void *allocd;		/* Memory allocator data. */
@@ -662,6 +692,9 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+#ifdef SJ_USE_SLAB
+  SJSlabState sj_slab;
+#endif
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

@@ -798,6 +798,9 @@ void lj_gc_fullgc(lua_State *L)
   /* Now perform a full GC. */
   g->gc.state = GCSpause;
   do { gc_onestep(L); } while (g->gc.state != GCSpause);
+#ifdef SJ_USE_SLAB
+  sj_slab_trim(g);
+#endif
   g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
   g->vmstate = ostate;
 }
@@ -865,14 +868,367 @@ void lj_gc_barriertrace(global_State *g, uint32_t traceno)
 
 /* -- Allocator ----------------------------------------------------------- */
 
+#ifdef SJ_USE_SLAB
+/* 22-class segregated slab allocator with intrusive freelists (<= 1536B). */
+LJ_DATADEF const uint16_t sj_slab_cls2sz[SJ_SLAB_NCLASSES] = {
+  16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96,
+  112, 128, 160, 192, 256, 320, 384, 512, 768, 1024, 1536
+};
+
+LJ_DATADEF const uint8_t sj_slab_sz2cls[(SJ_SLAB_MAX_SIZE >> 3) + 1] = {
+  /* 0..12 (0..96B) */
+  0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+  /* 13..14 (97..112B) */
+  11, 11,
+  /* 15..16 (113..128B) */
+  12, 12,
+  /* 17..20 (129..160B) */
+  13, 13, 13, 13,
+  /* 21..24 (161..192B) */
+  14, 14, 14, 14,
+  /* 25..32 (193..256B) */
+  15, 15, 15, 15, 15, 15, 15, 15,
+  /* 33..40 (257..320B) */
+  16, 16, 16, 16, 16, 16, 16, 16,
+  /* 41..48 (321..384B) */
+  17, 17, 17, 17, 17, 17, 17, 17,
+  /* 49..64 (385..512B) */
+  18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+  /* 65..96 (513..768B) */
+  19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+  19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+  /* 97..128 (769..1024B) */
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+  /* 129..192 (1025..1536B) */
+  21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+  21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+  21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+  21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21
+};
+
+static LJ_NOINLINE void *sj_slab_refill(global_State *g, uint32_t cls)
+{
+  SJSlabBin *bin = &g->sj_slab.bins[cls];
+  uint32_t slot_sz = sj_slab_cls2sz[cls];
+  uint32_t csz, min_csz, nslots;
+  SJSlabChunk *chunk;
+  char *slots;
+  lj_assertG(bin->freelist == NULL && bin->bump == bin->bump_end,
+             "slab refill on non-empty bin");
+  if (bin->nchunks == 0)
+    csz = 4064u;
+  else if (bin->nchunks == 1)
+    csz = 16352u;
+  else
+    csz = 65504u;
+  min_csz = (uint32_t)sizeof(SJSlabChunk) + 4u * slot_sz;
+  if (csz < min_csz) csz = min_csz;
+  nslots = (csz - (uint32_t)sizeof(SJSlabChunk)) / slot_sz;
+  csz = (uint32_t)sizeof(SJSlabChunk) + nslots * slot_sz;
+  chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
+  if (LJ_UNLIKELY(chunk == NULL)) {
+    /* OOM fallback: try minimal 1-slot chunk. */
+    nslots = 1u;
+    csz = (uint32_t)sizeof(SJSlabChunk) + slot_sz;
+    chunk = (SJSlabChunk *)g->allocf(g->allocd, NULL, 0, csz);
+    if (chunk == NULL)
+      return NULL;
+  }
+  if (LJ_UNLIKELY(!checkptrGC(chunk) || !checkptrGC((char *)chunk + csz - 1))) {
+    g->allocf(g->allocd, chunk, csz, 0);
+    return NULL;
+  }
+  chunk->next = g->sj_slab.chunks[cls];
+  chunk->chunk_size = csz;
+  chunk->total_slots = nslots;
+  g->sj_slab.chunks[cls] = chunk;
+  bin->nchunks++;
+  slots = (char *)chunk + sizeof(SJSlabChunk);
+  bin->bump = slots + slot_sz;
+  bin->bump_end = slots + (size_t)nslots * slot_sz;
+  return (void *)slots;
+}
+
+static LJ_AINLINE void *sj_slab_alloc_fast(global_State *g, GCSize sz)
+{
+  uint32_t cls = sj_slab_sz2cls[(sz + 7u) >> 3];
+  SJSlabBin *bin = &g->sj_slab.bins[cls];
+  void *p = bin->freelist;
+  lj_assertG(sz > 0 && sz <= SJ_SLAB_MAX_SIZE && sj_slab_cls2sz[cls] >= sz,
+             "bad slab size class");
+  if (LJ_LIKELY(p != NULL)) {
+    bin->freelist = *(void **)p;
+    bin->free_cnt--;
+    return p;
+  }
+  if (LJ_LIKELY(bin->bump < bin->bump_end)) {
+    p = (void *)bin->bump;
+    bin->bump += sj_slab_cls2sz[cls];
+    return p;
+  }
+  return sj_slab_refill(g, cls);
+}
+
+#define SJ_SLAB_TRIM_MAX 512u
+
+typedef struct SJSlabTrimEnt {
+  uintptr_t lo;
+  uintptr_t hi;
+  SJSlabChunk *chunk;
+  uint32_t free_seen;
+  uint8_t is_bump;
+  uint8_t empty;
+} SJSlabTrimEnt;
+
+static int32_t sj_slab_trim_find(const SJSlabTrimEnt *ents, uint32_t n,
+                                 uintptr_t addr)
+{
+  uint32_t lo = 0, hi = n;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1);
+    if (ents[mid].lo <= addr)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo > 0) {
+    uint32_t idx = lo - 1u;
+    if (addr < ents[idx].hi)
+      return (int32_t)idx;
+  }
+  return -1;
+}
+
+/* Cold slab trim: return 100%-empty chunks back to g->allocf, keeping >= 1 warm chunk. */
+void sj_slab_trim(global_State *g)
+{
+  uint32_t cls;
+  for (cls = 0; cls < SJ_SLAB_NCLASSES; cls++) {
+    SJSlabBin *bin = &g->sj_slab.bins[cls];
+    uint32_t slot_sz = sj_slab_cls2sz[cls];
+    uint32_t trig = (65504u / slot_sz) * 2u;
+    SJSlabTrimEnt ents[SJ_SLAB_TRIM_MAX];
+    SJSlabChunk *ch;
+    uint32_t n = 0, i, j, gap, n_empty = 0;
+    uintptr_t bump_addr = (bin->bump < bin->bump_end) ? (uintptr_t)bin->bump : 0;
+    void *p, *new_head;
+    uint32_t new_free;
+    SJSlabChunk **pp;
+#ifdef LUA_USE_ASSERT
+    uint32_t expected_dropped = 0;
+    uint32_t old_free_cnt = bin->free_cnt;
+#endif
+    if (bin->nchunks <= 1u || bin->free_cnt < trig)
+      continue;
+    for (ch = g->sj_slab.chunks[cls]; ch != NULL && n < SJ_SLAB_TRIM_MAX; ch = ch->next) {
+      uintptr_t lo = (uintptr_t)((char *)ch + sizeof(SJSlabChunk));
+      uintptr_t hi = lo + (uintptr_t)ch->total_slots * slot_sz;
+      ents[n].lo = lo;
+      ents[n].hi = hi;
+      ents[n].chunk = ch;
+      ents[n].free_seen = 0;
+      ents[n].is_bump = (bump_addr >= lo && bump_addr < hi) ? 1u : 0u;
+      ents[n].empty = 0;
+      n++;
+    }
+    if (n <= 1u)
+      continue;
+    /* Shell sort ents by lo address ascending (zero heap allocs). */
+    for (gap = n >> 1; gap > 0; gap >>= 1) {
+      for (i = gap; i < n; i++) {
+        SJSlabTrimEnt tmp = ents[i];
+        for (j = i; j >= gap && ents[j - gap].lo > tmp.lo; j -= gap)
+          ents[j] = ents[j - gap];
+        ents[j] = tmp;
+      }
+    }
+    /* Pass 1: count free slots per chunk. */
+    for (p = bin->freelist; p != NULL; p = *(void **)p) {
+      int32_t idx = sj_slab_trim_find(ents, n, (uintptr_t)p);
+      if (idx >= 0)
+        ents[idx].free_seen++;
+    }
+    for (i = 0; i < n; i++) {
+      if (!ents[i].is_bump && ents[i].free_seen == ents[i].chunk->total_slots) {
+        ents[i].empty = 1;
+        n_empty++;
+      }
+    }
+    if (n_empty == 0)
+      continue;
+    /* Always keep at least 1 warm chunk in this size class. */
+    if (n_empty >= bin->nchunks) {
+      uint32_t keep = 0;
+      uint32_t best_sz = 0;
+      for (i = 0; i < n; i++) {
+        if (ents[i].empty && ents[i].chunk->chunk_size >= best_sz) {
+          best_sz = ents[i].chunk->chunk_size;
+          keep = i;
+        }
+      }
+      ents[keep].empty = 0;
+      n_empty--;
+      if (n_empty == 0)
+        continue;
+    }
+#ifdef LUA_USE_ASSERT
+    for (i = 0; i < n; i++) {
+      if (ents[i].empty)
+        expected_dropped += ents[i].chunk->total_slots;
+    }
+#endif
+    /* Pass 2: rebuild freelist dropping all slots in empty chunks. */
+    new_head = NULL;
+    new_free = 0;
+    p = bin->freelist;
+    while (p != NULL) {
+      void *next = *(void **)p;
+      int32_t idx = sj_slab_trim_find(ents, n, (uintptr_t)p);
+      if (idx >= 0 && ents[idx].empty) {
+        /* Drop slot: its owning chunk is about to be freed. */
+      } else {
+        *(void **)p = new_head;
+        new_head = p;
+        new_free++;
+      }
+      p = next;
+    }
+    lj_assertG(old_free_cnt - new_free == expected_dropped,
+               "slab trim slot count mismatch");
+    bin->freelist = new_head;
+    bin->free_cnt = new_free;
+    /* Mark empty chunks with total_slots = 0 for O(N) unlink & free. */
+    for (i = 0; i < n; i++) {
+      if (ents[i].empty)
+        ents[i].chunk->total_slots = 0;
+    }
+    pp = &g->sj_slab.chunks[cls];
+    while ((ch = *pp) != NULL) {
+      if (ch->total_slots == 0) {
+        *pp = ch->next;
+        bin->nchunks--;
+        g->allocf(g->allocd, ch, ch->chunk_size, 0);
+      } else {
+        pp = &ch->next;
+      }
+    }
+  }
+}
+
+/* Free all slab chunks on state close; verify exact slot accounting under assert. */
+void sj_slab_destroy(global_State *g)
+{
+  uint32_t cls;
+  for (cls = 0; cls < SJ_SLAB_NCLASSES; cls++) {
+    SJSlabBin *bin = &g->sj_slab.bins[cls];
+    SJSlabChunk *ch = g->sj_slab.chunks[cls];
+#ifdef LUA_USE_ASSERT
+    {
+      uint32_t slot_sz = sj_slab_cls2sz[cls];
+      uint64_t total_slots = 0;
+      uint64_t unbumped = (bin->bump_end > bin->bump)
+                            ? (uint64_t)(bin->bump_end - bin->bump) / slot_sz
+                            : 0;
+      uint32_t counted_chunks = 0;
+      SJSlabChunk *c;
+      for (c = ch; c != NULL; c = c->next) {
+        total_slots += c->total_slots;
+        counted_chunks++;
+      }
+      lj_assertG(counted_chunks == bin->nchunks,
+                 "slab class %u chunk count mismatch: %u vs %u",
+                 cls, counted_chunks, bin->nchunks);
+      lj_assertG((uint64_t)bin->free_cnt + unbumped == total_slots,
+                 "slab class %u slot leak: free=%u unbumped=%llu total=%llu",
+                 cls, bin->free_cnt, (unsigned long long)unbumped,
+                 (unsigned long long)total_slots);
+    }
+#endif
+    while (ch != NULL) {
+      SJSlabChunk *next = ch->next;
+      g->allocf(g->allocd, ch, ch->chunk_size, 0);
+      ch = next;
+    }
+    g->sj_slab.chunks[cls] = NULL;
+    bin->freelist = NULL;
+    bin->bump = NULL;
+    bin->bump_end = NULL;
+    bin->free_cnt = 0;
+    bin->nchunks = 0;
+  }
+}
+#endif
+
 /* Call pluggable memory allocator to allocate or resize a fragment. */
 void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
 {
   global_State *g = G(L);
   lj_assertG((osz == 0) == (p == NULL), "realloc API violation");
+#ifdef SJ_USE_SLAB
+  if (LJ_LIKELY(osz == 0)) {
+    if (LJ_LIKELY((GCSize)(nsz - 1u) < (GCSize)SJ_SLAB_MAX_SIZE)) {
+      p = sj_slab_alloc_fast(g, nsz);
+      if (LJ_UNLIKELY(p == NULL))
+        lj_err_mem(L);
+    } else if (nsz > 0) {
+      p = g->allocf(g->allocd, NULL, 0, nsz);
+      if (LJ_UNLIKELY(p == NULL))
+        lj_err_mem(L);
+    }
+  } else {
+    int o_slab = ((GCSize)(osz - 1u) < (GCSize)SJ_SLAB_MAX_SIZE);
+    int n_slab = ((GCSize)(nsz - 1u) < (GCSize)SJ_SLAB_MAX_SIZE);
+    if (o_slab) {
+      uint32_t ocls = sj_slab_sz2cls[(osz + 7u) >> 3];
+      if (n_slab) {
+        uint32_t ncls = sj_slab_sz2cls[(nsz + 7u) >> 3];
+        if (ocls != ncls) {
+          void *np = sj_slab_alloc_fast(g, nsz);
+          SJSlabBin *obin = &g->sj_slab.bins[ocls];
+          if (LJ_UNLIKELY(np == NULL))
+            lj_err_mem(L);
+          memcpy(np, p, (size_t)(osz < nsz ? osz : nsz));
+          *(void **)p = obin->freelist;
+          obin->freelist = p;
+          obin->free_cnt++;
+          p = np;
+        }
+      } else if (nsz == 0) {
+        SJSlabBin *obin = &g->sj_slab.bins[ocls];
+        *(void **)p = obin->freelist;
+        obin->freelist = p;
+        obin->free_cnt++;
+        p = NULL;
+      } else {
+        void *np = g->allocf(g->allocd, NULL, 0, nsz);
+        SJSlabBin *obin = &g->sj_slab.bins[ocls];
+        if (LJ_UNLIKELY(np == NULL))
+          lj_err_mem(L);
+        memcpy(np, p, (size_t)osz);
+        *(void **)p = obin->freelist;
+        obin->freelist = p;
+        obin->free_cnt++;
+        p = np;
+      }
+    } else if (n_slab) {
+      void *np = sj_slab_alloc_fast(g, nsz);
+      if (LJ_UNLIKELY(np == NULL))
+        lj_err_mem(L);
+      memcpy(np, p, (size_t)nsz);
+      g->allocf(g->allocd, p, osz, 0);
+      p = np;
+    } else {
+      p = g->allocf(g->allocd, p, osz, nsz);
+      if (LJ_UNLIKELY(p == NULL && nsz > 0))
+        lj_err_mem(L);
+    }
+  }
+#else
   p = g->allocf(g->allocd, p, osz, nsz);
   if (p == NULL && nsz > 0)
     lj_err_mem(L);
+#endif
   lj_assertG((nsz == 0) == (p == NULL), "allocf API violation");
   lj_assertG(checkptrGC(p),
 	     "allocated memory address %p outside required range", p);
@@ -884,7 +1240,13 @@ void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
 void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
 {
   global_State *g = G(L);
-  GCobj *o = (GCobj *)g->allocf(g->allocd, NULL, 0, size);
+  GCobj *o;
+#ifdef SJ_USE_SLAB
+  if (LJ_LIKELY((GCSize)(size - 1u) < (GCSize)SJ_SLAB_MAX_SIZE))
+    o = (GCobj *)sj_slab_alloc_fast(g, size);
+  else
+#endif
+    o = (GCobj *)g->allocf(g->allocd, NULL, 0, size);
   if (o == NULL)
     lj_err_mem(L);
   lj_assertG(checkptrGC(o),
