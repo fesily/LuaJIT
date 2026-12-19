@@ -313,9 +313,21 @@ static int luaopen_table_clear(lua_State *L)
 
 #include "lj_libdef.h"
 
+#if LUA_COMPAT_SETN
+static int table_setn(lua_State *L)
+{
+  luaL_checktype(L, 1, LUA_TTABLE);
+  return luaL_error(L, LUA_QL("setn") " is obsolete");
+}
+#endif
+
 LUALIB_API int luaopen_table(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_TABLIBNAME, table);
+#if LUA_COMPAT_SETN
+  lua_pushcfunction(L, table_setn);
+  lua_setfield(L, -2, "setn");
+#endif
 #if LJ_52
   lua_getglobal(L, "unpack");
   lua_setfield(L, -2, "unpack");
