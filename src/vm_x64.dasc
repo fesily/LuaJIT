@@ -1953,7 +1953,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov RDd, 1+2
   |  jmp ->fff_res
   |
-  |.macro math_minmax, name, cmovop, sseop
+  |.macro math_minmax, name, cmovop, sseop, compat
   |  .ffunc_1 name
   |  mov RAd, 2
   |.if DUALNUM
@@ -1993,13 +1993,24 @@ static void build_subroutines(BuildCtx *ctx)
   |6:
   |  movsd xmm1, qword [BASE+RA*8-8]
   |7:
+  |.if compat
+  |  // Keep the accumulator on ties and unordered comparisons.
+  |  sseop xmm1, xmm0
+  |  movaps xmm0, xmm1
+  |.else
   |  sseop xmm0, xmm1
+  |.endif
   |  add RAd, 1
   |  jmp <5
   |.endmacro
   |
-  |  math_minmax math_min, cmovg, minsd
-  |  math_minmax math_max, cmovl, maxsd
+#if LUA_COMPAT_MINMAX
+  |  math_minmax math_min, cmovg, minsd, 1
+  |  math_minmax math_max, cmovl, maxsd, 1
+#else
+  |  math_minmax math_min, cmovg, minsd, 0
+  |  math_minmax math_max, cmovl, maxsd, 0
+#endif
   |
   |//-- String library -----------------------------------------------------
   |

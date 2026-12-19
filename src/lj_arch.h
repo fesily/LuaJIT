@@ -875,6 +875,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Keep the first operand on ties and unordered min/max comparisons. */
+#ifndef LUA_COMPAT_MINMAX
+#define LUA_COMPAT_MINMAX (LJ_TARGET_X86ORX64 && LUAJIT_ENABLE_LUA51COMPAT)
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
 #endif
