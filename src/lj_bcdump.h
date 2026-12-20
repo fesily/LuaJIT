@@ -43,7 +43,7 @@
 ** With the switch off the bytecode format and the version stay stock.
 */
 #if LJ_OPT_KEXT
-#define BCDUMP_VERSION (0x86 + LUA_COMPAT_TAILCALL_CFRAME)
+#define BCDUMP_VERSION (0x88 + LUA_COMPAT_TAILCALL_CFRAME)
 #elif LUA_COMPAT_TAILCALL_CFRAME
 #define BCDUMP_VERSION		0x81
 #else

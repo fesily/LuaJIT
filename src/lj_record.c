@@ -2317,6 +2317,10 @@ void lj_record_ins(jit_State *J)
 #define rcv	(&ix.keyv)
 
   lbase = J->L->base;
+#if LJ_OPT_KEXT
+  /* Retain J->pc on the prefix for exits. Decode and relocate via AD. */
+  if (bc_op(*pc) == BC_KEXT && bc_d(*pc)) pc++;
+#endif
   ins = *pc;
   op = bc_op(ins);
   ra = bc_a(ins);
@@ -2335,10 +2339,7 @@ void lj_record_ins(jit_State *J)
   default: break;  /* Handled later. */
   }
 #if LJ_OPT_KEXT
-  if (rc == BCMAX_D && (op == BC_KNUM || op == BC_KSTR ||
-      op == BC_KCDATA || op == BC_GGET || op == BC_GSET ||
-      op == BC_TDUP || op == BC_FNEW || op == BC_TSETM))
-    rc = bc_kidx(pc);
+  if (pc != J->pc) rc = bc_kidx(pc);
 #endif
   switch (bcmode_c(op)) {
   case BCMvar:

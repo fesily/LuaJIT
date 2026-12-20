@@ -9,6 +9,8 @@ Use clean, separate build directories for each set of flags, including host tool
     src/luajit -jon test/constants/bench.lua list 1000000
     src/luajit -jon test/constants/bench.lua nested 200000
     src/luajit -jon test/constants/small.lua
+    src/luajit -jon test/constants/wide.lua
+    src/luajit -jon test/constants/prefix.lua
 
 For a single switch use counter or ext as the check.lua argument.
 The list counter is inspired by the StarveJIT giant save work in
@@ -20,9 +22,14 @@ Starting late can cost one numeric constant. Register pressure can prevent
 activation or limit the complexity of nested expressions.
 
 The independent KEXT experiment reuses the native numeric and GC pools.
-An escaped D operand (65535) takes the full index from the upper 24 bits
-of the following KEXT word. That word dispatches as a no-op. This adds a
-test to selected VM instructions and an extra dispatch for large indices.
+Indices through 65535 retain a single AD instruction. Higher indices
+emit a KEXT prefix and the original AD instruction. The VM dispatches
+once, at the prefix. It combines the high eight and low sixteen bits
+and enters the selected operation with the full index. TDUP and TSETM
+use dedicated copies generated from the same DynASM helpers so retries
+recover high bits after GC or array growth. The recorder reads both
+words with the snapshot PC on KEXT. MULTRES handling recognizes a
+prefixed TSETM at dispatch, stitching and trace exits.
 The parser reserves space for high TDUP indices when starting a constructor.
 If an inner field first crosses the threshold, the outer constructor can
 continue with TNEW and explicit stores. Comparison and upvalue assignment
@@ -35,27 +42,52 @@ host's optional PUC dump callback are outside this experiment. The 24-bit
 operand capacity is an encoding limit. Allocation, register, branch and
 bytecode size limits still apply. The input here is synthetic Lua source.
 
-## Measurements
+## Verification and measurements
 
-Linux x64 static builds, classic GC, CPU 2, median of five fresh processes
-per workload and JIT setting, alternating the build order. bench.lua reports
-compile CPU ms, first execution CPU ms, peak process RSS through execution
-in MiB (including source generation), native dump MiB, numeric and GC
-constant counts. For DS-wrapped constructors the counts refer to the child.
-Validation and dumping are outside the timed region. One-shot source
-construction need not trigger tracing. check.lua also exercises a hot loop.
+Compared to the suffix version at 9638b2d3 with both switches enabled.
+Linux x64 GC64 static builds, CPU 2, classic GC. Run the same scripts
+on both binaries. Alternate builds for each process and repeat with
+-joff and -jon. All inputs are synthetic. The bench.lua timings cover
+compilation and first execution separately. Peak process RSS includes
+source generation and is read before dumping or checking results.
+Large one-shot constructors may run entirely in the interpreter.
 
-| Input | Flags | Compile off/on ms | Execute off/on ms | Peak on MiB | Dump MiB |
+Disassembly of lj_vm.o matches dontstarve b376687c for KSTR, KNUM,
+KCDATA, GGET, GSET, FNEW, TDUP and TSETM after normalizing relocation
+addresses. Use objdump -d --disassemble=lj_BC_KNUM src/lj_vm.o for
+one example. The VM object text reported by size grows by 297 bytes
+compared to the suffix build.
+
+Nine-process medians off / on. small.lua measures ns per iteration.
+wide.lua times a call containing 70k initializations and one million
+additions using a large numeric index in ms. It checks for a trace with
+JIT enabled.
+
+| Case | Suffix | Prefix |
+|---|---:|---:|
+| Small mixed loop, ns | 51.94 / 34.70 | 52.05 / 34.26 |
+| Wide numeric loop, ms | 3.178 / 0.542 | 3.094 / 0.518 |
+
+Ten-process medians off / on from bench.lua.
+
+| Input | Encoding | Compile ms | Execute ms | Peak MiB | Dump MiB |
 |---|---|---:|---:|---:|---:|
-| 90k dynamic list | base | 7.24 / 6.77 | 0.43 / 0.42 | 5.47 | 1.02 |
-| 90k dynamic list | both | 4.59 / 4.25 | 0.49 / 0.49 | 3.79 | 0.86 |
-| 1M dynamic list | counter | 44.95 / 43.87 | 4.92 / 5.03 | 28.37 | 9.54 |
-| 1M dynamic list | ext | 70.45 / 69.85 | 4.62 / 4.74 | 54.90 | 16.60 |
-| 1M dynamic list | both | 44.19 / 44.53 | 4.79 / 5.18 | 28.37 | 9.54 |
-| 200k nested tables | ext | 159.43 / 159.51 | 16.33 / 16.47 | 85.81 | 7.52 |
-| 200k nested tables | both | 131.61 / 125.17 | 14.62 / 14.07 | 80.99 | 6.55 |
+| 1M dynamic list | suffix | 42.400 / 42.273 | 4.435 / 4.400 | 28.387 / 28.371 | 9.5356 |
+| 1M dynamic list | prefix | 42.642 / 41.832 | 4.469 / 4.409 | 28.375 / 28.387 | 9.5356 |
+| 200k nested tables | suffix | 114.832 / 103.538 | 12.578 / 18.738 | 80.850 / 82.953 | 6.5528 |
+| 200k nested tables | prefix | 120.757 / 125.779 | 13.364 / 19.925 | 80.832 / 82.953 | 6.5528 |
+| 262144 numeric loads | suffix | 52.482 / 48.307 | 0.301 / 0.266 | 29.797 / 29.270 | 3.6876 |
+| 262144 numeric loads | prefix | 46.248 / 48.914 | 0.160 / 0.155 | 29.830 / 29.270 | 3.6875 |
 
-Base fails on both larger inputs. Counter alone fails on 200k templates.
-A separate stress run checked 1M distinct nested templates and 2.2M numeric
-constants in both modes. The small workload took 54.85 / 35.26 ns on base
-and 55.48 / 35.70 ns with both flags (nine processes, seven samples each).
+Nested table timings varied substantially across runs. In a separate
+16-pair alternating run per mode, the median paired compile change was
++4.5% / +6.0% and the execution change was -0.8% / +2.3%. The observed
+compile cost merits investigation before enabling this by default.
+
+check.lua passed with counter, ext and both. prefix.lua exercises the
+65535/65536 boundary, relocated globals and closures, GC pressure,
+MULTRES growth with a count hook and numeric loop initializers. Both
+JIT modes passed on classic and Arena GC assertion builds. The upstream
+suite retained the same five baseline failures (136, 137, 294, 295, 366).
+Both modes completed and dumped one million nested tables and 2.2M
+numeric loads on the combined build.

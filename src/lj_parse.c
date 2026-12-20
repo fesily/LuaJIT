@@ -479,12 +479,13 @@ static BCPos bcemit_INS(FuncState *fs, BCIns ins)
 #define bcptr(fs, e)			(&(fs)->bcbase[(e)->u.s.info].ins)
 
 #if LJ_OPT_KEXT
-#define BCINS_KEXT(idx) ((BCIns)BC_KEXT | ((BCIns)(idx) << 8))
+#define BCINS_KEXT(op, reg, idx) BCINS_ABC(BC_KEXT, reg, op, (idx)>>16)
 static BCPos bcemit_k(FuncState *fs, BCOp op, BCReg reg, BCReg idx)
 {
-  BCPos pc = bcemit_AD(fs, op, reg, idx < BCMAX_D ? idx : BCMAX_D);
-  if (idx >= BCMAX_D) bcemit_INS(fs, BCINS_KEXT(idx));
-  return pc;
+  if (idx > BCMAX_D)
+    bcemit_INS(fs, BCINS_KEXT(op, reg, idx));
+  /* Relocation updates A in the actual AD word. */
+  return bcemit_AD(fs, op, reg, idx & BCMAX_D);
 }
 #else
 #define bcemit_k bcemit_AD
@@ -695,13 +696,13 @@ static void bcemit_store(FuncState *fs, ExpDesc *var, ExpDesc *e)
     if (e->k <= VKTRUE)
       ins = BCINS_AD(BC_USETP, var->u.s.info, const_pri(e));
 #if LJ_OPT_KEXT
-    else if (e->k == VKSTR && const_str(fs, e) >= BCMAX_D)
+    else if (e->k == VKSTR && const_str(fs, e) > BCMAX_D)
       ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
 #endif
     else if (e->k == VKSTR)
       ins = BCINS_AD(BC_USETS, var->u.s.info, const_str(fs, e));
 #if LJ_OPT_KEXT
-    else if (e->k == VKNUM && const_num(fs, e) >= BCMAX_D)
+    else if (e->k == VKNUM && const_num(fs, e) > BCMAX_D)
       ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
 #endif
     else if (e->k == VKNUM)
@@ -943,7 +944,7 @@ static void bcemit_comp(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
       break;
     case VKSTR:
 #if LJ_OPT_KEXT
-      if (const_str(fs, e2) >= BCMAX_D) {
+      if (const_str(fs, e2) > BCMAX_D) {
         ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
         break;
       }
@@ -952,7 +953,7 @@ static void bcemit_comp(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
       break;
     case VKNUM:
 #if LJ_OPT_KEXT
-      if (const_num(fs, e2) >= BCMAX_D) {
+      if (const_num(fs, e2) > BCMAX_D) {
         ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
         break;
       }
@@ -1976,8 +1977,11 @@ static void expr_table(LexState *ls, ExpDesc *e)
 #if LJ_OPT_KEXT
   /* TDUP replaces TNEW in place. Reserve its payload before fields
   ** emit code. If a nested field crosses the boundary, keep TNEW. */
-  int wide = fs->nkgc >= BCMAX_D;
-  if (wide) bcemit_INS(fs, BCINS_KEXT(0));
+  int wide = fs->nkgc > BCMAX_D;
+  if (wide) {
+    fs->bcbase[pc].ins = BCINS_AD(BC_KEXT, 0, 0);
+    pc = bcemit_AD(fs, BC_TNEW, freg, 0);
+  }
 #endif
   expr_init(e, VNONRELOC, freg);
   bcreg_reserve(fs, 1);
@@ -2040,7 +2044,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
     expr(ls, &val, 0);
     if (
 #if LJ_OPT_KEXT
-        (t || wide || fs->nkgc < BCMAX_D) &&
+        (t || wide || fs->nkgc <= BCMAX_D) &&
 #endif
         expr_isk(&key) && key.k != VKNIL &&
 	(key.k == VKSTR || expr_isk_nojump(&val))) {
@@ -2051,8 +2055,8 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	kidx = const_gc(fs, obj2gco(t), LJ_TTAB);
 #if LJ_OPT_KEXT
         if (wide) {
-          fs->bcbase[pc+1].ins = BCINS_KEXT(kidx);
-          kidx = BCMAX_D;
+          fs->bcbase[pc-1].ins = BCINS_KEXT(BC_TDUP, 0, kidx);
+          kidx &= BCMAX_D;
         }
 #endif
         fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, bc_a(fs->bcbase[pc].ins), kidx);
@@ -2112,7 +2116,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
     if (narr > 256) {
       fs->pc--; ilp--;
 #if LJ_OPT_KEXT
-      if (bc_op(ilp->ins) == BC_KEXT) { fs->pc--; ilp--; }
+      if (bc_op(ilp[-1].ins) == BC_KEXT) { fs->pc--; ilp--; }
 #endif
     }
     setbc_b(&ilp[-1].ins, 0);

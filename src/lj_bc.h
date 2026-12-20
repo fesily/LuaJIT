@@ -72,13 +72,19 @@
 #if !LJ_TARGET_X64 || !LJ_GC64
 #error "LJ_OPT_KEXT requires x64 GC64"
 #endif
-/* A following no-op supplies a 24-bit pool index for escaped operands.
-** Ordinary dispatch and hooks still see complete 32-bit instructions. */
+/* KEXT and the next AD word execute as one instruction. Keep a real
+** opcode in the second word for PC-relative helpers and slot analysis.
+** The prefix repeats the operation in B and the high index byte in C.
+** A holds the MULTRES base for TSETM. A zero D is unused TDUP padding. */
 #define BCDEF_KEXT(_) _(KEXT, ___, ___, lit, ___)
-#define bc_kidx(p) (bc_d(*(p)) == BCMAX_D ? ((p)[1] >> 8) : bc_d(*(p)))
+#define bc_kidx(p) (bc_d(*(p)) | (bc_op((p)[-1]) == BC_KEXT ? \
+                                  bc_c((p)[-1]) << 16 : 0))
+#define bc_mres_op(i) (bc_op(i) == BC_KEXT && bc_b(i) == BC_TSETM ? \
+                       BC_TSETM : bc_op(i))
 #else
 #define BCDEF_KEXT(_)
 #define bc_kidx(p) bc_d(*(p))
+#define bc_mres_op(i) bc_op(i)
 #endif
 
 #define BCDEF(_) \
