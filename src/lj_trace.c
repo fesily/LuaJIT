@@ -963,7 +963,7 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   }
   /* Return MULTRES or 0 or -17. */
   ERRNO_RESTORE
-  switch (bc_op(*pc)) {
+  switch (bc_mres_op(*pc)) {
   case BC_CALLM: case BC_CALLMT:
     return (int)((BCReg)(L->top - L->base) - bc_a(*pc) - bc_c(*pc) - LJ_FR2);
   case BC_RETM:

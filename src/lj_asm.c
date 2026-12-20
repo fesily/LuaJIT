@@ -2156,7 +2156,7 @@ static void asm_tail_link(ASMState *as)
     ra_allockreg(as, i32ptr(pc), RID_LPC);
 #endif
     mres = (int32_t)(snap->nslots - baseslot - LJ_FR2);
-    switch (bc_op(*pc)) {
+    switch (bc_mres_op(*pc)) {
     case BC_CALLM: case BC_CALLMT:
       mres -= (int32_t)(1 + LJ_FR2 + bc_a(*pc) + bc_c(*pc)); break;
     case BC_RETM: mres -= (int32_t)(bc_a(*pc) + bc_d(*pc)); break;

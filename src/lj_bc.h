@@ -68,6 +68,25 @@
 ** B = unsigned byte literal
 ** M = multiple args/results
 */
+#if LJ_OPT_KEXT
+#if !LJ_TARGET_X64 || !LJ_GC64
+#error "LJ_OPT_KEXT requires x64 GC64"
+#endif
+/* KEXT and the next AD word execute as one instruction. Keep a real
+** opcode in the second word for PC-relative helpers and slot analysis.
+** The prefix repeats the operation in B and the high index byte in C.
+** A holds the MULTRES base for TSETM. A zero D is unused TDUP padding. */
+#define BCDEF_KEXT(_) _(KEXT, ___, ___, lit, ___)
+#define bc_kidx(p) (bc_d(*(p)) | (bc_op((p)[-1]) == BC_KEXT ? \
+                                  bc_c((p)[-1]) << 16 : 0))
+#define bc_mres_op(i) (bc_op(i) == BC_KEXT && bc_b(i) == BC_TSETM ? \
+                       BC_TSETM : bc_op(i))
+#else
+#define BCDEF_KEXT(_)
+#define bc_kidx(p) bc_d(*(p))
+#define bc_mres_op(i) bc_op(i)
+#endif
+
 #define BCDEF(_) \
   /* Comparison ops. ORDER OPR. */ \
   _(ISLT,	var,	___,	var,	lt) \
@@ -195,6 +214,7 @@
   _(BSHR,	dst,	var,	var,	___) \
   _(BSAR,	dst,	var,	var,	___) \
   \
+  BCDEF_KEXT(_) \
   /* Function headers. I/J = interp/JIT, F/V/C = fixarg/vararg/C func. */ \
   _(FUNCF,	rbase,	___,	___,	___) \
   _(IFUNCF,	rbase,	___,	___,	___) \

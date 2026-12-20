@@ -166,7 +166,7 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
   } else {
     /* Can only stitch from Lua call. */
     if (J->framedepth && frame_islua(J->L->base-1)) {
-      BCOp op = bc_op(*frame_pc(J->L->base-1));
+      BCOp op = bc_mres_op(*frame_pc(J->L->base-1));
       /* Stitched trace cannot start with *M op with variable # of args. */
       if (!(op == BC_CALLM || op == BC_CALLMT ||
 	    op == BC_RETM || op == BC_TSETM)) {

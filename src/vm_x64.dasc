@@ -2988,6 +2988,116 @@ static void build_subroutines(BuildCtx *ctx)
   |//-----------------------------------------------------------------------
 }
 
+/* Generate separate retry paths so ordinary TDUP and TSETM never check
+** for a prefix, even when GC or array growth clobbers RD. */
+static void build_tdup(BuildCtx *ctx, int wide)
+{
+  UNUSED(wide);
+    |  ins_AND	// RA = dst, RD = table const (~) (holding template table)
+    |  mov L:RB, SAVE_L
+    |  mov RA, [DISPATCH+DISPATCH_GL(gc.total)]
+    |  mov SAVE_PC, PC
+    |  cmp RA, [DISPATCH+DISPATCH_GL(gc.threshold)]
+    |  mov L:RB->base, BASE
+    |  jae >3
+    |2:
+    |  mov TAB:CARG2, [KBASE+RD*8]	// Caveat: CARG2 == BASE
+    |  mov L:CARG1, L:RB		// Caveat: CARG1 == RA
+    |  call extern lj_tab_dup		// (lua_State *L, Table *kt)
+    |  // Table * returned in eax (RC).
+    |  mov BASE, L:RB->base
+    |  movzx RAd, PC_RA
+    |  settp TAB:RC, LJ_TTAB
+    |  mov [BASE+RA*8], TAB:RC
+    |  ins_next
+    |3:
+    |  mov L:CARG1, L:RB
+    |  call extern lj_gc_step_fixtop	// (lua_State *L)
+    |  movzx RDd, PC_RD			// Need to reload RD.
+#if LJ_OPT_KEXT
+    if (wide) {
+      |  movzx TMPRd, byte [PC-6]
+      |  shl TMPRd, 16
+      |  or RDd, TMPRd
+    }
+#endif
+    |  not RD
+    |  jmp <2
+}
+
+static void build_tsetm(BuildCtx *ctx, int wide)
+{
+  UNUSED(wide);
+    |  ins_AD	// RA = base (table at base-1), RD = num const (start index)
+    |1:
+    |  mov TMPRd, dword [KBASE+RD*8]	// Integer constant is in lo-word.
+    |  lea RA, [BASE+RA*8]
+    |  mov TAB:RB, [RA-8]		// Guaranteed to be a table.
+    |  cleartp TAB:RB
+    |.if LJ_HASGCMARK
+    |  test byte TAB:RB->marked, LJ_GC_GRAY	// !isgray(table)
+    |  jz >7
+    |.else
+    |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
+    |  jnz >7
+    |.endif
+    |2:
+    |  mov RDd, MULTRES
+    |  sub RDd, 1
+    |  jz >4				// Nothing to copy?
+  #if LJ_UNPACK_PATCH
+    |  add RDd, TMPRd
+    |  // RD = last Lua index written by TSETM. LuaJIT array sizes are
+    |  // non-inclusive and lj_tab_reasize() itself adds +1, so compare
+    |  // against asize with >= and pass the max written index to resize.
+    |  sub RDd, 1
+    |  cmp RDd, TAB:RB->asize
+    |  jae >5				// Doesn't fit into array part?
+    |  sub RDd, TMPRd
+    |  add RDd, 1
+  #else
+    |  add RDd, TMPRd			// Compute needed size.
+    |  cmp RDd, TAB:RB->asize
+    |  ja >5				// Doesn't fit into array part?
+    |  sub RDd, TMPRd
+  #endif
+    |  shl TMPRd, 3
+    |  add TMPR, TAB:RB->array
+    |3:  // Copy result slots to table.
+    |  mov RB, [RA]
+    |  add RA, 8
+    |  mov [TMPR], RB
+    |  add TMPR, 8
+    |  sub RDd, 1
+    |  jnz <3
+    |4:
+    |  ins_next
+    |
+    |5:  // Need to resize array part.
+    |  mov L:CARG1, SAVE_L
+    |  mov L:CARG1->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
+    |  mov CARG2, TAB:RB
+    |  mov CARG3d, RDd
+    |  mov L:RB, L:CARG1
+    |  mov SAVE_PC, PC
+    |  call extern lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)
+    |  mov BASE, L:RB->base
+    |  movzx RAd, PC_RA			// Restore RA.
+    |  movzx RDd, PC_RD			// Restore RD.
+#if LJ_OPT_KEXT
+    if (wide) {
+      |  movzx TMPRd, byte [PC-6]
+      |  shl TMPRd, 16
+      |  or RDd, TMPRd
+    }
+#endif
+    |  jmp <1				// Retry.
+    |
+    |7:  // Possible table write barrier for any value. Skip valiswhite check.
+    |  barrierback TAB:RB, RD
+    |  jmp <2
+}
+
 /* Generate the code for a single instruction. */
 static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 {
@@ -3668,6 +3778,44 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   /* -- Constant ops ------------------------------------------------------ */
 
+#if LJ_OPT_KEXT
+  case BC_KEXT:
+    |  // Only wide operations pay for decoding the 24-bit index.
+    |  test RDd, RDd
+    |  jz >1
+    |  movzx RAd, byte [PC+1]
+    |  movzx RBd, word [PC+2]
+    |  and RDd, 255
+    |  shl RDd, 16
+    |  or RDd, RBd
+    |  add PC, 4
+    |  cmp PC_OP, BC_TDUP
+    |  je >6
+    |  cmp PC_OP, BC_KNUM
+    |  je =>BC_KNUM
+    |  cmp PC_OP, BC_KSTR
+    |  je =>BC_KSTR
+    |  cmp PC_OP, BC_GGET
+    |  je =>BC_GGET
+    |  cmp PC_OP, BC_GSET
+    |  je =>BC_GSET
+    |  cmp PC_OP, BC_FNEW
+    |  je =>BC_FNEW
+    |.if FFI
+    |  cmp PC_OP, BC_KCDATA
+    |  je =>BC_KCDATA
+    |.endif
+    |  cmp PC_OP, BC_TSETM
+    |  je >8
+    |  int3
+    |1:
+    |  ins_next
+    |6:
+    build_tdup(ctx, 1);
+    |8:
+    build_tsetm(ctx, 1);
+    break;
+#endif
   case BC_KSTR:
     |  ins_AND	// RA = dst, RD = str const (~)
     |  mov RD, [KBASE+RD*8]
@@ -3913,29 +4061,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <1
     break;
   case BC_TDUP:
-    |  ins_AND	// RA = dst, RD = table const (~) (holding template table)
-    |  mov L:RB, SAVE_L
-    |  mov RA, [DISPATCH+DISPATCH_GL(gc.total)]
-    |  mov SAVE_PC, PC
-    |  cmp RA, [DISPATCH+DISPATCH_GL(gc.threshold)]
-    |  mov L:RB->base, BASE
-    |  jae >3
-    |2:
-    |  mov TAB:CARG2, [KBASE+RD*8]	// Caveat: CARG2 == BASE
-    |  mov L:CARG1, L:RB		// Caveat: CARG1 == RA
-    |  call extern lj_tab_dup		// (lua_State *L, Table *kt)
-    |  // Table * returned in eax (RC).
-    |  mov BASE, L:RB->base
-    |  movzx RAd, PC_RA
-    |  settp TAB:RC, LJ_TTAB
-    |  mov [BASE+RA*8], TAB:RC
-    |  ins_next
-    |3:
-    |  mov L:CARG1, L:RB
-    |  call extern lj_gc_step_fixtop	// (lua_State *L)
-    |  movzx RDd, PC_RD			// Need to reload RD.
-    |  not RD
-    |  jmp <2
+    build_tdup(ctx, 0);
     break;
 
   case BC_GGET:
@@ -4274,67 +4400,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 
   case BC_TSETM:
-    |  ins_AD	// RA = base (table at base-1), RD = num const (start index)
-    |1:
-    |  mov TMPRd, dword [KBASE+RD*8]	// Integer constant is in lo-word.
-    |  lea RA, [BASE+RA*8]
-    |  mov TAB:RB, [RA-8]		// Guaranteed to be a table.
-    |  cleartp TAB:RB
-    |.if LJ_HASGCMARK
-    |  test byte TAB:RB->marked, LJ_GC_GRAY	// !isgray(table)
-    |  jz >7
-    |.else
-    |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
-    |  jnz >7
-    |.endif
-    |2:
-    |  mov RDd, MULTRES
-    |  sub RDd, 1
-    |  jz >4				// Nothing to copy?
-  #if LJ_UNPACK_PATCH
-    |  add RDd, TMPRd
-    |  // RD = last Lua index written by TSETM. LuaJIT array sizes are
-    |  // non-inclusive and lj_tab_reasize() itself adds +1, so compare
-    |  // against asize with >= and pass the max written index to resize.
-    |  sub RDd, 1
-    |  cmp RDd, TAB:RB->asize
-    |  jae >5				// Doesn't fit into array part?
-    |  sub RDd, TMPRd
-    |  add RDd, 1
-  #else
-    |  add RDd, TMPRd			// Compute needed size.
-    |  cmp RDd, TAB:RB->asize
-    |  ja >5				// Doesn't fit into array part?
-    |  sub RDd, TMPRd
-  #endif
-    |  shl TMPRd, 3
-    |  add TMPR, TAB:RB->array
-    |3:  // Copy result slots to table.
-    |  mov RB, [RA]
-    |  add RA, 8
-    |  mov [TMPR], RB
-    |  add TMPR, 8
-    |  sub RDd, 1
-    |  jnz <3
-    |4:
-    |  ins_next
-    |
-    |5:  // Need to resize array part.
-    |  mov L:CARG1, SAVE_L
-    |  mov L:CARG1->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
-    |  mov CARG2, TAB:RB
-    |  mov CARG3d, RDd
-    |  mov L:RB, L:CARG1
-    |  mov SAVE_PC, PC
-    |  call extern lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)
-    |  mov BASE, L:RB->base
-    |  movzx RAd, PC_RA			// Restore RA.
-    |  movzx RDd, PC_RD			// Restore RD.
-    |  jmp <1				// Retry.
-    |
-    |7:  // Possible table write barrier for any value. Skip valiswhite check.
-    |  barrierback TAB:RB, RD
-    |  jmp <2
+    build_tsetm(ctx, 0);
     break;
 
   /* -- Calls and vararg handling ----------------------------------------- */
