@@ -2467,6 +2467,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RC, RA
   |  ja >9				// More results wanted?
   |
+#if LJ_OPT_HOOK_REPATCH
+  |  // A stitched C call can install a hook before returning to the VM.
+  |  test byte [DISPATCH+DISPATCH_GL(hookmask)], HOOK_EVENTMASK
+  |  jnz ->cont_nop
+#endif
   |  test TRACE:ITYPE, TRACE:ITYPE
   |  jz ->cont_nop
   |  movzx RBd, word TRACE:ITYPE->traceno

@@ -69,9 +69,13 @@ static void lstop(lua_State *L, lua_Debug *ar)
 
 static void laction(int i)
 {
+  int mask = LUA_MASKCALL | LUA_MASKRET | LUA_MASKCOUNT;
+#if LJ_OPT_HOOK_REPATCH
+  mask |= LJ_HOOK_ASYNC;  /* Never scan traces from the signal handler. */
+#endif
   /* Terminate process if another SIGINT happens (double CTRL-C). */
   signal_set(i, SIG_DFL);
-  lua_sethook(globalL, lstop, LUA_MASKCALL | LUA_MASKRET | LUA_MASKCOUNT, 1);
+  lua_sethook(globalL, lstop, mask, 1);
 }
 #endif
 

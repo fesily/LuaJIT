@@ -252,7 +252,11 @@ typedef struct GCtrace {
   uint16_t nsnap;	/* Number of snapshots. */
   IRRef nins;		/* Next IR instruction. Biased with REF_BIAS. */
 #if LJ_GC64
+#if LJ_OPT_HOOK_REPATCH
+  BCIns hookins;         /* Patched entry saved during a hook, or zero. */
+#else
   uint32_t unused_gc64;
+#endif
 #endif
 #if !LJ_HASGCMARK
   GCRef gclist;

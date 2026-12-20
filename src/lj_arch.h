@@ -1091,6 +1091,18 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DST_LUA_STATE_USERDATA	192	/* 0xc0 */
 #endif
 
+/* Temporarily unpatch compiled entries for synchronous debug hooks. */
+#ifndef LJ_OPT_HOOK_REPATCH
+#define LJ_OPT_HOOK_REPATCH 0
+#endif
+#if LJ_OPT_HOOK_REPATCH
+#if !LJ_TARGET_X64 || !LJ_GC64
+#error "Hook repatch requires x64 GC64"
+#endif
+/* Private frontend hint, stripped before storing the public event mask. */
+#define LJ_HOOK_ASYNC 0x100
+#endif
+
 /* Tail-call compatibility is interpreter-only. Compiled code does not keep
 ** virtual tail counts or provide Lua 5.1 tail-frame/debug-hook semantics.
 ** Disable JIT for the functions whose call chains need these guarantees.

@@ -127,7 +127,11 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
     g->dispatchmode = mode;
 
     /* Hotcount if JIT is on, but not while recording. */
-    if ((mode & (DISPMODE_JIT|DISPMODE_REC)) == DISPMODE_JIT) {
+    if ((mode & (DISPMODE_JIT|DISPMODE_REC)) == DISPMODE_JIT
+#if LJ_OPT_HOOK_REPATCH
+        && !(g->hookmask & HOOK_EVENTMASK)
+#endif
+    ) {
       f_forl = makeasmfunc(lj_bc_ofs[BC_FORL]);
       f_iterl = makeasmfunc(lj_bc_ofs[BC_ITERL]);
       f_itern = makeasmfunc(lj_bc_ofs[BC_ITERN]);
@@ -333,16 +337,25 @@ LUA_API void LUAJIT_VERSION_SYM(void)
 
 /* -- Hooks --------------------------------------------------------------- */
 
-/* This function can be called asynchronously (e.g. during a signal). */
+/* With repatching enabled, ordinary hook changes must be synchronous.
+** The frontend marks its asynchronous interrupt to skip the trace walk. */
 LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
 {
   global_State *g = G(L);
+#if LJ_HASJIT && LJ_OPT_HOOK_REPATCH
+  int oldevents = g->hookmask & HOOK_EVENTMASK;
+  int async_hook = mask & LJ_HOOK_ASYNC;
+#endif
   mask &= HOOK_EVENTMASK;
   if (func == NULL || mask == 0) { mask = 0; func = NULL; }  /* Consistency. */
   g->hookf = func;
   g->hookcount = g->hookcstart = (int32_t)count;
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
+#if LJ_HASJIT && LJ_OPT_HOOK_REPATCH
+  if (!async_hook && ((mask == 0) != (oldevents == 0)))
+    lj_trace_hookpatch(G2J(g), mask);
+#endif
   lj_dispatch_update(g, 0);
   return 1;
 }
@@ -585,7 +598,11 @@ out:
   op = bc_op(pc[-1]);  /* Get FUNC* op. */
 #if LJ_HASJIT
   /* Use the non-hotcounting variants if JIT is off or while recording. */
-  if ((!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE) &&
+  if ((!(J->flags & JIT_F_ON) || J->state != LJ_TRACE_IDLE
+#if LJ_OPT_HOOK_REPATCH
+       || (g->hookmask & HOOK_EVENTMASK)
+#endif
+      ) &&
       (op == BC_FUNCF || op == BC_FUNCV))
     op = (BCOp)((int)op+(int)BC_IFUNCF-(int)BC_FUNCF);
 #endif
