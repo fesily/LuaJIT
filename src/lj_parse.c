@@ -1959,6 +1959,13 @@ static void expr_kvalue(FuncState *fs, TValue *v, ExpDesc *e)
   }
 }
 
+#if LJ_OPT_TDUP_LIMIT && (LJ_OPT_TDUP_LIMIT < 1 || LJ_OPT_TDUP_LIMIT > 65536)
+#error "TDUP limit must fit the narrow GC constant pool"
+#endif
+#if LJ_OPT_TDUP_GUARD && (!LJ_OPT_TDUP_LIMIT || !LJ_OPT_KEXT || !LJ_OPT_TDUP_LAZY || !LJ_DS_PARSER_TABLE_PATCH)
+#error "Guarded TDUP limit requires a limit, KEXT and lazy key logging"
+#endif
+
 /* Parse table constructor expression. */
 static void expr_table(LexState *ls, ExpDesc *e)
 {
@@ -1970,11 +1977,15 @@ static void expr_table(LexState *ls, ExpDesc *e)
   uint32_t nhash = 0;  /* Number of hash entries. */
   BCReg freg = fs->freereg;
   BCPos pc = bcemit_AD(fs, BC_TNEW, freg, 0);
+#if LJ_OPT_TDUP_GUARD
+  ExpDesc firstkey, firstval;
+  BCReg pending = 0;
+#endif
 #if LJ_OPT_LIST_COUNTER
   BCReg orig = freg;
   int running = 0, lastcounter = 0, dynamic = 0;
 #endif
-#if LJ_OPT_KEXT
+#if LJ_OPT_KEXT && (!LJ_OPT_TDUP_LIMIT || LJ_OPT_TDUP_GUARD)
   /* TDUP replaces TNEW in place. Reserve its payload before fields
   ** emit code. If a nested field crosses the boundary, keep TNEW. */
   int wide = fs->nkgc > BCMAX_D;
@@ -2049,8 +2060,64 @@ static void expr_table(LexState *ls, ExpDesc *e)
       needarr = vcall = 1;
     }
     expr(ls, &val, 0);
+#if LJ_OPT_TDUP_GUARD
+    /* Only lower a complete pair of distinct non-nil literal fields.
+    ** A template can otherwise reorder dynamic writes or retain nil keys. */
+    if (pending) {
+      if (ls->tok == '}' && fs->pc == pc+1 && fs->nkgc == pending &&
+          key.k == VKSTR && key.u.sval != firstkey.u.sval &&
+          expr_isk_nojump(&val) && val.k != VKNIL && freg+2 < LJ_MAX_SLOTS) {
+        fs->nkgc--;  /* Release the unused template slot. */
+        if (wide) {  /* Discard the empty prefix before emitting stores. */
+          fs->bcbase[pc-1] = fs->bcbase[pc];
+          fs->pc--;
+          pc--;
+        }
+        expr_toanyreg(fs, &firstval);
+        expr_index(fs, e, &firstkey);
+        bcemit_store(fs, e, &firstval);
+        fs->freereg = freg;
+        goto nonconst;
+      } else {
+        /* Commit the first field at its original index even if the
+        ** second expression has already allocated more constants. */
+        BCReg nextgc = fs->nkgc;
+        TValue k;
+        t = lj_tab_new(fs->L, 0, 1);
+        fs->nkgc = pending-1;
+        const_gc(fs, obj2gco(t), LJ_TTAB);
+        fs->nkgc = nextgc;
+        if (wide)
+          fs->bcbase[pc-1].ins = BCINS_KEXT(BC_TDUP, 0, pending-1);
+        fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, bc_a(fs->bcbase[pc].ins),
+                                      (pending-1) & BCMAX_D);
+        expr_kvalue(fs, &k, &firstkey);
+        expr_kvalue(fs, lj_tab_set(fs->L, t, &k), &firstval);
+        lj_gc_anybarriert(fs->L, t);
+        copyTV(fs->L, &keys[0], &k);
+        tmp_indx = 1;
+        pending = 0;
+      }
+    } else if (!t && !needarr && nhash == 1 && fs->pc == pc+1 &&
+               fs->nkgc >= LJ_OPT_TDUP_LIMIT && (wide || fs->nkgc <= BCMAX_D) &&
+               key.k == VKSTR && expr_isk_nojump(&val) && val.k != VKNIL &&
+               (ls->tok == ',' || ls->tok == ';') && lj_lex_lookahead(ls) != '}') {
+      /* Both literal strings, if any, are anchored by the lexer. */
+      checklimit(fs, fs->nkgc, 1u<<24, "constants");
+      pending = ++fs->nkgc;
+      firstkey = key;
+      firstval = val;
+      fs->freereg = freg;
+      lj_lex_next(ls);
+      continue;
+    }
+#endif
     if (
-#if LJ_OPT_KEXT
+#if LJ_OPT_TDUP_LIMIT && !LJ_OPT_TDUP_GUARD
+        /* A child may consume the last slot. Check at template creation,
+        ** and finish any template we already started. */
+        (t || fs->nkgc < LJ_OPT_TDUP_LIMIT) &&
+#elif LJ_OPT_KEXT
         (t || wide || fs->nkgc <= BCMAX_D) &&
 #endif
         expr_isk(&key) && key.k != VKNIL &&
@@ -2060,7 +2127,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
 	BCReg kidx;
 	t = lj_tab_new(fs->L, needarr ? narr : 0, hsize2hbits(nhash));
 	kidx = const_gc(fs, obj2gco(t), LJ_TTAB);
-#if LJ_OPT_KEXT
+#if LJ_OPT_KEXT && (!LJ_OPT_TDUP_LIMIT || LJ_OPT_TDUP_GUARD)
         if (wide) {
           fs->bcbase[pc-1].ins = BCINS_KEXT(BC_TDUP, 0, kidx);
           kidx &= BCMAX_D;

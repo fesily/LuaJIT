@@ -154,3 +154,83 @@ dumps matched 63880fe6 byte for byte with Lazy and Both. The repeated
 construction tests are synthetic and keep the last 64 tables alive.
 Small timing changes on unchanged bytecode should be treated as noise.
 Compare order files to 63880fe6 within the same GC configuration.
+
+## GC constant threshold experiment
+
+Based on b6fde5f1 with Counter, standalone KEXT, lazy logging and small
+hash replay elision. The following optional switches default off.
+
+* LJ_OPT_TDUP_LIMIT=N stops starting templates when the current function
+  has N GC constants. Existing templates still finish. The unconditional
+  variant is a diagnostic control with known semantic differences.
+* Add LJ_OPT_TDUP_GUARD=1 to restrict fallback to a pair of distinct
+  string keys with constant non-nil values, no intervening instructions
+  and a closing brace immediately after the second field. The first
+  field reserves a template slot while parsing the second expression.
+  Unmatched constructors keep TDUP, including wide TDUP when necessary.
+  This experiment requires KEXT, lazy logging and the DS parser patch.
+
+Use clean directories for each build. Omit both final switches for the
+baseline. Use 8 instead of 65280 to force fallback in small test inputs.
+
+    make -C src -j4 BUILDMODE=static XCFLAGS="-DLJ_OPT_LIST_COUNTER=1 -DLJ_OPT_KEXT=1 -DLJ_OPT_TDUP_LAZY=1 -DLJ_OPT_TDUP_SMALL=1 -DLJ_OPT_TDUP_LIMIT=65280 -DLJ_OPT_TDUP_GUARD=1"
+    export LUA_PATH='src/?.lua;;'
+    for mode in off on; do
+      src/luajit -j$mode test/constants/check.lua both
+      src/luajit -j$mode test/constants/prefix.lua
+      src/luajit -j$mode test/constants/spill.lua
+      src/luajit -j$mode test/constants/limit.lua 65280
+      src/luajit -j$mode test/constants/order.lua 8 > order-$mode.txt
+      src/luajit -j$mode test/constants/bench.lua nested 200000 count
+      src/luajit -j$mode test/constants/bench.lua fixed 200000 count
+    done
+
+Run limit.lua only on guarded builds with the matching threshold. For the
+order comparison use the baseline and both threshold-8 builds. All 16384
+guarded snapshots matched the baseline in both JIT modes. Unconditional
+fallback changed 220 snapshots after subsequent mutations of tables with
+nil fields. For a dynamic v=7, {a=v,a=2} gives 7 with the baseline and
+guarded build, 2 with unconditional fallback. This compares against the
+existing compiler. It does not specify a portable order for repeated keys.
+The classic GC upstream suite retained the five known failures in both
+modes. Arena GC assertion tests included the guarded threshold-8 build.
+
+### Static prefix counts
+
+200k nested {x=i.5,y=0} constructors, with a different decimal per row.
+65536 means filling every narrow slot, including index 65535.
+
+| Policy | Wide TDUP | Wide KSTR | Wide KNUM | Total KEXT |
+|---|---:|---:|---:|---:|
+| Baseline | 134464 | 0 | 0 | 134464 |
+| Limit 65536 | 0 | 268928 | 68928 | 337856 |
+| Limit 65534 | 0 | 0 | 68930 | 68930 |
+| Limit 65280, either variant | 0 | 0 | 69184 | 69184 |
+
+Two slots suffice for x and y in this dataset. Reserving 256 slots is an
+experimental margin and cannot guarantee narrow operands. Once the key
+or number pools grow, runtime stores can require additional prefixes.
+With repeated small integers the guarded 65280 build used zero prefixes
+for 200k rows. With one million distinct decimals the count went from
+934464 to 869184. KEXT remains necessary for other large constants.
+
+### Linux x64 GC64, guarded limit 65280
+
+Rotating processes pinned to one CPU. Each pair is JIT off / on. CPU
+times in ms, medians of 9 runs for decimals, 7 for fixed values and 5
+for a million rows. Total is the median of compile plus first execution
+per process. Peak RSS includes source generation and excludes dumping.
+Static counts were collected separately. The outer chunk runs once.
+
+| Input | Build | Compile | First execution | Total | Peak MiB | Dump MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 200k decimals | Base | 88.6 / 75.9 | 9.4 / 10.5 | 97.4 / 84.9 | 70.3 / 70.5 | 6.55 |
+| 200k decimals | Guard | 82.0 / 91.1 | 10.1 / 9.8 | 91.8 / 104.6 | 57.4 / 57.6 | 8.81 |
+| 200k fixed | Base | 70.4 / 69.7 | 9.5 / 9.2 | 79.4 / 78.8 | 67.2 / 67.4 | 5.60 |
+| 200k fixed | Guard | 49.9 / 50.1 | 15.8 / 15.3 | 69.5 / 65.7 | 48.5 / 48.6 | 7.40 |
+| 1M decimals | Base | 454.6 / 513.3 | 51.7 / 52.6 | 515.3 / 580.6 | 341.2 / 341.3 | 34.02 |
+| 1M decimals | Guard | 532.8 / 451.4 | 50.7 / 49.8 | 581.2 / 498.1 | 253.5 / 253.7 | 51.54 |
+
+The decimal workloads show no consistent speedup across modes and sizes.
+Memory savings are more consistent, at the cost of larger dumps. These
+synthetic cases do not measure steady-state game execution.

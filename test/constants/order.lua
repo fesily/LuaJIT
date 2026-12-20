@@ -1,6 +1,9 @@
 -- Compare stdout byte for byte with the unmodified prefix build.
 -- Exercise both the two-slot shortcut and the ordinary rebuild path.
 collectgarbage("stop")
+local pad=""
+for i=1,tonumber(arg[1]) or 0 do pad=pad.."pad='"..i.."';" end
+if pad~="" then pad="local pad;"..pad end
 local function emit(t)
   local s={}
   for k,v in pairs(t) do
@@ -17,7 +20,7 @@ for i=1,32 do
       a.."=x,"..b.."=x+1", a.."=1,"..b.."=2,[k]=3",
       a.."=1,"..b.."=2,11", a.."=1,[0]=4", a.."=1,"..b.."=2,z=5"
     } do
-      local f=assert(loadstring("local x,k=...;return {"..fields.."}","=order"))
+      local f=assert(loadstring("local x,k=...;"..pad.."return {"..fields.."}","=order"))
       local t=f(7,"dynamic")
       emit(t)
       t[a]=nil
