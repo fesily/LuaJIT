@@ -1918,6 +1918,8 @@ static uint32_t ctor_size(uint32_t n)
   return n << e;
 }
 
+enum { CTOR_FLUSH = 50 };
+
 /* Replay the constant prefix at the final capacity. Inserting into a
 ** growing template would reorder colliding keys at every resize. List
 ** fields are committed in groups of 50 as in Lua 5.1 SETLIST.
@@ -1928,7 +1930,7 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
   lua_State *L = fs->L;
   GCtab *t = lj_tab_new(L, na, hsize2hbits(nh));
   BCReg idx = const_gc(fs, obj2gco(t), LJ_TTAB);
-  uint32_t i, first = 1, pending = 0, list[50];
+  uint32_t i, first = 1, pending = 0, list[CTOR_FLUSH];
   fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, reg, idx);
   for (i = 1; i <= count; i += 2) {
     cTValue *k = arrayslot(log, i);
@@ -1938,7 +1940,7 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
       TValue *v = lj_tab_set(L, t, k);
       copyTV(L, v, arrayslot(log, i+1));
     }
-    if (pending == 50 || i+1 == count) {
+    if (pending == CTOR_FLUSH || i+1 == count) {
       uint32_t j;
       for (j = 0; j < pending; j++)
 	copyTV(L, arrayslot(t, first+j), arrayslot(log, list[j]));
@@ -1951,6 +1953,100 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
   if (log) L->top--;  /* Drop the temporary field log. */
   lj_gc_check(L);
 }
+
+/* A pure, incomplete TDUP list has exactly the pending keys. Probe the
+** copy, not the template. False is a present value. Evaluate the RHS
+** first so a shadowed store still has its usual side effects. */
+static void ctor_probe(FuncState *fs, ExpDesc *tab, ExpDesc *val, BCReg probe)
+{
+  BCReg tmp = fs->freereg;
+  BCPos skip;
+  bcreg_bump(fs, 1);
+  bcemit_ABC(fs, BC_TGETV, tmp, probe, tab->u.s.aux);
+  bcemit_AD(fs, BC_ISNEP, tmp, VKNIL);
+  skip = bcemit_jmp(fs);
+  bcemit_store(fs, tab, val);
+  jmp_tohere(fs, skip);
+}
+
+/* List constants are rooted by the template log or the function constant
+** pool. Re-emit them from one scratch slot. Only dynamic values need to
+** stay live across the keyed store. */
+static void ctor_protect(FuncState *fs, ExpDesc *tab, ExpDesc *val,
+                         cTValue *list, uint32_t first, uint32_t end)
+{
+  BCReg base = fs->freereg, next = base, scratch, idx;
+  uint32_t i;
+  int constants = 0;
+  cTValue *last = NULL;
+  for (i = 0; i < end-first; i++) {
+    if (tvisnil(&list[i])) next++; else constants = 1;
+  }
+  scratch = next;
+  idx = scratch + constants;
+  if (idx + (end-1 > BCMAX_C) >= LJ_MAX_SLOTS) {
+    /* Avoid rejecting a previously valid constructor near the frame
+    ** limit. A temporary membership table needs just one free slot. */
+    lua_State *L = fs->L;
+    GCtab *keys = first == 1 ? lj_tab_new(L, end, 0) :
+                               lj_tab_new(L, 0, hsize2hbits(end-first));
+    BCReg k = const_gc(fs, obj2gco(keys), LJ_TTAB);
+    for (i = first; i < end; i++)
+      setboolV(lj_tab_setint(L, keys, (int32_t)i), 1);
+    bcemit_AD(fs, BC_TDUP, base, k);
+    ctor_probe(fs, tab, val, base);
+    return;
+  }
+  bcreg_bump(fs, idx-base + (end-1 > BCMAX_C));
+  next = base;
+  for (i = first; i < end; i++) {
+    if (!tvisnil(&list[i-first])) continue;
+    if (i <= BCMAX_C) {
+      bcemit_ABC(fs, BC_TGETB, next, tab->u.s.info, i);
+    } else {
+      ExpDesc key;
+      expr_init(&key, VKNUM, 0);
+      setintV(&key.u.nval, (int)i);
+      expr_toreg(fs, &key, idx);
+      bcemit_ABC(fs, BC_TGETV, next, tab->u.s.info, idx);
+    }
+    next++;
+  }
+  bcemit_store(fs, tab, val);
+  next = base;
+  for (i = first; i < end; i++) {
+    cTValue *v = &list[i-first];
+    BCReg src;
+    if (tvisnil(v)) {
+      src = next++;
+    } else {
+      src = scratch;
+      if (!last || last->u64 != v->u64) {
+        ExpDesc e;
+        if (tvisstr(v)) {
+          expr_init(&e, VKSTR, 0);
+          e.u.sval = strV(v);
+        } else if (tvisbool(v)) {
+          expr_init(&e, tvisfalse(v) ? VKFALSE : VKTRUE, 0);
+        } else {
+          expr_init(&e, VKNUM, 0);
+          e.u.nval = *v;
+        }
+        expr_toreg(fs, &e, scratch);
+        last = v;
+      }
+    }
+    if (i <= BCMAX_C) {
+      bcemit_ABC(fs, BC_TSETB, src, tab->u.s.info, i);
+    } else {
+      ExpDesc key;
+      expr_init(&key, VKNUM, 0);
+      setintV(&key.u.nval, (int)i);
+      expr_toreg(fs, &key, idx);
+      bcemit_ABC(fs, BC_TSETV, src, tab->u.s.info, idx);
+    }
+  }
+}
 #endif
 
 /* Parse table constructor expression. */
@@ -1962,6 +2058,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
   GCtab *log = NULL;
   uint32_t count = 0;
   int prefix = 1;
+  TValue list[CTOR_FLUSH];
 #else
   GCtab *t = NULL;
 #endif
@@ -2004,6 +2101,11 @@ static void expr_table(LexState *ls, ExpDesc *e)
     }
     expr(ls, &val, 0);
 #if LUA_COMPAT_TABLE_ITERATION
+    if (vcall) {
+      TValue *slot = &list[(narr-2)%CTOR_FLUSH];
+      if (expr_isk_nojump(&val)) expr_kvalue(fs, slot, &val);
+      else setnilV(slot);
+    }
     /* A dynamic field can alias any later key. Never move a store past it. */
     if (prefix && expr_isk_nojump(&key) && key.k != VKNIL &&
 	expr_isk_nojump(&val) && val.k != VKNIL) {
@@ -2056,7 +2158,26 @@ static void expr_table(LexState *ls, ExpDesc *e)
 #if !LUA_COMPAT_TABLE_ITERATION
     nonconst:
 #else
+      int dense = prefix && nhash == 1 && narr <= CTOR_FLUSH;
       prefix = 0;
+      if (!vcall && (narr-1)%CTOR_FLUSH) {
+        uint32_t first = narr - (narr-1)%CTOR_FLUSH;
+        if (!expr_isk(&key)) {
+          expr_toanyreg(fs, &val);
+          if (dense && narr > 2)
+            ctor_probe(fs, e, &val, freg-1);
+          else
+            ctor_protect(fs, e, &val, list, first, narr);
+          goto field_done;
+        } else if (expr_isnumk(&key)) {
+          lua_Number n = expr_numberV(&key);
+          if (n >= first && n < narr && (uint32_t)n == n) {
+            /* Still evaluate the RHS, including calls and lookups. */
+            expr_toanyreg(fs, &val);
+            goto field_done;
+          }
+        }
+      }
 #endif
       if (val.k != VCALL) {
 	expr_toanyreg(fs, &val);
@@ -2065,6 +2186,9 @@ static void expr_table(LexState *ls, ExpDesc *e)
       if (expr_isk(&key)) expr_index(fs, e, &key);
       bcemit_store(fs, e, &val);
     }
+#if LUA_COMPAT_TABLE_ITERATION
+  field_done:
+#endif
     fs->freereg = freg;
     if (!lex_opt(ls, ',') && !lex_opt(ls, ';')) break;
   }
@@ -2091,7 +2215,10 @@ static void expr_table(LexState *ls, ExpDesc *e)
   }
 #if LUA_COMPAT_TABLE_ITERATION
   {
-    uint32_t na = needarr ? ctor_size(narr-1)+1 : 0;
+    /* Match PUC lastlistfield when a resize can reorder hash keys.
+    ** Keep the existing allocation hint for list-only constructors. */
+    uint32_t fixed = narr-1-(vcall && nhash);
+    uint32_t na = needarr && fixed ? ctor_size(fixed)+1 : 0;
     uint32_t nh = ctor_size(nhash);
     /* TNEW encodes one and two hash slots identically. An empty TDUP
     ** preserves the singleton free limit even with a dynamic first field. */

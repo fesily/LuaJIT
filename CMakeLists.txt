@@ -995,6 +995,8 @@ if(LUA_COMPAT_TABLE_ITERATION AND LJ_TARGET_X64 AND NOT LUAJIT_DISABLE_JIT)
       add_test(NAME iteration_${_variant}_${_mode}
         COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/regression.lua
           ${CMAKE_CURRENT_BINARY_DIR}/variants/${_variant}/vmdef.lua)
+      add_test(NAME constructors_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/constructors.lua)
       add_test(NAME deadkey_${_variant}_${_mode}
         COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/deadkey.lua
           $<IF:$<BOOL:${LUA_COMPAT_DEADKEY}>,on,off>)

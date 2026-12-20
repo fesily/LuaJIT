@@ -31,13 +31,6 @@ static Node *hashkey(const GCtab *t, cTValue *key)
   /* Only hash 32 bits of lightuserdata on a 64 bit CPU. Good enough? */
 }
 
-#if LUA_COMPAT_TABLE_ITERATION
-int lj_tab_ismain(const GCtab *t, const Node *n)
-{
-  return hashkey(t, &n->key) == n;
-}
-#endif
-
 /* -- Table creation and destruction -------------------------------------- */
 
 /* Create new hash part for table. */

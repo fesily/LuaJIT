@@ -217,15 +217,6 @@ static GCtab *bcread_ktab(LexState *ls)
       TValue key;
       bcread_ktabk(ls, &key, NULL);
       lj_assertLS(!tvisnil(&key), "nil key");
-#if LUA_COMPAT_TABLE_ITERATION
-      /* Consume the empty singleton marker without installing a fake key. */
-      if (nhash == 1 && tvisfalse(&key)) {
-        TValue val;
-        bcread_ktabk(ls, &val, NULL);
-        if (!tvisnil(&val)) copyTV(ls->L, lj_tab_set(ls->L, t, &key), &val);
-        continue;
-      }
-#endif
       bcread_ktabk(ls, lj_tab_set(ls->L, t, &key), t);
     }
   }

@@ -68,17 +68,22 @@ check_singleton(named, indexed, mixed, boolkey)
 for _,strip in ipairs{false,true} do
   local function reload(f) return assert(loadstring(string.dump(f,strip))) end
   local fromdump = reload(indexed)
-  check_singleton(reload(named), fromdump, reload(mixed), reload(boolkey))
-  -- The serialized placeholder must not become a valid next() cursor.
+  -- Stock dumps omit unused capacity. Check contents, not reloaded order.
+  assert(reload(named)(42).a == 42 and reload(boolkey)()[false] == 42)
+  local ma = reload(mixed)(42)
+  assert(ma[1] == 11 and ma.a == 42 and fromdump(0,42)[0] == 42)
   assert(not pcall(next, fromdump("a",1), false))
   assert(keys(fromdump(false,nil)) == "")
   for _,make in ipairs{ctor,reload(ctor)} do
     local t = make()
-    assert(keys(t) == "key50,key89,key63,key76")
+    assert(t.key50==1 and t.key63==2 and t.key76==3 and t.key89==4)
+    if make==ctor then assert(keys(t) == "key50,key89,key63,key76") end
     t.key50 = nil
     assert(make().key50 == 1)
   end
-  assert(keys(reload(mix)()) == "1,2,0,a,b")
+  assert(keys(mix()) == "1,2,0,a,b")
+  local mt=reload(mix)()
+  assert(mt[1]==11 and mt[2]==22 and mt[0]==33 and mt.a==4 and mt.b==5)
   assert(reload(dup)()[1] == 11)
   assert(reload(dynamic)("a",2).a == 3)
   local t = reload(pack)(33,nil,55)
@@ -138,6 +143,8 @@ local function opcode(f,pc)
   return vm.bcnames:sub(pos+1,pos+6):match("%S+")
 end
 assert(opcode(ctor,1)=="TDUP")
+local function dense(k,v) return {false,11,22,[k]=v} end
+assert(opcode(dense,1)=="TDUP" and opcode(named,1)=="TDUP")
 
 -- TSETR/TGETR are raw bytecodes not normally emitted by the parser.
 local function access(t,k,v) t[k]=v; return t[k] end

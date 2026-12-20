@@ -1786,6 +1786,13 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
   RecordIndex ix;
   cTValue *basev = J->L->base;
   GCtab *t = tabV(&basev[ra-1]);
+#if LUA_COMPAT_TABLE_ITERATION
+  /* TSETM grows the array before copying results, reinserting the hash
+  ** nodes. Individual NEWREFs can instead park results in free hash slots
+  ** and change next() order. Let the VM perform this mixed-table resize. */
+  if (t->hmask && rn > ra && (MSize)i + (rn-ra) > t->asize)
+    lj_trace_err(J, LJ_TRERR_NYITMIX);
+#endif
   settabV(J->L, &ix.tabv, t);
   ix.tab = getslot(J, ra-1);
   ix.idxchain = 0;

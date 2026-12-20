@@ -77,8 +77,6 @@ static LJ_AINLINE uint64_t tab_deadbits(cTValue *k)
 
 #endif
 #if LUA_COMPAT_TABLE_ITERATION
-LJ_FUNC int lj_tab_ismain(const GCtab *t, const Node *n);
-
 /* Lua 5.1 has singleton hashes. Keep two physical slots (hmask == 0
 ** means no hash in LuaJIT), but mark the overflow space exhausted. */
 static LJ_AINLINE void tab_singleton(GCtab *t)
