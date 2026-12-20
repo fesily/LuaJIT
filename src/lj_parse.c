@@ -238,6 +238,9 @@ static BCReg const_num(FuncState *fs, ExpDesc *e)
   o = lj_tab_set(L, fs->kt, &e->u.nval);
   if (tvhaskslot(o))
     return tvkslot(o);
+#if LJ_OPT_KEXT
+  checklimit(fs, fs->nkn, 1u<<24, "constants");
+#endif
   o->u64 = fs->nkn;
   return fs->nkn++;
 }
@@ -252,6 +255,9 @@ static BCReg const_gc(FuncState *fs, GCobj *gc, uint32_t itype)
   o = lj_tab_set(L, fs->kt, &key);
   if (tvhaskslot(o))
     return tvkslot(o);
+#if LJ_OPT_KEXT
+  checklimit(fs, fs->nkgc, 1u<<24, "constants");
+#endif
   o->u64 = fs->nkgc;
   return fs->nkgc++;
 }
@@ -472,6 +478,18 @@ static BCPos bcemit_INS(FuncState *fs, BCIns ins)
 
 #define bcptr(fs, e)			(&(fs)->bcbase[(e)->u.s.info].ins)
 
+#if LJ_OPT_KEXT
+#define BCINS_KEXT(idx) ((BCIns)BC_KEXT | ((BCIns)(idx) << 8))
+static BCPos bcemit_k(FuncState *fs, BCOp op, BCReg reg, BCReg idx)
+{
+  BCPos pc = bcemit_AD(fs, op, reg, idx < BCMAX_D ? idx : BCMAX_D);
+  if (idx >= BCMAX_D) bcemit_INS(fs, BCINS_KEXT(idx));
+  return pc;
+}
+#else
+#define bcemit_k bcemit_AD
+#endif
+
 /* -- Bytecode emitter for expressions ------------------------------------ */
 
 /* Discharge non-constant expression to any register. */
@@ -481,7 +499,9 @@ static void expr_discharge(FuncState *fs, ExpDesc *e)
   if (e->k == VUPVAL) {
     ins = BCINS_AD(BC_UGET, 0, e->u.s.info);
   } else if (e->k == VGLOBAL) {
-    ins = BCINS_AD(BC_GGET, 0, const_str(fs, e));
+    e->u.s.info = bcemit_k(fs, BC_GGET, 0, const_str(fs, e));
+    e->k = VRELOCABLE;
+    return;
   } else if (e->k == VINDEXED) {
     BCReg rc = e->u.s.aux;
     if ((int32_t)rc < 0) {
@@ -549,7 +569,8 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
   BCIns ins;
   expr_discharge(fs, e);
   if (e->k == VKSTR) {
-    ins = BCINS_AD(BC_KSTR, reg, const_str(fs, e));
+    bcemit_k(fs, BC_KSTR, reg, const_str(fs, e));
+    goto noins;
   } else if (e->k == VKNUM) {
 #if LJ_DUALNUM
     cTValue *tv = expr_numtv(e);
@@ -563,12 +584,16 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)k);
     else
 #endif
-      ins = BCINS_AD(BC_KNUM, reg, const_num(fs, e));
+    {
+      bcemit_k(fs, BC_KNUM, reg, const_num(fs, e));
+      goto noins;
+    }
 #if LJ_HASFFI
   } else if (e->k == VKCDATA) {
     fs->flags |= PROTO_FFI;
-    ins = BCINS_AD(BC_KCDATA, reg,
+    bcemit_k(fs, BC_KCDATA, reg,
 		   const_gc(fs, obj2gco(cdataV(&e->u.nval)), LJ_TCDATA));
+    goto noins;
 #endif
   } else if (e->k == VRELOCABLE) {
     setbc_a(bcptr(fs, e), reg);
@@ -669,15 +694,25 @@ static void bcemit_store(FuncState *fs, ExpDesc *var, ExpDesc *e)
     expr_toval(fs, e);
     if (e->k <= VKTRUE)
       ins = BCINS_AD(BC_USETP, var->u.s.info, const_pri(e));
+#if LJ_OPT_KEXT
+    else if (e->k == VKSTR && const_str(fs, e) >= BCMAX_D)
+      ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
+#endif
     else if (e->k == VKSTR)
       ins = BCINS_AD(BC_USETS, var->u.s.info, const_str(fs, e));
+#if LJ_OPT_KEXT
+    else if (e->k == VKNUM && const_num(fs, e) >= BCMAX_D)
+      ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
+#endif
     else if (e->k == VKNUM)
       ins = BCINS_AD(BC_USETN, var->u.s.info, const_num(fs, e));
     else
       ins = BCINS_AD(BC_USETV, var->u.s.info, expr_toanyreg(fs, e));
   } else if (var->k == VGLOBAL) {
     BCReg ra = expr_toanyreg(fs, e);
-    ins = BCINS_AD(BC_GSET, ra, const_str(fs, var));
+    bcemit_k(fs, BC_GSET, ra, const_str(fs, var));
+    expr_free(fs, e);
+    return;
   } else {
     BCReg ra, rc;
     lj_assertFS(var->k == VINDEXED, "bad expr type %d", var->k);
@@ -716,7 +751,7 @@ static void bcemit_method(FuncState *fs, ExpDesc *e, ExpDesc *key)
     bcemit_ABC(fs, BC_TGETS, func, obj, idx);
   } else {
     bcreg_reserve(fs, 3+fr2);
-    bcemit_AD(fs, BC_KSTR, func+2+fr2, idx);
+    bcemit_k(fs, BC_KSTR, func+2+fr2, idx);
     bcemit_ABC(fs, BC_TGETV, func, obj, func+2+fr2);
     fs->freereg--;
   }
@@ -907,9 +942,21 @@ static void bcemit_comp(FuncState *fs, BinOpr opr, ExpDesc *e1, ExpDesc *e2)
       ins = BCINS_AD(op+(BC_ISEQP-BC_ISEQV), ra, const_pri(e2));
       break;
     case VKSTR:
+#if LJ_OPT_KEXT
+      if (const_str(fs, e2) >= BCMAX_D) {
+        ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
+        break;
+      }
+#endif
       ins = BCINS_AD(op+(BC_ISEQS-BC_ISEQV), ra, const_str(fs, e2));
       break;
     case VKNUM:
+#if LJ_OPT_KEXT
+      if (const_num(fs, e2) >= BCMAX_D) {
+        ins = BCINS_AD(op, ra, expr_toanyreg(fs, e2));
+        break;
+      }
+#endif
       ins = BCINS_AD(op+(BC_ISEQN-BC_ISEQV), ra, const_num(fs, e2));
       break;
     default:
@@ -1525,8 +1572,10 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   TValue *array;
   Node *node;
   MSize i, hmask;
+#if !LJ_OPT_KEXT
   checklimitgt(fs, fs->nkn, BCMAX_D+1, "constants");
   checklimitgt(fs, fs->nkgc, BCMAX_D+1, "constants");
+#endif
   setmref(pt->k, kptr);
   pt->sizekn = fs->nkn;
   pt->sizekgc = fs->nkgc;
@@ -1920,6 +1969,16 @@ static void expr_table(LexState *ls, ExpDesc *e)
   uint32_t nhash = 0;  /* Number of hash entries. */
   BCReg freg = fs->freereg;
   BCPos pc = bcemit_AD(fs, BC_TNEW, freg, 0);
+#if LJ_OPT_LIST_COUNTER
+  BCReg orig = freg;
+  int running = 0, lastcounter = 0, dynamic = 0;
+#endif
+#if LJ_OPT_KEXT
+  /* TDUP replaces TNEW in place. Reserve its payload before fields
+  ** emit code. If a nested field crosses the boundary, keep TNEW. */
+  int wide = fs->nkgc >= BCMAX_D;
+  if (wide) bcemit_INS(fs, BCINS_KEXT(0));
+#endif
   expr_init(e, VNONRELOC, freg);
   bcreg_reserve(fs, 1);
   freg++;
@@ -1932,6 +1991,9 @@ static void expr_table(LexState *ls, ExpDesc *e)
 #endif
   while (ls->tok != '}') {
     ExpDesc key, val;
+#if LJ_OPT_LIST_COUNTER
+    lastcounter = 0;
+#endif
     vcall = 0;
     if (ls->tok == '[') {
       expr_bracket(ls, &key);  /* Already calls expr_toval. */
@@ -1943,20 +2005,57 @@ static void expr_table(LexState *ls, ExpDesc *e)
       lex_check(ls, '=');
       nhash++;
     } else {
+#if LJ_OPT_LIST_COUNTER
+      /* Keep the table immediately below the result area for TSETM.
+      ** Start only after seeing a runtime list store. Pure TDUP lists
+      ** need no counter. A late start costs at most one numeric slot. */
+      if (narr >= 32768 && dynamic) {
+        if (!running && freg+5 < LJ_MAX_SLOTS) {
+          bcreg_reserve(fs, 2);
+          freg += 2;
+          bcemit_AD(fs, BC_MOV, orig+2, orig);
+          bcemit_AD(fs, BC_KSHORT, orig, 1);
+          if (narr == 32768) {
+            bcemit_AD(fs, BC_KSHORT, orig+1, 32767);
+          } else {
+            ExpDesc prev;
+            expr_init(&prev, VKNUM, 0);
+            setintV(&prev.u.nval, (int)narr-1);
+            expr_toreg(fs, &prev, orig+1);
+          }
+          e->u.s.info = orig+2;
+          running = 1;
+        }
+        if (running) {
+          bcemit_ABC(fs, BC_ADDVV, orig+1, orig+1, orig);
+          lastcounter = 1;
+        }
+      }
+#endif
       expr_init(&key, VKNUM, 0);
       setintV(&key.u.nval, (int)narr);
       narr++;
       needarr = vcall = 1;
     }
     expr(ls, &val, 0);
-    if (expr_isk(&key) && key.k != VKNIL &&
+    if (
+#if LJ_OPT_KEXT
+        (t || wide || fs->nkgc < BCMAX_D) &&
+#endif
+        expr_isk(&key) && key.k != VKNIL &&
 	(key.k == VKSTR || expr_isk_nojump(&val))) {
       TValue k, *v;
       if (!t) {  /* Create template table on demand. */
 	BCReg kidx;
 	t = lj_tab_new(fs->L, needarr ? narr : 0, hsize2hbits(nhash));
 	kidx = const_gc(fs, obj2gco(t), LJ_TTAB);
-	fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, freg-1, kidx);
+#if LJ_OPT_KEXT
+        if (wide) {
+          fs->bcbase[pc+1].ins = BCINS_KEXT(kidx);
+          kidx = BCMAX_D;
+        }
+#endif
+        fs->bcbase[pc].ins = BCINS_AD(BC_TDUP, bc_a(fs->bcbase[pc].ins), kidx);
       }
       vcall = 0;
       expr_kvalue(fs, &k, &key);
@@ -1978,10 +2077,19 @@ static void expr_table(LexState *ls, ExpDesc *e)
       }
     } else {
     nonconst:
+#if LJ_OPT_LIST_COUNTER
+      if (vcall) dynamic = 1;
+#endif
       if (val.k != VCALL) {
 	expr_toanyreg(fs, &val);
 	vcall = 0;
       }
+#if LJ_OPT_LIST_COUNTER
+      if (lastcounter) {
+        e->k = VINDEXED;
+        e->u.s.aux = orig+1;
+      } else
+#endif
       if (expr_isk(&key)) expr_index(fs, e, &key);
       bcemit_store(fs, e, &val);
     }
@@ -1998,10 +2106,26 @@ static void expr_table(LexState *ls, ExpDesc *e)
     expr_init(&en, VKNUM, 0);
     en.u.nval.u32.lo = narr-1;
     en.u.nval.u32.hi = 0x43300000;  /* Biased integer to avoid denormals. */
-    if (narr > 256) { fs->pc--; ilp--; }
-    ilp->ins = BCINS_AD(BC_TSETM, freg, const_num(fs, &en));
+#if LJ_OPT_LIST_COUNTER
+    if (!lastcounter)
+#endif
+    if (narr > 256) {
+      fs->pc--; ilp--;
+#if LJ_OPT_KEXT
+      if (bc_op(ilp->ins) == BC_KEXT) { fs->pc--; ilp--; }
+#endif
+    }
     setbc_b(&ilp[-1].ins, 0);
+    fs->pc--;
+    bcemit_k(fs, BC_TSETM, freg, const_num(fs, &en));
   }
+#if LJ_OPT_LIST_COUNTER
+  if (running) {
+    bcemit_AD(fs, BC_MOV, orig, orig+2);
+    e->u.s.info = orig;
+    fs->freereg = orig+1;
+  }
+#endif
   if (pc == fs->pc-1) {  /* Make expr relocable if possible. */
     e->u.s.info = pc;
     fs->freereg--;
@@ -2113,7 +2237,7 @@ static void proto_finish(LexState *ls, ExpDesc *e, ptrdiff_t oldbase)
   pfs->bclim = (BCPos)(ls->sizebcstack - oldbase);
   /* Store new prototype in the constant array of the parent. */
   expr_init(e, VRELOCABLE,
-	    bcemit_AD(pfs, BC_FNEW, 0, const_gc(pfs, obj2gco(pt), LJ_TPROTO)));
+	    bcemit_k(pfs, BC_FNEW, 0, const_gc(pfs, obj2gco(pt), LJ_TPROTO)));
   pfs->flags |= (uint8_t)flags;  /* Inherited flags. */
   if (!(pfs->flags & PROTO_CHILD)) {
     if (pfs->flags & PROTO_HAS_RETURN)

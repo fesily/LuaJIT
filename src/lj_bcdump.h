@@ -42,7 +42,9 @@
 ** stock dumps have no trailing return at all. Reject both older layouts.
 ** With the switch off the bytecode format and the version stay stock.
 */
-#if LUA_COMPAT_TAILCALL_CFRAME
+#if LJ_OPT_KEXT
+#define BCDUMP_VERSION (0x86 + LUA_COMPAT_TAILCALL_CFRAME)
+#elif LUA_COMPAT_TAILCALL_CFRAME
 #define BCDUMP_VERSION		0x81
 #else
 #define BCDUMP_VERSION		2

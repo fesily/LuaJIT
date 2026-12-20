@@ -350,7 +350,7 @@ static TRef find_kinit(jit_State *J, const BCIns *endpc, BCReg slot, IRType t)
 	  int32_t k = (int32_t)(int16_t)bc_d(ins);
 	  return t == IRT_INT ? lj_ir_kint(J, k) : lj_ir_knum(J, (lua_Number)k);
 	} else {
-	  cTValue *tv = proto_knumtv(J->pt, bc_d(ins));
+	  cTValue *tv = proto_knumtv(J->pt, bc_kidx(kpc));
 	  if (t == IRT_INT) {
 	    if (tvisint(tv)) {
 	      return lj_ir_kint(J, intV(tv));
@@ -1358,7 +1358,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
 	J->retryrec = 1;  /* Abort the trace at the end of recording. */
       }
     } else if (ir->o == IR_TDUP) {
-      GCtab *tpl = gco2tab(proto_kgc(&gcref(rbc->pt)->pt, ~(ptrdiff_t)bc_d(*pc)));
+      GCtab *tpl = gco2tab(proto_kgc(&gcref(rbc->pt)->pt, ~(ptrdiff_t)bc_kidx(pc)));
       /* Grow template table, but preserve keys with nil values. */
       if ((tb->asize > tpl->asize && (1u << nhbits)-1 == tpl->hmask) ||
 	  (tb->asize == tpl->asize && (1u << nhbits)-1 > tpl->hmask)) {
@@ -2334,6 +2334,12 @@ void lj_record_ins(jit_State *J)
     copyTV(J->L, rbv, &lbase[rb]); ix.tab = rb = getslot(J, rb); break;
   default: break;  /* Handled later. */
   }
+#if LJ_OPT_KEXT
+  if (rc == BCMAX_D && (op == BC_KNUM || op == BC_KSTR ||
+      op == BC_KCDATA || op == BC_GGET || op == BC_GSET ||
+      op == BC_TDUP || op == BC_FNEW || op == BC_TSETM))
+    rc = bc_kidx(pc);
+#endif
   switch (bcmode_c(op)) {
   case BCMvar:
     copyTV(J->L, rcv, &lbase[rc]); ix.key = rc = getslot(J, rc); break;
@@ -2567,6 +2573,9 @@ void lj_record_ins(jit_State *J)
 #endif
     }
     break;
+#if LJ_OPT_KEXT
+  case BC_KEXT: break;
+#endif
   case BC_KSTR: case BC_KNUM: case BC_KPRI:
     break;
   case BC_KSHORT:

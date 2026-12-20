@@ -68,6 +68,19 @@
 ** B = unsigned byte literal
 ** M = multiple args/results
 */
+#if LJ_OPT_KEXT
+#if !LJ_TARGET_X64 || !LJ_GC64
+#error "LJ_OPT_KEXT requires x64 GC64"
+#endif
+/* A following no-op supplies a 24-bit pool index for escaped operands.
+** Ordinary dispatch and hooks still see complete 32-bit instructions. */
+#define BCDEF_KEXT(_) _(KEXT, ___, ___, lit, ___)
+#define bc_kidx(p) (bc_d(*(p)) == BCMAX_D ? ((p)[1] >> 8) : bc_d(*(p)))
+#else
+#define BCDEF_KEXT(_)
+#define bc_kidx(p) bc_d(*(p))
+#endif
+
 #define BCDEF(_) \
   /* Comparison ops. ORDER OPR. */ \
   _(ISLT,	var,	___,	var,	lt) \
@@ -195,6 +208,7 @@
   _(BSHR,	dst,	var,	var,	___) \
   _(BSAR,	dst,	var,	var,	___) \
   \
+  BCDEF_KEXT(_) \
   /* Function headers. I/J = interp/JIT, F/V/C = fixarg/vararg/C func. */ \
   _(FUNCF,	rbase,	___,	___,	___) \
   _(IFUNCF,	rbase,	___,	___,	___) \

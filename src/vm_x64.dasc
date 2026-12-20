@@ -206,6 +206,15 @@
 |.macro ins_ABC; movzx RBd, RCH; movzx RCd, RCL; .endmacro
 |.macro ins_AB_; movzx RBd, RCH; .endmacro
 |.macro ins_A_C; movzx RCd, RCL; .endmacro
+|.macro ins_kidx
+#if LJ_OPT_KEXT
+|  cmp RDd, 65535
+|  jne >9
+|  mov RDd, [PC]
+|  shr RDd, 8
+|9:
+#endif
+|.endmacro
 |.macro ins_AND; not RD; .endmacro
 |
 |// Instruction decode+dispatch. Carefully tuned (nope, lodsd is not faster).
@@ -3668,7 +3677,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   /* -- Constant ops ------------------------------------------------------ */
 
+#if LJ_OPT_KEXT
+  case BC_KEXT:
+    |  ins_next
+    break;
+#endif
   case BC_KSTR:
+    |  ins_kidx
     |  ins_AND	// RA = dst, RD = str const (~)
     |  mov RD, [KBASE+RD*8]
     |  settp RD, LJ_TSTR
@@ -3677,6 +3692,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
   case BC_KCDATA:
     |.if FFI
+    |  ins_kidx
     |  ins_AND	// RA = dst, RD = cdata const (~)
     |  mov RD, [KBASE+RD*8]
     |  settp RD, LJ_TCDATA
@@ -3698,6 +3714,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_next
     break;
   case BC_KNUM:
+    |  ins_kidx
     |  ins_AD	// RA = dst, RD = num const
     |  movsd xmm0, qword [KBASE+RD*8]
     |  movsd qword [BASE+RA*8], xmm0
@@ -3859,6 +3876,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 
   case BC_FNEW:
+    |  ins_kidx
     |  ins_AND	// RA = dst, RD = proto const (~) (holding function prototype)
     |  mov L:RB, SAVE_L
     |  mov L:RB->base, BASE		// Caveat: CARG2/CARG3 may be BASE.
@@ -3913,6 +3931,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <1
     break;
   case BC_TDUP:
+    |  ins_kidx
     |  ins_AND	// RA = dst, RD = table const (~) (holding template table)
     |  mov L:RB, SAVE_L
     |  mov RA, [DISPATCH+DISPATCH_GL(gc.total)]
@@ -3934,11 +3953,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:CARG1, L:RB
     |  call extern lj_gc_step_fixtop	// (lua_State *L)
     |  movzx RDd, PC_RD			// Need to reload RD.
+    |  ins_kidx
     |  not RD
     |  jmp <2
     break;
 
   case BC_GGET:
+    |  ins_kidx
     |  ins_AND	// RA = dst, RD = str const (~)
     |  mov LFUNC:RB, [BASE-16]
     |  cleartp LFUNC:RB
@@ -3947,6 +3968,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp ->BC_TGETS_Z
     break;
   case BC_GSET:
+    |  ins_kidx
     |  ins_AND	// RA = src, RD = str const (~)
     |  mov LFUNC:RB, [BASE-16]
     |  cleartp LFUNC:RB
@@ -4276,6 +4298,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_TSETM:
     |  ins_AD	// RA = base (table at base-1), RD = num const (start index)
     |1:
+    |  ins_kidx
     |  mov TMPRd, dword [KBASE+RD*8]	// Integer constant is in lo-word.
     |  lea RA, [BASE+RA*8]
     |  mov TAB:RB, [RA-8]		// Guaranteed to be a table.

@@ -71,6 +71,14 @@ local function bcline(func, pc, prefix)
   local s = format("%04d %s %-6s %3s ",
     pc, prefix or "  ", op, ma == 0 ? "" : a)
   local d = ins >> 16
+  if op == "KEXT  " then return format("%s%d\n", s, ins >> 8) end
+  if d == 65535 and mb == 0 and mc >= 9 and mc <= 14 and mc ~= 13 then
+    local extra = funcbc(func, pc+1)
+    if extra then
+      local ix = 6 * (extra & 0xff)
+      if sub(bcnames, ix+1, ix+6) == "KEXT  " then d = extra >> 8 end
+    end
+  end
   if mc == 13 then -- BCMjump
     return format("%s=> %04d\n", s, pc+d-0x7fff)
   end
