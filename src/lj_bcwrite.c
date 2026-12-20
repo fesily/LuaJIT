@@ -155,6 +155,7 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
 {
   MSize narray = 0, nhash = 0;
 #if LUA_COMPAT_TABLE_ITERATION
+  int empty_singleton;
   narray = t->asize;  /* Trailing empty slots affect subsequent insertions. */
 #else
   if (t->asize > 0) {  /* Determine max. length of array part. */
@@ -172,6 +173,13 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
     for (i = 0; i <= hmask; i++)
       nhash += !tvisnil(&node[i].val);
   }
+#if LUA_COMPAT_TABLE_ITERATION
+  /* Encode an empty singleton with the standard false/nil placeholder.
+  ** Counting only live entries would discard its capacity on reload. */
+  empty_singleton = !nhash && t->hmask == 1 &&
+                    getfreetop(t, noderef(t->node)) == noderef(t->node);
+  if (empty_singleton) nhash = 1;
+#endif
   /* Write number of array slots and hash slots. */
   p = lj_strfmt_wuleb128(p, narray);
   p = lj_strfmt_wuleb128(p, nhash);
@@ -185,6 +193,13 @@ static void bcwrite_ktab(BCWriteCtx *ctx, char *p, const GCtab *t)
   if (nhash) {  /* Write hash entries. */
     Node *node = noderef(t->node) + t->hmask;
 #if LUA_COMPAT_TABLE_ITERATION
+    if (empty_singleton) {
+      p = lj_buf_more(&ctx->sb, 2);
+      *p++ = BCDUMP_KTAB_FALSE;
+      *p++ = BCDUMP_KTAB_NIL;
+      ctx->sb.w = p;
+      return;
+    }
     /* Rebuild the same slot order using the standard key/value format.
     ** Reserve main positions first, then consume free slots top-down. */
     if (nhash > 1 && hsize2hbits(nhash) == lj_fls(t->hmask)+1) {

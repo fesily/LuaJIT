@@ -1796,6 +1796,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  movsd qword [BASE-8], xmm0
   |.endif
   |  mov TAB:RB, [BASE]
+#if LUA_COMPAT_TABLE_ITERATION
+  |  test RD, RD
+  |  jz >2				// Explicit control -1 advances to hash key 0.
+#endif
   |  cmp RD, TAB:RB->asize;  jae >2	// Not in array part?
   |  shl RD, 3
   |  add RD, TAB:RB->array

@@ -1948,7 +1948,7 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
   }
   lj_gc_anybarriert(L, t);
   if (nh == 1) tab_singleton(t);
-  L->top--;  /* Drop the temporary field log. */
+  if (log) L->top--;  /* Drop the temporary field log. */
   lj_gc_check(L);
 }
 #endif
@@ -2093,7 +2093,9 @@ static void expr_table(LexState *ls, ExpDesc *e)
   {
     uint32_t na = needarr ? ctor_size(narr-1)+1 : 0;
     uint32_t nh = ctor_size(nhash);
-    if (log) {
+    /* TNEW encodes one and two hash slots identically. An empty TDUP
+    ** preserves the singleton free limit even with a dynamic first field. */
+    if (log || nh == 1) {
       ctor_template(fs, pc, freg-1, log, count, na, nh);
     } else {
       if (na > 0x7ff) na = 0x7ff;

@@ -41,8 +41,37 @@ local function mix() return {11,22,[0]=33,a=4,b=5} end
 local function dup() return {11,[1]=22} end
 local function dynamic(k,v) return {a=1,[k]=v,a=3} end
 local function pack(...) return {11,22,...} end
+-- PUC 5.1 rehashes on the second key, even for a dynamic first field.
+local function named(v) return {a=v} end
+local function indexed(k,v) return {[k]=v} end
+local function mixed(v) return {11,a=v} end
+local function boolkey() return {[false]=42} end
+local function check_singleton(make, makekey, makearray, makebool)
+  for i=1,200 do
+    local t = make(i)
+    assert(t.a == i and next(t) == "a")
+    t[1] = i
+    assert(keys(t) == "1,a")
+    local z = makekey(0,i)
+    z[1] = i
+    assert(z[0] == i and keys(z) == "1,0")
+    local b = makekey(false,i)
+    b[1] = i
+    assert(b[false] == i and next(b) == 1 and next(b,1) == false)
+    local a = makearray(i)
+    a[2] = i
+    assert(a[1] == 11 and a.a == i and keys(a) == "1,2,a")
+    assert(makebool()[false] == 42)
+  end
+end
+check_singleton(named, indexed, mixed, boolkey)
 for _,strip in ipairs{false,true} do
   local function reload(f) return assert(loadstring(string.dump(f,strip))) end
+  local fromdump = reload(indexed)
+  check_singleton(reload(named), fromdump, reload(mixed), reload(boolkey))
+  -- The serialized placeholder must not become a valid next() cursor.
+  assert(not pcall(next, fromdump("a",1), false))
+  assert(keys(fromdump(false,nil)) == "")
   for _,make in ipairs{ctor,reload(ctor)} do
     local t = make()
     assert(keys(t) == "key50,key89,key63,key76")
@@ -61,6 +90,18 @@ local fields = {}
 for i=1,51 do fields[i] = i end
 local t = assert(loadstring("return {"..table.concat(fields,",")..",[1]=77,[51]=88}"))()
 assert(t[1] == 77 and t[51] == 51)
+
+-- Explicitly starting the ipairs iterator at -1 must probe hash key 0.
+local iter = ipairs({})
+local zero = {[0]=9,1}
+for i=1,200 do
+  local k,v = iter(zero,-1)
+  assert(k == 0 and v == 9)
+  k,v = iter(zero,0)
+  assert(k == 1 and v == 1)
+end
+zero[0] = nil
+assert(iter(zero,-1) == nil)
 
 local z = {1,2,3,[0]=4}
 for i=1,10000 do
