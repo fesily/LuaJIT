@@ -373,14 +373,14 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 }
 
 #if LJ_DS_PARSER_TABLE_PATCH
-void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
+void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, cTValue *keys, MSize nkeys)
 {
   Node *oldnode = noderef(t->node);
   uint32_t oldhmask = t->hmask;
   GCtab *tmp = lj_tab_new(L, t->asize, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
-  for (size_t i = 0; i < kt->asize; i++)
+  for (MSize i = 0; i < nkeys; i++)
   {
-    TValue* k = arrayslot(kt, i);
+    cTValue *k = &keys[i];
     if (tvisnil(k))
       break;
     cTValue* val = lj_tab_get(L, t, k);

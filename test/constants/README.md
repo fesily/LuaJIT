@@ -91,3 +91,66 @@ JIT modes passed on classic and Arena GC assertion builds. The upstream
 suite retained the same five baseline failures (136, 137, 294, 295, 366).
 Both modes completed and dumped one million nested tables and 2.2M
 numeric loads on the combined build.
+
+## Delayed key log experiment
+
+This branch starts at 63880fe6, retaining Counter and the standalone
+KEXT prefix. There is no direct jump table. Add either or both options
+to the clean build above. They default off.
+
+* -DLJ_OPT_TDUP_LAZY=1 keeps up to two string keys in local TValue slots.
+  Parser constants anchor the strings. A third logged key or a non-string
+  key moves the log to a stack-rooted table. Hash replay still runs.
+* -DLJ_OPT_TDUP_SMALL=1 skips replay for one or two distinct logged string
+  fields at the final two-node capacity with no array.
+
+For a diagnostic control only, apply test/constants/no-tdup.patch in a
+separate clean tree and use the baseline flags. It forces runtime stores
+for the benchmark. It may change semantics for mixed constructors.
+Do not use this control in production.
+
+    scenes=../StarveJIT/tests/dst_gameplay
+    for mode in off on; do
+      src/luajit -j$mode test/constants/spill.lua
+      src/luajit -j$mode test/constants/order.lua > order-$mode.txt
+      src/luajit -j$mode test/constants/bench.lua nested 200000
+      src/luajit -j$mode test/constants/usage.lua "$scenes"/scenes/*.lua "$scenes"/harness.lua
+    done
+    LUA_PATH='src/?.lua;;' src/luajit test/constants/count.lua "$scenes"/scenes/*.lua "$scenes"/harness.lua
+    gcc -O2 -Isrc test/constants/profile.c \
+      -Wl,--wrap=lj_parse,--wrap=lj_gc_step,--wrap=lj_mem_grow \
+      -Wl,--wrap=lj_mem_newgco,--wrap=lj_mem_realloc,--wrap=lj_tab_rehash_bykeys \
+      src/libluajit.a -lm -ldl -o profile
+    ./profile
+
+Seven rotating process runs per build and JIT mode, pinned to one CPU,
+Linux x64 GC64. Medians below are JIT off / on. Each total is the median
+of paired compile plus first call times. Peak RSS includes source creation.
+The profiler counts requests visible through linker wrappers during parsing.
+
+| 200k nested tables | Compile ms | Total ms | Peak MiB | Requests | Hash replays |
+|---|---:|---:|---:|---:|---:|
+| Prefix | 137.7 / 127.0 | 152.3 / 148.0 | 80.8 / 83.0 | 1200028 | 200000 |
+| Lazy | 99.4 / 95.3 | 125.0 / 132.5 | 71.4 / 71.2 | 800027 | 200000 |
+| Small | 100.7 / 122.5 | 134.3 / 135.3 | 75.5 / 76.1 | 800028 | 0 |
+| Both | 83.1 / 83.0 | 93.9 / 94.1 | 70.3 / 70.2 | 400027 | 0 |
+| No TDUP control | 61.4 / 66.6 | 73.2 / 75.2 | 44.7 / 49.8 | 200028 | 0 |
+
+The giant source contains 200k independent two-field constructors used
+once. Without TDUP its dump grew from 6.55 to 8.46 MiB. First execution
+includes GC and varies with how much work happened during compilation.
+
+| Build | Six scripts compile ms | Two fields ns/table | Eight fields ns/table |
+|---|---:|---:|---:|
+| Prefix | 3.46 / 3.47 | 39.9 / 30.0 | 49.8 / 40.1 |
+| Lazy | 3.38 / 3.26 | 41.5 / 26.7 | 50.0 / 36.3 |
+| Small | 3.43 / 3.73 | 39.9 / 28.8 | 49.7 / 38.1 |
+| Both | 3.38 / 3.44 | 38.9 / 27.4 | 48.7 / 37.2 |
+| No TDUP control | 3.42 / 3.24 | 46.7 / 31.0 | 83.3 / 62.8 |
+
+The StarveJIT gameplay simulations were compiled only. Their 272 TDUP
+and 62 TNEW sites are static counts. No KEXT was needed. Classic GC
+dumps matched 63880fe6 byte for byte with Lazy and Both. The repeated
+construction tests are synthetic and keep the last 64 tables alive.
+Small timing changes on unchanged bytecode should be treated as noise.
+Compare order files to 63880fe6 within the same GC configuration.

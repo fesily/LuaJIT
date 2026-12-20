@@ -1988,9 +1988,16 @@ static void expr_table(LexState *ls, ExpDesc *e)
   freg++;
   lex_check(ls, '{');
 #if LJ_DS_PARSER_TABLE_PATCH
+#if LJ_OPT_TDUP_LAZY
+  /* String literals are rooted by the parser. Spill before keeping any
+  ** other kind of key, or when the inline log is full. */
+  TValue keys[2];
+  GCtab *tmp_t = NULL;
+#else
   GCtab* tmp_t = lj_tab_new(fs->L, 0, 0);
   settabV(fs->L, fs->L->top, tmp_t);
   incr_top(fs->L);
+#endif
   int tmp_indx = 0;
 #endif
   while (ls->tok != '}') {
@@ -2066,10 +2073,26 @@ static void expr_table(LexState *ls, ExpDesc *e)
       v = lj_tab_set(fs->L, t, &k);
       lj_gc_anybarriert(fs->L, t);
 #if LJ_DS_PARSER_TABLE_PATCH
-      TValue* tmp_v = lj_tab_setint(fs->L, tmp_t, tmp_indx);
+#if LJ_OPT_TDUP_LAZY
+      if (!tmp_t && tmp_indx < 2 && tvisstr(&k)) {
+        copyTV(fs->L, &keys[tmp_indx], &k);
+      } else {
+        if (!tmp_t) {
+          int i;
+          tmp_t = lj_tab_new(fs->L, 3, 0);
+          settabV(fs->L, fs->L->top, tmp_t);
+          incr_top(fs->L);
+          for (i = 0; i < tmp_indx; i++)
+            copyTV(fs->L, arrayslot(tmp_t, i), &keys[i]);
+        }
+#else
+      {
+#endif
+        TValue *tmp_v = lj_tab_setint(fs->L, tmp_t, tmp_indx);
+        lj_gc_anybarriert(fs->L, tmp_t);
+        copyTV(fs->L, tmp_v, &k);
+      }
       tmp_indx++;
-      lj_gc_anybarriert(fs->L, tmp_t);
-      copyTV(fs->L, tmp_v, &k);
 #endif
       if (expr_isk_nojump(&val)) {  /* Add const key/value to template table. */
 	expr_kvalue(fs, v, &val);
@@ -2149,8 +2172,19 @@ static void expr_table(LexState *ls, ExpDesc *e)
       lj_tab_resize(fs->L, t, narr, hsize2hbits(nhash));
     }
     if (t->hmask) {
-      // rebuild hash 
-      lj_tab_rehash_bykeys(fs->L, t, tmp_t);
+#if LJ_OPT_TDUP_LAZY
+      TValue *logkeys = tmp_t ? arrayslot(tmp_t, 0) : keys;
+#else
+      TValue *logkeys = arrayslot(tmp_t, 0);
+#endif
+#if LJ_OPT_TDUP_SMALL
+      int ordered = !needarr && nhash >= 1 && nhash <= 2 &&
+        tmp_indx == (int)nhash && t->hmask == 1 && tvisstr(logkeys) &&
+        (nhash == 1 || (tvisstr(logkeys+1) &&
+         strV(logkeys) != strV(logkeys+1)));
+      if (!ordered)
+#endif
+        lj_tab_rehash_bykeys(fs->L, t, logkeys, tmp_indx);
     }
 #else
     if (needarr && t->asize < narr)
@@ -2160,7 +2194,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
     lj_gc_check(fs->L);
   }
 #if LJ_DS_PARSER_TABLE_PATCH
-  fs->L->top--;  /* Pop the key-order table tmp_t. */
+  if (tmp_t) fs->L->top--;  /* Pop the key-order table. */
 #endif
 }
 

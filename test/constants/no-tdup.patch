@@ -1,0 +1,8 @@
+--- a/src/lj_parse.c
++++ b/src/lj_parse.c
+@@ -2053,4 +2053,5 @@
+ #if LJ_OPT_KEXT
+         (t || wide || fs->nkgc <= BCMAX_D) &&
+ #endif
++        0 &&
+         expr_isk(&key) && key.k != VKNIL &&
