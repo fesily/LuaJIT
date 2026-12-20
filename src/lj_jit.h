@@ -246,6 +246,8 @@ typedef enum {
   LJ_TRLINK_STITCH		/* Trace stitching. */
 } TraceLink;
 
+#define SJ_HETERO_SLOTS	64	/* Heterogeneous table lookup PC cache. */
+
 /* Trace object. */
 typedef struct GCtrace {
   GCHeader;
@@ -517,6 +519,8 @@ typedef struct jit_State {
   BCLine prev_line;	/* Previous line. */
   int prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
 #endif
+  const BCIns *sj_hetero_pc[SJ_HETERO_SLOTS]; /* Heterogeneous HREFK->HREF PCs. */
+  uint32_t sj_hetero_slot; /* Round-robin index into sj_hetero_pc. */
 } jit_State;
 
 #ifdef LUA_USE_ASSERT

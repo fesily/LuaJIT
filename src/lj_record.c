@@ -1435,6 +1435,59 @@ static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
   emitir(IRTGI(IR_ABC), asizeref, ikey);  /* Emit regular bounds check. */
 }
 
+/* Detect heterogeneous table layouts at a constant string-key lookup site
+** so we emit layout-agnostic IR_HREF instead of cascading IR_HREFK misses.
+*/
+static int sj_is_hetero_hrefk(jit_State *J, GCtab *t, GCstr *kstr, GCSize hslot)
+{
+  uint32_t i;
+  const BCIns *pc = J->pc;
+  for (i = 0; i < SJ_HETERO_SLOTS; i++) {
+    if (J->sj_hetero_pc[i] == pc)
+      return 1;
+  }
+  if (J->parent) {
+    GCtrace *P = traceref(J, J->parent);
+    if (P && J->exitno < P->nsnap) {
+      IRRef start = P->snap[J->exitno].ref;
+      IRRef end = (J->exitno + 1 < P->nsnap) ? P->snap[J->exitno + 1].ref : P->nins;
+      IRRef ref;
+      int hmask_diff = 0;
+      int key_match = 0;
+      for (ref = start; ref < end; ref++) {
+        IRIns *ir = &P->ir[ref];
+        if (ir->o == IR_EQ && ir->op1 >= REF_FIRST && irref_isk(ir->op2)) {
+          IRIns *irl = &P->ir[ir->op1];
+          if (irl->o == IR_FLOAD && irl->op2 == IRFL_TAB_HMASK &&
+              P->ir[ir->op2].i != (int32_t)t->hmask) {
+            hmask_diff = 1;
+          }
+        } else if (ir->o == IR_HREFK && irref_isk(ir->op2)) {
+          IRIns *irk = &P->ir[ir->op2];
+          if (irk->o == IR_KSLOT && irref_isk(irk->op1)) {
+            IRIns *irs = &P->ir[irk->op1];
+            if (irs->o == IR_KGC && irt_isstr(irs->t) && ir_kstr(irs) == kstr) {
+              if ((GCSize)irk->op2 != hslot / sizeof(Node) || hmask_diff)
+                key_match = 1;
+            }
+          }
+        } else if (ir->o == IR_HREF && irref_isk(ir->op2)) {
+          IRIns *irs = &P->ir[ir->op2];
+          if (irs->o == IR_KGC && irt_isstr(irs->t) && ir_kstr(irs) == kstr) {
+            key_match = 1;
+          }
+        }
+      }
+      if (key_match) {
+        J->sj_hetero_pc[J->sj_hetero_slot] = pc;
+        J->sj_hetero_slot = (J->sj_hetero_slot + 1) & (SJ_HETERO_SLOTS - 1);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 /* Record indexed key lookup. */
 static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 			IRType1 *rbguard)
@@ -1496,7 +1549,8 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     /* Optimize lookup of constant hash keys. */
     GCSize hslot = (GCSize)((char *)ix->oldv-(char *)&noderef(t->node)[0].val);
     if (hslot <= t->hmask*(GCSize)sizeof(Node) &&
-	hslot <= 65535*(GCSize)sizeof(Node)) {
+	hslot <= 65535*(GCSize)sizeof(Node) &&
+	!(tref_isstr(key) && sj_is_hetero_hrefk(J, t, strV(&ix->keyv), hslot))) {
       TRef node, kslot, hm;
       *rbref = J->cur.nins;  /* Mark possible rollback point. */
       *rbguard = J->guardemit;
