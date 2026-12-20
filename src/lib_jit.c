@@ -291,7 +291,22 @@ LJLIB_CF(jit_util_traceinfo)
     setintfield(L, t, "nexit", T->nsnap);
     setstrV(L, L->top++, lj_str_newz(L, jit_trlinkname[T->linktype]));
     lua_setfield(L, -2, "linktype");
-    /* There are many more fields. Add them only when needed. */
+#ifdef LUAJIT_PIC_STATS
+    {
+      SJPIC *p;
+      uint32_t hits = 0, entries = 0, capacity = 0;
+      for (p = T->sj_pic; p; p = p->next) {
+        if (p->stub) {
+          hits += p->hits;
+          entries += p->count;
+          if ((1u << p->bits) > capacity) capacity = 1u << p->bits;
+        }
+      }
+      setintfield(L, t, "pichits", (int32_t)hits);
+      setintfield(L, t, "picentries", (int32_t)entries);
+      setintfield(L, t, "piccapacity", (int32_t)capacity);
+    }
+#endif
     return 1;
   }
   return 0;

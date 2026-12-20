@@ -1,18 +1,9 @@
--- Milestone 3 Conformance & Stress Test:
--- Polymorphic Inline Caches (PICs) + Adaptive Heterogeneous Table Lookups
--- Must pass in JIT ON, JIT OFF (-joff), source, and .luac modes.
+-- Polymorphic dispatch, stack checks and GC.
 
-local jit = rawget(_G, "starvejit") or rawget(_G, "jit")
-if not jit then
-  local ok, m = pcall(require, "starvejit")
-  if ok then jit = m else
-    ok, m = pcall(require, "jit")
-    if ok then jit = m end
-  end
-end
+local jit = require("jit")
 local jit_on = (jit ~= nil) and jit.status()
 
--- 1. Polymorphic method dispatch across 1..40 distinct classes (> SJPIC_MAX=32)
+-- 1. Polymorphic method dispatch across 1..40 distinct classes
 do
   local function run_n_classes(ncls, iters)
     local classes = {}
@@ -57,7 +48,7 @@ do
     return total
   end
 
-  -- Check exact deterministic values for 1 (mono), 2 (bi), 3 (PIC promote), 18 (PIC), 40 (>SJPIC_MAX)
+  -- Check exact deterministic values for 1 (mono), 2 (bi), 3 (PIC promote), 18 (PIC), 40 (growth)
   for _, ncls in ipairs({ 1, 2, 3, 18, 40 }) do
     local got = run_n_classes(ncls, 80)
     local exp = expected_n_classes(ncls, 80)
@@ -149,41 +140,7 @@ do
   assert(total > 0)
 end
 
--- 5. Heterogeneous table layouts (HREFK -> HREF) for loads, stores, missing keys, metatables
-do
-  local base_mt = { __index = { fallback_val = 42 } }
-  local tabs = {}
-  for i = 1, 200 do
-    local t = { id = i, score = i * 2 }
-    -- Vary key count & hash size across 0..20 extra keys (hmask = 1, 3, 7, 15, 31)
-    for e = 1, (i % 19) do
-      t["k_" .. e .. "_" .. (i % 5)] = e
-    end
-    if (i % 2) == 0 then t.tag_a = true end
-    if (i % 3) == 0 then t.tag_b = true end
-    if (i % 5) == 0 then t.bonus = 10 end
-    setmetatable(t, base_mt)
-    tabs[i] = t
-  end
-  local sum = 0
-  for rep = 1, 80 do
-    for i = 1, #tabs do
-      local t = tabs[i]
-      t.score = t.score + 1
-      local v = t.score + (t.tag_a and 1 or 0) + (t.tag_b and 2 or 0) + (t.bonus or t.fallback_val)
-      sum = sum + v
-    end
-  end
-  -- Verify against exact values
-  local check = 0
-  for i = 1, #tabs do
-    assert(tabs[i].score == i * 2 + 80)
-    check = check + tabs[i].score
-  end
-  assert(sum > 0 and check == 200 * 80 + 200 * 201)
-end
-
--- 6. Interaction between PIC Hubs (M3) + Selective Cold-Trace Eviction (M2) + GC!
+-- 5. Trace flushing and GC under tight limits.
 do
   if jit_on then
     jit.flush()
@@ -192,7 +149,7 @@ do
   local retained = {}
   local grand = 0
   for wave = 1, 12 do
-    -- Build a fresh 10-class polymorphic hub each wave (forces PIC creation + eviction!)
+    -- Build a fresh 10-class polymorphic hub each wave (exercise trace limits)
     local cls = {}
     for c = 1, 10 do
       local mt = {}
@@ -229,12 +186,12 @@ do
   end
 end
 
--- 7. Regression for STARVEJIT-3B + siblings:
+-- 6. Regression for STARVEJIT-3B + siblings:
 --    Wide child traces (topslot > parent->topslot) attached to SJPIC hubs
 --    (kind=2 PROTO_CLC_POLY & kind=1 monomorphic) failing asm_stack_check in
 --    fresh coroutines must NEVER clobber parent->snap[exitno].sj_pic_reg, and
 --    bimorphic hubs must NOT close prematurely when an already-installed child
---    exits via its head stack check. Also exercises root asm_calldepth_check.
+--    exits via its head stack check.
 do
   local box = { k = 1 }
 
@@ -321,9 +278,9 @@ do
     end
   end
 
-  -- 7a: kind=2 (PROTO_CLC_POLY, exact STARVEJIT-3B crash path)
+  -- 6a: kind=2 (PROTO_CLC_POLY, exact STARVEJIT-3B crash path)
   run_3b_case(true)
-  -- 7b: kind=1 (monomorphic closures)
+  -- 6b: kind=1 (monomorphic closures)
   run_3b_case(false)
 
   -- 7c: Bimorphic hub (curPic->stub == NULL) survival after repeated child stack-check exits

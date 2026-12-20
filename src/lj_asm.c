@@ -1957,6 +1957,13 @@ static void asm_head_side(ASMState *as)
     /* Force snap #0 alloc to prevent register overwrite in stack check. */
     asm_snap_alloc(as, 0);
   }
+#if LJ_TARGET_X64 && LJ_GC64
+  {
+    SnapShot *ps = &as->parent->snap[as->J->exitno];
+    if (ps->sj_pic_kind && ps->sj_pic_reg < RID_MAX_GPR)
+      rset_clear(pallow, ps->sj_pic_reg);
+  }
+#endif
   pbase = asm_head_side_base(as, irp);
   if (pbase != RID_NONE) {
     rset_clear(allow, pbase);

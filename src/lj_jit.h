@@ -249,13 +249,12 @@ typedef enum {
 } TraceLink;
 
 /* Polymorphic Inline Cache (PIC) hub table for O(1) method dispatch. */
-#define SJPIC_SIZE	64	/* Power of 2; <= 32 targets -> <= 50% load. */
-#define SJPIC_MAX	32	/* Max distinct targets per PIC hub. */
-#define SJPIC_MASK	(SJPIC_SIZE - 1)
-#define SJ_HETERO_SLOTS	64	/* Heterogeneous table lookup PC cache. */
+#define SJPIC_INIT_BITS	5	/* Initial table: 32 slots (<= 16 targets at <=50% load). */
+#define SJPIC_MAX_BITS	9	/* Max table: 512 slots (<= 256 targets at <=50% load). */
+#define SJPIC_MAX 256
 
 typedef struct SJPICEntry {
-  uintptr_t key;		/* GCfunc * (kind=1) or proto_bc (kind=2). */
+  uintptr_t key;		/* Lua prototype bytecode address. */
   MCode *target;		/* Target side trace mcode entry. */
 } SJPICEntry;
 
@@ -264,11 +263,21 @@ typedef struct SJPIC {
   MCode *stub;			/* Emitted O(1) dispatch stub in MCode area. */
   MCode *first_mcode;		/* First child mcode (bimorphic -> PIC repatch). */
   uintptr_t first_key;		/* Dispatch key of first child trace. */
+  GCRef first_anchor;		/* GC anchor (GCproto* or GCfunc*) for first child. */
+  SJPICEntry *entries;		/* Dynamic hash table (1<<bits slots; NULL until promoted). */
+  GCRef *anchors;		/* Parallel GC anchors (1<<bits slots; NULL until promoted). */
+  TraceNo1 *entry_tr;		/* Parallel exact TraceNo1 for entries[i].target. */
+  uint32_t mask_bytes;		/* ((1u << bits) - 1u) << 4: byte mask for x64 stub. */
   ExitNo exitno;		/* Exit number in owning hub trace. */
   uint16_t count;		/* Number of installed entries in table. */
-  uint8_t kind;			/* 1=GCfunc *, 2=proto_bc. */
+  TraceNo1 first_tr;		/* Exact TraceNo1 of first_mcode (0 once promoted). */
+  uint8_t bits;			/* Hash table log2(slots): 0, or 5..9 (32..512). */
+  uint8_t shift;		/* 32 - bits - 4: right shift for Fibonacci hash. */
+  uint8_t kind;			/* 1=GCfunc* (Lua->proto_bc, C->GCfunc*), 2=proto_bc. */
   uint8_t reg;			/* x64 GPR (0..15) holding key at exit. */
-  SJPICEntry entries[SJPIC_SIZE];
+#ifdef LUAJIT_PIC_STATS
+  uint32_t hits;
+#endif
 } SJPIC;
 
 /* Trace object. */
@@ -308,8 +317,8 @@ typedef struct GCtrace {
   SJPIC *sj_pic;	/* Linked list of PIC hubs owned by this trace. */
   TraceNo1 sj_pic_hub;	/* Hub trace number if this is a PIC child trace. */
   uint16_t sj_pic_exit;	/* Hub exit number if this is a PIC child trace. */
-  uintptr_t sj_pic_key_func;	/* Entry call GCfunc * for PIC registration. */
-  uintptr_t sj_pic_key_proto;	/* Entry call proto_bc for PIC registration. */
+  uintptr_t sj_pic_key; /* Lua prototype bytecode address. */
+  GCRef sj_pic_anchor;
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
 #endif
@@ -505,8 +514,6 @@ typedef struct jit_State {
   MSize sizetrace;	/* Size of trace array. */
   IRRef1 ktrace;	/* Reference to KGC with GCtrace. */
   uintptr_t sj_pic_tmp;	/* Scratch indirect jump target for O(1) PIC stub. */
-  const BCIns *sj_hetero_pc[SJ_HETERO_SLOTS]; /* Heterogeneous HREFK->HREF PCs. */
-  uint32_t sj_hetero_slot; /* Round-robin index into sj_hetero_pc. */
 
   IRRef1 chain[IR__MAX];  /* IR instruction skip-list chain anchors. */
   TRef slot[LJ_MAX_JSLOTS+LJ_STACK_EXTRA];  /* Stack slot map. */

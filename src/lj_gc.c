@@ -264,6 +264,26 @@ static void gc_traverse_trace(global_State *g, GCtrace *T)
     if (irt_is64(ir->t) && ir->o != IR_KNULL)
       ref++;
   }
+#if LJ_TARGET_X64 && LJ_GC64
+  {
+    SJPIC *pic;
+    if (gcref(T->sj_pic_anchor)) gc_markobj(g, gcref(T->sj_pic_anchor));
+    if (T->sj_pic_hub) gc_marktrace(g, T->sj_pic_hub);
+    for (pic = T->sj_pic; pic; pic = pic->next) {
+      uint32_t i;
+      if (pic->first_tr) {
+        gc_markobj(g, gcref(pic->first_anchor));
+        gc_marktrace(g, pic->first_tr);
+      }
+      for (i = 0; i < (pic->bits ? 1u << pic->bits : 0); i++) {
+        if (pic->entry_tr[i]) {
+          gc_markobj(g, gcref(pic->anchors[i]));
+          gc_marktrace(g, pic->entry_tr[i]);
+        }
+      }
+    }
+  }
+#endif
   if (T->link) gc_marktrace(g, T->link);
   if (T->nextroot) gc_marktrace(g, T->nextroot);
   if (T->nextside) gc_marktrace(g, T->nextside);
