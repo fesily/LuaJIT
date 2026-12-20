@@ -65,6 +65,16 @@ void lj_dispatch_init(GG_State *GG)
     disp[GG_LEN_DDISP+i] = disp[i] = makeasmfunc(lj_bc_ofs[i]);
   for (i = GG_LEN_SDISP; i < GG_LEN_DDISP; i++)
     disp[i] = makeasmfunc(lj_bc_ofs[i]);
+#if LJ_OPT_KEXT_JUMP
+  GG->kext[KX_NUM] = disp[BC_KNUM];
+  GG->kext[KX_STR] = disp[BC_KSTR];
+  GG->kext[KX_TAB] = &lj_vm_kext_tdup;
+  GG->kext[KX_GET] = disp[BC_GGET];
+  GG->kext[KX_SET] = disp[BC_GSET];
+  GG->kext[KX_FUNC] = disp[BC_FNEW];
+  GG->kext[KX_CDATA] = disp[BC_KCDATA];
+  GG->kext[KX_SETM] = &lj_vm_kext_tsetm;
+#endif
   /* The JIT engine is off by default. luaopen_jit() turns it on. */
   disp[BC_FORL] = disp[BC_IFORL];
   disp[BC_ITERL] = disp[BC_IITERL];

@@ -58,6 +58,10 @@ LJ_ASMF void lj_vm_rethook(void);
 LJ_ASMF void lj_vm_callhook(void);
 LJ_ASMF void lj_vm_profhook(void);
 LJ_ASMF void lj_vm_IITERN(void);
+#if LJ_OPT_KEXT_JUMP
+LJ_ASMF void lj_vm_kext_tdup(void);
+LJ_ASMF void lj_vm_kext_tsetm(void);
+#endif
 
 /* Trace exit handling. */
 LJ_ASMF char lj_vm_exit_handler[];

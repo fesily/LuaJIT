@@ -21,6 +21,8 @@ local start=os.clock()
 local f,err=loadstring(s,"=large")
 local compiled=os.clock()
 if not f then print("limit",err) return end
+-- Isolate collection during first execution, leaving compilation unchanged.
+if arg[3]=="stop-after-compile" then collectgarbage("stop") end
 local t=f(4)
 local done=os.clock()
 local peak=rss()

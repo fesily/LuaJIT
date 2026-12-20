@@ -479,7 +479,24 @@ static BCPos bcemit_INS(FuncState *fs, BCIns ins)
 #define bcptr(fs, e)			(&(fs)->bcbase[(e)->u.s.info].ins)
 
 #if LJ_OPT_KEXT
-#define BCINS_KEXT(op, reg, idx) BCINS_ABC(BC_KEXT, reg, op, (idx)>>16)
+#if LJ_OPT_KEXT_JUMP
+static LJ_AINLINE BCReg kext_slot(BCOp op)
+{
+  switch (op) {
+  case BC_KNUM: return KX_NUM;
+  case BC_KSTR: return KX_STR;
+  case BC_TDUP: return KX_TAB;
+  case BC_GGET: return KX_GET;
+  case BC_GSET: return KX_SET;
+  case BC_FNEW: return KX_FUNC;
+  case BC_KCDATA: return KX_CDATA;
+  default: lj_assertX(op == BC_TSETM, "invalid KEXT operation"); return KX_SETM;
+  }
+}
+#else
+#define kext_slot(op) (op)
+#endif
+#define BCINS_KEXT(op, reg, idx) BCINS_ABC(BC_KEXT, reg, kext_slot(op), (idx)>>16)
 static BCPos bcemit_k(FuncState *fs, BCOp op, BCReg reg, BCReg idx)
 {
   if (idx > BCMAX_D)
@@ -2149,8 +2166,17 @@ static void expr_table(LexState *ls, ExpDesc *e)
       lj_tab_resize(fs->L, t, narr, hsize2hbits(nhash));
     }
     if (t->hmask) {
-      // rebuild hash 
-      lj_tab_rehash_bykeys(fs->L, t, tmp_t);
+#if LJ_OPT_TDUP_SMALL
+      /* Distinct string fields in a two-node hash with no array have
+      ** already been inserted in source order at the final capacity. */
+      int ordered = !needarr && nhash >= 1 && nhash <= 2 &&
+        tmp_indx == (int)nhash && t->hmask == 1 &&
+        tvisstr(arrayslot(tmp_t, 0)) &&
+        (nhash == 1 || (tvisstr(arrayslot(tmp_t, 1)) &&
+         strV(arrayslot(tmp_t, 0)) != strV(arrayslot(tmp_t, 1))));
+      if (!ordered)
+#endif
+        lj_tab_rehash_bykeys(fs->L, t, tmp_t);
     }
 #else
     if (needarr && t->asize < narr)

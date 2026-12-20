@@ -3783,6 +3783,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  // Only wide operations pay for decoding the 24-bit index.
     |  test RDd, RDd
     |  jz >1
+#if LJ_OPT_KEXT_JUMP
+    |  movzx RAd, byte [PC+1]
+    |  movzx RBd, byte [PC-1]
+    |  and RBd, 7
+    |  and RDd, 255
+    |  shl RDd, 16
+    |  movzx TMPRd, word [PC+2]
+    |  or RDd, TMPRd
+    |  add PC, 4
+    |  jmp aword [DISPATCH+RB*8+GG_OFS(kext)-GG_OFS(dispatch)]
+#else
     |  movzx RAd, byte [PC+1]
     |  movzx RBd, word [PC+2]
     |  and RDd, 255
@@ -3808,11 +3819,16 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp PC_OP, BC_TSETM
     |  je >8
     |  int3
+#endif
     |1:
     |  ins_next
     |6:
+    |->vm_kext_tdup:
+    |  endbr
     build_tdup(ctx, 1);
     |8:
+    |->vm_kext_tsetm:
+    |  endbr
     build_tsetm(ctx, 1);
     break;
 #endif
@@ -4061,6 +4077,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <1
     break;
   case BC_TDUP:
+#if !LJ_OPT_KEXT
+    |->vm_kext_tdup:
+#endif
     build_tdup(ctx, 0);
     break;
 
@@ -4400,6 +4419,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 
   case BC_TSETM:
+#if !LJ_OPT_KEXT
+    |->vm_kext_tsetm:
+#endif
     build_tsetm(ctx, 0);
     break;
 

@@ -20,6 +20,10 @@ assert(start and start>65536 and op(start+1)==plain)
 assert(math.floor(util.funcbc(f,start-1)/65536)%65536==65535)
 assert(math.floor(util.funcbc(f,start+1)/65536)%65536==0)
 assert(f()=="v65538")
+if pcall(require,"ffi") then
+  local c=compile(str.."return 123456789123LL")
+  assert(tostring(c())=="123456789123LL")
+end
 -- A relocated wide result, a global with a metatable, and a child proto.
 local env=setmetatable({},{
   __index=function(_,k) assert(k=="missing_key") return 73 end,
