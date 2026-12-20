@@ -91,3 +91,44 @@ if jit then
     end
   end
 end
+
+-- A TSETM resize must preserve a logical one-slot hash. A subsequent
+-- integer insertion forces a rehash instead of using the spare node.
+local function pair() return 1,2 end
+local function empty() end
+local function pack(...) return {...} end
+local function prepend(x,...) return {x,...} end
+local function delayed(x,k) return {false,11,x,nil,4,[k]=42} end
+local function effects(k)
+  local x=10
+  local function change() x=20 return 42 end
+  return {x,x,[k]=change(),x}
+end
+for i=1,500 do
+  local t={a=1,pair()}
+  t[3]=44
+  assert(next(t,2)==3 and next(t,3)=="a")
+  t={[0]=1,pair()}
+  t[3]=44
+  assert(next(t,2)==3 and next(t,3)==0)
+  t={nil,nil,empty()}
+  t[3]=33
+  t[2]=44
+  assert(next(t)==3 and next(t,3)==2)
+  assert(#{nil,1,empty()}==2)
+end
+-- Separate hot loops so mixed constructors cannot blacklist these traces.
+for i=1,500 do
+  local t=pack(nil,i)
+  assert(#t==2 and t[2]==i)
+  local u=prepend(nil,i,nil,i)
+  assert(#u==4 and u[2]==i and u[4]==i)
+end
+for i=1,500 do
+  local k=i%7
+  local t=delayed(nil,k)
+  assert(t[1]==false and t[2]==11 and t[3]==nil and t[4]==nil and t[5]==4)
+  if k==0 or k==6 then assert(t[k]==42) end
+  t=effects(k)
+  assert(t[1]==10 and t[2]==10 and t[3]==20)
+end

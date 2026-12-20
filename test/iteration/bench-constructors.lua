@@ -1,10 +1,13 @@
 -- Median CPU ns per construction, including retention in a ring.
 local ring={}
-local function run(f,n)
+-- A blacklisted mixed TSETM loop otherwise affects every later case.
+local loop = [[local ring = ...
+return function(f,n)
   for i=1,n do ring[i%64+1]=f(i%2,i,i+1) end
-end
+end]]
 local function measure(label,f)
   jit.flush()
+  local run=assert(loadstring(loop,"="..label))(ring)
   run(f,10000)
   local samples={}
   for r=1,7 do
@@ -29,3 +32,6 @@ end
 measure("dense49",ctor(string.rep("11,",49)))
 measure("mixed49",ctor(string.rep("11,",24).."v,"..string.rep("11,",24)))
 measure("dynamic49",ctor(string.rep("v,",49)))
+measure("singleGrow",function(k,v,...) return {a=v,...} end)
+measure("listGrow",function(k,v,...) return {v,...} end)
+measure("repeat49",ctor(string.rep("11,",49).."[k]=42,"))

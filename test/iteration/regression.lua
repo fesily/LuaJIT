@@ -146,6 +146,17 @@ assert(opcode(ctor,1)=="TDUP")
 local function dense(k,v) return {false,11,22,[k]=v} end
 assert(opcode(dense,1)=="TDUP" and opcode(named,1)=="TDUP")
 
+-- A simple local batch keeps TDUP without a save/load per list field.
+local function batch(k,x) return {x,x,x,x,[k]=42} end
+assert(opcode(batch,1)=="TDUP")
+local stores=0
+for pc=2,util.funcinfo(batch).bytecodes-1 do
+  local op=opcode(batch,pc)
+  assert(op~="TGETB")
+  if op=="TSETB" then stores=stores+1 end
+end
+assert(stores==5)
+
 -- TSETR/TGETR are raw bytecodes not normally emitted by the parser.
 local function access(t,k,v) t[k]=v; return t[k] end
 local function rawop(op)
@@ -217,3 +228,24 @@ indices[1],indices[2]=0,-1
 assert(indirect(a,indices)==20800+10*(700+800-3))
 local empty=setmetatable({}, {__index=function() return 42 end})
 assert(indirect(empty,indices)==640*42)
+
+-- Open varargs should use the trace's exact array allocation. Keep the
+-- table alive outside the loop so allocation sinking cannot erase it.
+local function packlist(...) return {...} end
+local function hotpack()
+  local t
+  for i=1,200 do t=packlist(i,nil,3) end
+  return t
+end
+jit.flush()
+local packed=hotpack()
+assert(packed[1]==200 and packed[2]==nil and packed[3]==3)
+local sized=false
+for i=1,assert(util.traceinfo(1)).nins do
+  local _,ot,a,h=util.traceir(1,i)
+  local pos=bit.rshift(ot,8)*6
+  local op=vm.irnames:sub(pos+1,pos+6)
+  if op=="TNEW  " and a==4 and h==0 then sized=true end
+  assert(op~="NEWREF")
+end
+assert(sized)

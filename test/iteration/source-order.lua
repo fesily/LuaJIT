@@ -43,3 +43,25 @@ for _,n in ipairs{2,3,7,49,50,51,53,98,102,257,299} do
     end
   end
 end
+
+-- Exercise post-construction updates and the hot TSETM path.
+local function tail(n)
+  if n==1 then return 1 elseif n==2 then return nil,2
+  elseif n==3 then return 1,nil,3 elseif n==4 then return 1,2,3,4 end
+end
+for _,prefix in ipairs{"","nil,","nil,nil,","1,","a=1,","[0]=1,","a=1,2,",
+                         "a=1,b=2,","a=1,b=2,c=3,"} do
+  for n=0,4 do
+    local f=assert(loadstring("return function(n,g) return {"..prefix.."g(n)} end"))()
+    for i=1,500 do
+      local t=f(n,tail)
+      local len=#t
+      t[n+1]=88
+      t[0]=90
+      if i==1 or i==500 then
+        io.write(len,";")
+        emit(t)
+      end
+    end
+  end
+end

@@ -43,16 +43,20 @@ Lua 5.1 flushes list fields in batches of 50. A pending list value wins
 over a keyed write to its slot, even when the RHS has side effects.
 The compiler keeps constant prefixes in TDUP. For a first dynamic key
 after a dense constant prefix, it can probe the freshly duplicated
-table. Mixed batches may require saving dynamic values and restoring
-them after a keyed store. Near the register limit the compiler can use
-a temporary membership table instead. Large mixed batches cost more
-than ordinary list constructors.
+table. In the first unfinished batch, a simple local followed by
+locals and constants allows delayed list stores around the first keyed
+write. Keeping one early local store gives the recorder a snapshot
+boundary. Calls, control flow and later keyed writes use a conservative
+save/restore path. Near the frame limit a temporary membership table
+avoids reserving a register per pending slot.
 
-The final multi-result expression does not contribute a fixed element
-to a mixed table's initial array size. When TSETM would grow the array
-of a table with a hash part, the recorder defers that resize to the VM
-to preserve reinsertion order. This can prevent compilation of the loop.
-List-only constructors retain the original size hint.
+A final open call contributes no fixed fields to either kind of table.
+Array growth preserves the logical singleton hash. When TSETM grows
+a fresh list initialized by straight-line array stores, the trace can
+allocate its final size directly. Other resizes fall back to the VM to
+preserve the array boundary and reinsertion order. This can prevent
+loop compilation. The length checks for lists with holes target the
+specific PUC 5.1.5 implementation.
 
 The bytecode writer uses the existing dontstarve format. There is no
 capacity padding, hint or instruction scan. A dump can lose spare slots
@@ -68,9 +72,11 @@ From src, run the same source on PUC Lua 5.1.5 and the compatibility VM.
     ./luajit -joff ../test/iteration/bench-constructors.lua
     ./luajit -jon ../test/iteration/bench-constructors.lua
 
-source-order.lua emits 6501 ordered key/value snapshots with GC stopped.
+source-order.lua emits 6591 snapshots with GC stopped. The last 90
+include length before the subsequent writes and order after them.
 bench-constructors.lua reports the median ns per construction over seven
-rounds, retaining tables in a ring. Dynamic keys alternate between 0 and
+rounds, retaining tables in a ring. Each workload gets its own loop
+prototype to isolate JIT blacklisting. Dynamic keys alternate between 0 and
 1. The 49-entry cases stress the largest possible unflushed list batch.
 
 For parser cost, run bench-parse.lua with -joff and -jon. It compiles

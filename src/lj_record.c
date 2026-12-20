@@ -1781,20 +1781,48 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
   }
 }
 
+#if LUA_COMPAT_TABLE_ITERATION
+/* Only straight-line initialization of a fresh list may precede TSETM.
+** No observer, size load or intervening guard can see a larger array. */
+static int rec_list_init(jit_State *J, IRRef ref)
+{
+  if (IR(ref)->o != IR_TNEW) return 0;
+  while (++ref < J->cur.nins) {
+    IRIns *ir = IR(ref);
+    if (irt_isguard(ir->t)) return 0;
+    switch (ir->o) {
+    case IR_FLOAD: if (ir->op2 != IRFL_TAB_ARRAY) return 0; break;
+    case IR_AREF: case IR_ASTORE: case IR_CONV: break;
+    default: return 0;
+    }
+  }
+  return 1;
+}
+#endif
+
 static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
 {
   RecordIndex ix;
   cTValue *basev = J->L->base;
   GCtab *t = tabV(&basev[ra-1]);
-#if LUA_COMPAT_TABLE_ITERATION
-  /* TSETM grows the array before copying results, reinserting the hash
-  ** nodes. Individual NEWREFs can instead park results in free hash slots
-  ** and change next() order. Let the VM perform this mixed-table resize. */
-  if (t->hmask && rn > ra && (MSize)i + (rn-ra) > t->asize)
-    lj_trace_err(J, LJ_TRERR_NYITMIX);
-#endif
   settabV(J->L, &ix.tabv, t);
   ix.tab = getslot(J, ra-1);
+#if LUA_COMPAT_TABLE_ITERATION
+  /* TSETM grows the array before copying results, even across holes.
+  ** Individual NEWREFs can give different lengths and traversal order.
+  ** For a fresh list TNEW (e.g. {...}), specialize only this trace's
+  ** allocation to the recorded result count. Leave bytecode untouched. */
+  if (rn > ra && (MSize)i + (rn-ra) > t->asize) {
+    IRRef ref = tref_ref(ix.tab);
+    MSize size = (MSize)i + (rn-ra);
+    if (!t->hmask && size <= 0xffff && rec_list_init(J, ref)) {
+      lj_tab_reasize(J->L, t, size-1);
+      IR(ref)->op1 = (IRRef1)size;
+    } else {
+      lj_trace_err(J, LJ_TRERR_NYITMIX);
+    }
+  }
+#endif
   ix.idxchain = 0;
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
   if ((J->flags & JIT_F_OPT_SINK)) {

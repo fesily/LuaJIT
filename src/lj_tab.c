@@ -454,7 +454,17 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
 
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
 {
+#if LUA_COMPAT_TABLE_ITERATION
+  /* Array-only growth rebuilds the hash with a fresh free cursor. Only
+  ** a logical singleton has an exhausted cursor AND an unused node. */
+  Node *base = noderef(t->node);
+  int single = t->hmask == 1 && getfreetop(t, base) == base &&
+               (tab_free_key(&base[0].key) || tab_free_key(&base[1].key));
+#endif
   lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+#if LUA_COMPAT_TABLE_ITERATION
+  if (single) tab_singleton(t);
+#endif
 }
 
 /* -- Table getters ------------------------------------------------------- */
