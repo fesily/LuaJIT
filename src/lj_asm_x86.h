@@ -3,6 +3,14 @@
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 
+/* Opt in only on the tested x64 GC64 single-number backend. */
+#if defined(LJ_OPT_SNAPSHOT_RANGE) && LJ_OPT_SNAPSHOT_RANGE && \
+    LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && !LJ_ABI_WIN
+#define LJ_SNAPSHOT_RANGE 1
+#else
+#define LJ_SNAPSHOT_RANGE 0
+#endif
+
 /* -- Guard handling ------------------------------------------------------ */
 
 /* Generate an exit stub group at the bottom of the reserved MCode memory. */
@@ -2149,6 +2157,19 @@ static void asm_intarith(ASMState *as, IRIns *ir, x86Arith xa)
     MCode *q = p[0] == 0x0f ? p+1 : p;
     if ((*q & 15) < 14) {
       if ((*q & 15) >= 12) *q -= 4;  /* L <->S, NL <-> NS */
+#if LJ_SNAPSHOT_RANGE
+      /* Dropping TEST lets the preceding arithmetic instruction overwrite
+      ** it. Move any coincident snapshot boundaries to the following Jcc.
+      ** Before asm_snap_fixup_mcofs(), offsets are measured backwards and
+      ** snap[j] holds the boundary for snapshot j+1. */
+      {
+        SnapShot *snap = as->T->snap;
+        uint32_t old = (uint32_t)(as->mctoporig - as->mcp);
+        SnapNo j;
+        for (j = as->snapno; j+1 < as->T->nsnap && snap[j].mcofs == old; j++)
+          snap[j].mcofs = (uint16_t)(as->mctoporig - p);
+      }
+#endif
       as->flagmcp = NULL;
       as->mcp = p;
     }  /* else: cannot transform LE/NLE to cc without use of OF. */
@@ -3186,6 +3207,18 @@ void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
       break;
   }
   lj_assertJ(p < pe, "instruction length decoder failed");
+#if LJ_SNAPSHOT_RANGE
+  /* Limit only the Jcc scan. Keep the tail JMP, stack check exclusion
+  ** and GC check handling. Fall back to the full scan for invalid bounds. */
+  if (exitno < T->nsnap && len <= 0xffff) {
+    MSize lo = T->snap[exitno].mcofs;
+    MSize hi = exitno+1 < T->nsnap ? T->snap[exitno+1].mcofs : len;
+    if (lo <= hi && hi <= len) {
+      if (p < T->mcode+lo) p = T->mcode+lo;
+      if (pe > T->mcode+hi) pe = T->mcode+hi;
+    }
+  }
+#endif
   for (; p < pe; p += asm_x86_inslen(p)) {
     if ((*(uint16_t *)p & 0xf0ff) == 0x800f && p + *(int32_t *)(p+2) == px &&
 	p != pgc) {
