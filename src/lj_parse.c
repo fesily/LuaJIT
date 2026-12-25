@@ -330,6 +330,10 @@ static int jmp_patchtestreg(FuncState *fs, BCPos pc, BCReg reg)
   } else if (bc_a(ilp->ins) == NO_REG) {
     if (reg == NO_REG) {
       ilp->ins = BCINS_AJ(BC_JMP, bc_a(fs->bcbase[pc].ins), 0);
+#if LJ_OPT_KEXT
+      if (pc >= 2 && bc_op(ilp[-1].ins) == BC_KEXT)
+	ilp[-1].ins = BCINS_AD(BC_KEXT, 0, 0);
+#endif
     } else {
       setbc_a(&ilp->ins, reg);
       if (reg >= bc_a(ilp[1].ins))
@@ -2119,9 +2123,14 @@ static void expr_table(LexState *ls, ExpDesc *e)
       if (bc_op(ilp[-1].ins) == BC_KEXT) { fs->pc--; ilp--; }
 #endif
     }
-    setbc_b(&ilp[-1].ins, 0);
-    fs->pc--;
-    bcemit_k(fs, BC_TSETM, freg, const_num(fs, &en));
+    {
+      BCLine savedline = ls->lastline;
+      ls->lastline = ilp->line;
+      setbc_b(&ilp[-1].ins, 0);
+      fs->pc--;
+      bcemit_k(fs, BC_TSETM, freg, const_num(fs, &en));
+      ls->lastline = savedline;
+    }
   }
 #if LJ_OPT_LIST_COUNTER
   if (running) {
@@ -3129,8 +3138,15 @@ static void parse_for_num(LexState *ls, GCstr *varname, BCLine line)
 static int predict_next(LexState *ls, FuncState *fs, BCPos pc)
 {
   BCIns ins = fs->bcbase[pc].ins;
+  uint32_t kidx = 0;
   GCstr *name;
   cTValue *o;
+#if LJ_OPT_KEXT
+  if (bc_op(ins) == BC_KEXT && bc_d(ins) && pc+1 < fs->pc) {
+    kidx = bc_c(ins) << 16;
+    ins = fs->bcbase[pc+1].ins;
+  }
+#endif
   switch (bc_op(ins)) {
   case BC_MOV:
     if (bc_d(ins) >= fs->nactvar) return 0;
@@ -3140,12 +3156,13 @@ static int predict_next(LexState *ls, FuncState *fs, BCPos pc)
     name = gco2str(gcref(ls->vstack[fs->uvmap[bc_d(ins)]].name));
     break;
   case BC_GGET:
+    kidx |= bc_d(ins);
     /* There's no inverse index (yet), so lookup the strings. */
     o = lj_tab_getstr(fs->kt, lj_str_newlit(ls->L, "pairs"));
-    if (o && tvhaskslot(o) && tvkslot(o) == bc_d(ins))
+    if (o && tvhaskslot(o) && tvkslot(o) == kidx)
       return 1;
     o = lj_tab_getstr(fs->kt, lj_str_newlit(ls->L, "next"));
-    if (o && tvhaskslot(o) && tvkslot(o) == bc_d(ins))
+    if (o && tvhaskslot(o) && tvkslot(o) == kidx)
       return 1;
     return 0;
   default:

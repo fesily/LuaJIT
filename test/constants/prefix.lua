@@ -77,4 +77,60 @@ local test=compile(num..[[
   return sum
 ]])
 assert(test()==201*65637.25)
+-- Discarded wide constant loads in boolean expressions must neutralize KEXT.
+local disc_str = compile(str .. "return not ('v65538' or false)")
+assert(disc_str() == false)
+local disc_num = compile(num .. "return not (65538.25 or false)")
+assert(disc_num() == false)
+-- predict_next should still specialize pairs/next past 65536 GC constants.
+local ref_iter = assert(loadstring("local s=0; for k,v in pairs({a=1}) do s=s+v end; return s"))
+local isnext_op
+do
+  local info = util.funcinfo(ref_iter)
+  -- The ISNEXT instruction immediately precedes the loop body; find its opcode by matching
+  -- a pairs loop vs a custom iterator loop (which emits JMP instead of ISNEXT).
+  local ref_custom = assert(loadstring("local function p(t) return next,t,nil end; local s=0; for k,v in p({a=1}) do s=s+v end; return s"))
+  local n1, n2 = util.funcinfo(ref_iter).bytecodes, util.funcinfo(ref_custom).bytecodes
+  local ops_custom = {}
+  for pc = 1, n2 - 1 do ops_custom[util.funcbc(ref_custom, pc) % 256] = true end
+  for pc = 1, n1 - 1 do
+    local o = util.funcbc(ref_iter, pc) % 256
+    if not ops_custom[o] then isnext_op = o end
+  end
+  assert(isnext_op)
+end
+local iter_f = compile(str .. [[
+  local sum = 0
+  for k, v in pairs({a = 10, b = 20}) do sum = sum + v end
+  return sum
+]])
+assert(iter_f() == 30)
+local found_isnext = false
+do
+  local n = util.funcinfo(iter_f).bytecodes
+  for pc = n - 20, n - 1 do
+    if pc >= 1 and util.funcbc(iter_f, pc) % 256 == isnext_op then
+      found_isnext = true
+      break
+    end
+  end
+end
+assert(found_isnext, "expected ISNEXT for wide pairs")
+-- Multi-line constructor TSETM must preserve the final item's line number.
+local ml_src = [[
+local function pair() return 1, 2 end
+return function()
+  local t = {
+    10,
+    pair()
+  }
+  return t
+end
+]]
+local ml_f = assert(loadstring(ml_src, "=ml"))()
+local ml_t = ml_f()
+assert(ml_t[1] == 10 and ml_t[2] == 1 and ml_t[3] == 2)
+for pc = 1, util.funcinfo(ml_f).bytecodes - 1 do
+  assert(util.funcinfo(ml_f, pc).currentline ~= 6, "TSETM should not be on closing brace line 6")
+end
 print("prefix OK")
