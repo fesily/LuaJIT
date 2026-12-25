@@ -751,6 +751,14 @@
 #define LJ_PAGESIZE		4096
 #endif
 
+/* Pre-coalesce dead table blocks in the bundled allocator. */
+#ifndef LJ_OPT_FREE_BATCH
+#define LJ_OPT_FREE_BATCH 0
+#endif
+#if LJ_OPT_FREE_BATCH && LJ_HASGCARENA
+#error "LJ_OPT_FREE_BATCH requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+
 /* Various workarounds for embedded operating systems or weak C runtimes. */
 #if defined(__ANDROID__) || defined(__symbian__) || LJ_TARGET_XBOX360 || LJ_TARGET_WINDOWS
 #define LUAJIT_NO_LOG2

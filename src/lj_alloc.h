@@ -12,6 +12,9 @@
 LJ_FUNC void *lj_alloc_create(PRNGState *rs);
 LJ_FUNC void lj_alloc_setprng(void *msp, PRNGState *rs);
 LJ_FUNC void lj_alloc_destroy(void *msp);
+#if LJ_OPT_FREE_BATCH
+LJ_FUNC void lj_alloc_free_batch(void *msp, void **buf, unsigned n);
+#endif
 LJ_FUNC void *lj_alloc_f(void *msp, void *ptr, size_t osize, size_t nsize);
 #endif
 

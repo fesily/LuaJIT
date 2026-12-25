@@ -37,6 +37,16 @@
 #define GCSWEEPCOST	10
 #define GCFINALIZECOST	100
 
+/* Separate table chains already stage dead tables. On the classic mixed
+** list flush at non-table frees, open upvalues and the end of each step. */
+#if defined(LJ_TAB_FREE_BATCH) && !defined(LJ_TAB_CHAINS)
+#include "lj_alloc.h"
+#define GC_BATCH_MIXED 1
+LJ_STATIC_ASSERT(GCSWEEPMAX <= LJ_TAB_FREE_BATCH);
+#else
+#define GC_BATCH_MIXED 0
+#endif
+
 /* Macros to set GCobj colors and flags. */
 #define white2gray(x)		((x)->gch.marked &= (uint8_t)~LJ_GC_WHITES)
 #define gray2black(x)		((x)->gch.marked |= LJ_GC_BLACK)
@@ -417,10 +427,23 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
   int ow = otherwhite(g);
+#if GC_BATCH_MIXED
+  GCtab *dead[GCSWEEPMAX];
+  unsigned nd = 0;
+  int batch = lim == GCSWEEPMAX && g->allocf == lj_alloc_f;
+#endif
   GCobj *o;
   while ((o = gcref(*p)) != NULL && lim-- > 0) {
     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
+    {
+#if GC_BATCH_MIXED
+      if (nd) {
+        lj_tab_free_batch(g, dead, nd);
+        nd = 0;
+      }
+#endif
       gc_fullsweep(g, &gco2th(o)->openupval);
+    }
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
       lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
 		 "sweep of undead object");
@@ -432,9 +455,22 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
       setgcrefr(*p, o->gch.nextgc);
       if (o == gcref(g->gc.root))
 	setgcrefr(g->gc.root, o->gch.nextgc);  /* Adjust list anchor. */
+#if GC_BATCH_MIXED
+      if (batch && o->gch.gct == ~LJ_TTAB) {
+        dead[nd++] = &o->tab;
+        continue;
+      }
+      if (nd) {
+        lj_tab_free_batch(g, dead, nd);
+        nd = 0;
+      }
+#endif
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
     }
   }
+#if GC_BATCH_MIXED
+  if (nd) lj_tab_free_batch(g, dead, nd);
+#endif
   return p;
 }
 

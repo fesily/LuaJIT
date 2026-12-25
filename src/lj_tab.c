@@ -11,6 +11,9 @@
 
 #include "lj_obj.h"
 #include "lj_gc.h"
+#if LJ_OPT_FREE_BATCH
+#include "lj_alloc.h"
+#endif
 #include "lj_err.h"
 #include "lj_tab.h"
 
@@ -402,6 +405,47 @@ void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
 {
   lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
 }
+
+#ifdef LJ_TAB_FREE_BATCH
+/* The collector unlinks at most one step of dead tables before calling us.
+** Only the bundled allocator understands the chunk headers. No callbacks
+** or allocations may intervene between gathering and releasing the blocks. */
+void lj_tab_free_batch(global_State *g, GCtab **dead, unsigned n)
+{
+  unsigned i;
+  if (g->allocf == lj_alloc_f && n <= LJ_TAB_FREE_BATCH) {
+    void *buf[3*LJ_TAB_FREE_BATCH];
+    unsigned count = 0;
+    GCSize bytes = 0;
+    for (i = 0; i < n; i++) {
+      GCtab *t = dead[i];
+      if (t->hmask > 0
+#ifdef tab_inlinehash
+          && !tab_inlinehash(t, noderef(t->node))
+#endif
+      ) {
+        buf[count++] = noderef(t->node);
+        bytes += (t->hmask+1)*sizeof(Node);
+      }
+      if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0) {
+        buf[count++] = tvref(t->array);
+        bytes += t->asize*sizeof(TValue);
+      }
+#ifdef tab_allocsize
+      bytes += tab_allocsize(t);
+#else
+      bytes += sizetabcolo((uint32_t)t->colo & 0x7f);
+#endif
+      buf[count++] = t;
+    }
+    lj_assertG(g->gc.total >= bytes, "table size underflow");
+    g->gc.total -= bytes;
+    lj_alloc_free_batch(g->allocd, buf, count);
+  } else {
+    for (i = 0; i < n; i++) lj_tab_free(g, dead[i]);
+  }
+}
+#endif
 
 /* -- Table getters ------------------------------------------------------- */
 
