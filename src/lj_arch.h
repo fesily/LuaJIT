@@ -725,6 +725,14 @@
 #define LJ_HASGCMARK		0
 #endif
 
+/* Sweep tables on 17 independent chains in the classic collector. */
+#ifndef LJ_OPT_TABLE_SWEEP
+#define LJ_OPT_TABLE_SWEEP 0
+#endif
+#if LJ_OPT_TABLE_SWEEP && LJ_HASGCARENA
+#error "LJ_OPT_TABLE_SWEEP requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+
 /* Open-addressing string intern table is inseparable from arena GC.
 ** Arena NonTrav string free uses bitmap sweep + lj_strtab_remove; the classic
 ** chain intern + GCSsweepstring path is not the arena design. Force the two
