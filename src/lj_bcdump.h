@@ -9,6 +9,11 @@
 #include "lj_obj.h"
 #include "lj_lex.h"
 
+#if LUA_COMPAT_ARG51
+#define ARG51_MARKER_PC 4  /* After FUNCV, TNEW, VARG, TSETM. */
+LJ_FUNC void lj_bc_patcharg(GCproto *pt);
+#endif
+
 /* -- Bytecode dump format ------------------------------------------------ */
 
 /*

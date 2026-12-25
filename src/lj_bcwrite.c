@@ -297,6 +297,13 @@ static char *bcwrite_bytecode(BCWriteCtx *ctx, char *p, GCproto *pt)
 #endif
   p = lj_buf_wmem(p, proto_bc(pt)+1, nbc*(MSize)sizeof(BCIns));
   UNUSED(ctx);
+#if LUA_COMPAT_ARG51
+  if ((pt->flags & PROTO_VARARG) && nbc >= 10 &&
+      bc_op(proto_bc(pt)[1]) == BC_ARG) {
+    BCIns orig = BCINS_AD(BC_TNEW, pt->numparams, 3|(1<<11));
+    memcpy(p-nbc*sizeof(BCIns), &orig, sizeof(orig));
+  }
+#endif
 #if LJ_HASJIT
   /* Unpatch modified bytecode containing ILOOP/JLOOP etc. */
   if ((pt->flags & PROTO_ILOOP) || pt->trace) {

@@ -887,6 +887,15 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_VARARG LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* PUC 5.1 implicit arg semantics. The fused prologue uses vm_x64. */
+#ifndef LUA_COMPAT_ARG51
+#define LUA_COMPAT_ARG51 (LJ_DS && LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#endif
+#if LUA_COMPAT_ARG51 && !(LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#error "LUA_COMPAT_ARG51 requires LUA_COMPAT_VARARG and x64 GC64"
+#endif
+
+/* Legacy select-based arg.n is only used when LUA_COMPAT_ARG51 is off. */
 #ifndef LUA_COMPAT_VARARG_N
 #define LUA_COMPAT_VARARG_N 0
 #endif
