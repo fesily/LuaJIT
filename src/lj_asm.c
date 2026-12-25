@@ -457,6 +457,20 @@ static int32_t ra_spill(ASMState *as, IRIns *ir)
     if (as->parent && (irt_is64(ir->t) || !as->oddspill)) {
       while (as->evenspill < 256 && as->parent_spill_owner[as->evenspill/2])
         as->evenspill += 2;
+      if (as->evenspill >= 256) {
+        /* Reclaim an unused parent spill reservation before overflowing. */
+        unsigned k;
+        for (k = (SPS_FIRST+1)/2; k < 128; k++) {
+          IRRef owner = as->parent_spill_owner[k];
+          if (owner && !ra_hasspill(IR(owner)->s)) {
+            as->parent_spill_owner[k] = 0;
+            slot = (int32_t)(2*k);
+            if (!irt_is64(ir->t)) as->oddspill = slot+1;
+            ir->s = (uint8_t)slot;
+            return sps_scale(slot);
+          }
+        }
+      }
     }
 #endif
     if (irt_is64(ir->t)) {

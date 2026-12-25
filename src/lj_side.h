@@ -6,13 +6,14 @@
 /* A bounded ready queue represented as a two-level bit set. */
 #define SIDE_SAVE 0x4000
 #define SIDE_TMP 0x2000
+#define SIDE_ZEXT 0x1000
 #define SIDE_ID 0x0fff
 LJ_STATIC_ASSERT(SIDE_N%32 == 0 && SIDE_N <= 32*32);
 LJ_STATIC_ASSERT(SPOFS_TMP == 0 && SPS_FIRST >= 2);
 typedef struct {
-  uint16_t from[SIDE_N], readers[SIDE_N], order[2*SIDE_N];
+  uint16_t from[SIDE_N], readers[SIDE_N], order[2*SIDE_N+16];
   IRRef1 owner[SIDE_N];
-  uint32_t active[SIDE_N/32], ready[SIDE_N/32], groups;
+  uint32_t active[SIDE_N/32], ready[SIDE_N/32], groups, zext;
   unsigned count;
 } SidePlan;
 
@@ -31,7 +32,13 @@ static void side_emit(ASMState *as, SidePlan *p, unsigned op)
 {
   unsigned d = op & SIDE_ID, s = p->from[d] & SIDE_ID;
   IRIns *ir = IR(p->owner[d]);
-  unsigned tmp = SIDE_MEM + (irt_is64(ir->t) ? (s&1) : 0);
+  unsigned tmp;
+  if (op & SIDE_ZEXT) {
+    emit_movrr(as, ir, d/2, d/2);
+    checkmclim(as);
+    return;
+  }
+  tmp = SIDE_MEM + (irt_is64(ir->t) ? (s&1) : 0);
   if (op & SIDE_SAVE) d = tmp;
   else if (p->from[d] & SIDE_TMP) s = tmp;
   side_transfer(as, ir, s, d, op & SIDE_HALF);
@@ -40,9 +47,15 @@ static void side_emit(ASMState *as, SidePlan *p, unsigned op)
 #define SIDE_BIT(d) (1u << ((d)&31))
 static void side_release(SidePlan *p, unsigned s)
 {
-  if (s < SIDE_N && --p->readers[s] == 0 && (p->active[s>>5] & SIDE_BIT(s))) {
-    p->ready[s>>5] |= SIDE_BIT(s);
-    p->groups |= 1u << (s>>5);
+  if (s < SIDE_N && --p->readers[s] == 0) {
+    if ((s & 1) && s < 2*RID_MIN_FPR && (p->zext & (1u << (s>>1)))) {
+      p->zext &= ~(1u << (s>>1));
+      p->order[p->count++] = (uint16_t)((s-1) | SIDE_ZEXT);
+    }
+    if (p->active[s>>5] & SIDE_BIT(s)) {
+      p->ready[s>>5] |= SIDE_BIT(s);
+      p->groups |= 1u << (s>>5);
+    }
   }
 }
 
@@ -71,6 +84,8 @@ static void side_plan(ASMState *as, SidePlan *p, unsigned end)
       unsigned s = raw & SIDE_TMP ? SIDE_MEM + (wide ? (raw&1) : 0) : raw;
       uint32_t bits = SIDE_BIT(d)*(both ? 3u : 1u);
       p->order[p->count++] = (uint16_t)(d | (partial ? SIDE_HALF : 0));
+      if (!wide && partial && d < 2*RID_MIN_FPR)
+        p->zext |= 1u << (d>>1);
       p->ready[g] &= ~bits;
       p->active[g] &= ~bits;
       if (!p->ready[g]) p->groups &= ~(1u<<g);
@@ -103,6 +118,7 @@ static void side_plan(ASMState *as, SidePlan *p, unsigned end)
       }
     }
   }
+  lj_assertA(!p->zext, "unreleased partial gpr zext");
   while (p->count) side_emit(as, p, p->order[--p->count]);
 }
 
@@ -114,7 +130,7 @@ static LJ_NOINLINE void side_queue(ASMState *as, SidePlan *p, unsigned n,
   unsigned i;
   memset(p->active, 0, sizeof(p->active));
   memset(p->readers, 0, sizeof(p->readers));
-  p->groups = p->count = 0;
+  p->groups = p->zext = p->count = 0;
   for (i = 0; i < n; i++) {
     unsigned d = p->order[i], s = p->from[d], j;
     IRRef ref = p->owner[d];
