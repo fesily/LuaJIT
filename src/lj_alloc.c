@@ -1420,6 +1420,36 @@ static LJ_NOINLINE void *lj_alloc_free(void *msp, void *ptr)
   return NULL;
 }
 
+#if LJ_OPT_FREE_BATCH
+/* Only for dead objects in one sweep step. Collapse consecutive, physically
+** adjacent chunks before dlmalloc links them into the free bins. Leave
+** direct mappings alone. The free at the low address installs the new
+** boundary tags and deals with dv, top, trim and segment checks. */
+void lj_alloc_free_batch(void *msp, void **buf, unsigned n)
+{
+  unsigned i = 0;
+  while (i < n) {
+    mchunkptr lo = mem2chunk(buf[i++]);
+    size_t size = chunksize(lo);
+    if (!is_direct(lo)) {
+      while (i < n) {
+        mchunkptr q = mem2chunk(buf[i]);
+        size_t qs = chunksize(q);
+        if (q != chunk_plus_offset(lo, size) && chunk_plus_offset(q, qs) != lo)
+          break;
+        if (is_direct(q)) break;
+        if (q != chunk_plus_offset(lo, size)) lo = q;
+        size += qs;
+        i++;
+      }
+      if (size != chunksize(lo))
+        lo->head = size | (lo->head & INUSE_BITS);
+    }
+    lj_alloc_free(msp, chunk2mem(lo));
+  }
+}
+#endif
+
 static LJ_NOINLINE void *lj_alloc_realloc(void *msp, void *ptr, size_t nsize)
 {
   if (nsize >= MAX_REQUEST) {
