@@ -421,7 +421,15 @@ function(luajit_probe_variant_dasm flags_var arch_var)
   set(_dir "${CMAKE_CURRENT_BINARY_DIR}/archprobe/${LJVAR_NAME}")
   file(MAKE_DIRECTORY "${_dir}")
   set(_src "${_dir}/dasm_probe.c")
-  file(WRITE "${_src}" "
+  # Classic-GC-only LJ_OPT_* switches may arrive via CMAKE_C_FLAGS, which
+  # try_run passes through. The arena variant cannot use them (lj_arch.h
+  # rejects the combination), so undefine them before including the headers.
+  set(_probe_undef "")
+  list(FIND LJVAR_COMPILE_DEFINITIONS "LUAJIT_ENABLE_GCARENA" _probe_is_arena)
+  if(NOT _probe_is_arena EQUAL -1)
+    set(_probe_undef "#ifdef LUAJIT_ENABLE_GCARENA\n#undef LJ_OPT_TABLE_SWEEP\n#endif\n")
+  endif()
+  file(WRITE "${_src}" "${_probe_undef}
 #include \"lj_obj.h\"  /* also pulls lj_arch.h; the layout values need the structs */
 #include <stdio.h>
 int main(void)
@@ -604,6 +612,17 @@ function(add_luajit_variant)
     set(variant_dasm_arch "${_probe_dasm_arch}")
   endif()
 
+  list(FIND LJVAR_COMPILE_DEFINITIONS "LUAJIT_ENABLE_GCARENA" variant_is_gc_arena)
+  # Same for the arena variant's own targets (see the probe above).
+  set(variant_undef_opts)
+  if(NOT variant_is_gc_arena EQUAL -1)
+    if(MSVC)
+      set(variant_undef_opts /ULJ_OPT_TABLE_SWEEP)
+    else()
+      set(variant_undef_opts -ULJ_OPT_TABLE_SWEEP)
+    endif()
+  endif()
+
   if(LJVAR_INSTALL_SUPPORT_FILES)
     install(
       DIRECTORY "${variant_jit_dir}"
@@ -614,6 +633,9 @@ function(add_luajit_variant)
   set(minilua_target "minilua-${LJVAR_NAME}")
   add_executable(${minilua_target} ${LUAJIT_DIR}/src/host/minilua.c)
   target_compile_definitions(${minilua_target} PRIVATE ${TARGET_ARCH} ${LJVAR_COMPILE_DEFINITIONS})
+  if(variant_undef_opts)
+    target_compile_options(${minilua_target} PRIVATE ${variant_undef_opts})
+  endif()
   target_include_directories(${minilua_target} PRIVATE
     ${LUAJIT_DIR}
     ${LUAJIT_DIR}/src
@@ -656,6 +678,9 @@ function(add_luajit_variant)
   # between ninja steps without re-running the arch generation rule.
   add_dependencies(${buildvm_target} luajit-clear-stale-host-buildvm-arch)
   target_compile_definitions(${buildvm_target} PRIVATE ${TARGET_ARCH} ${LJVAR_COMPILE_DEFINITIONS})
+  if(variant_undef_opts)
+    target_compile_options(${buildvm_target} PRIVATE ${variant_undef_opts})
+  endif()
   target_include_directories(${buildvm_target} PRIVATE
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src
@@ -715,6 +740,9 @@ function(add_luajit_variant)
 
   add_dependencies(${LJVAR_LIB_TARGET} clear-stale-headers-${LJVAR_NAME})
   target_compile_definitions(${LJVAR_LIB_TARGET} PRIVATE DO_LUA_INIT ${LJVAR_COMPILE_DEFINITIONS})
+  if(variant_undef_opts)
+    target_compile_options(${LJVAR_LIB_TARGET} PRIVATE ${variant_undef_opts})
+  endif()
   target_include_directories(${LJVAR_LIB_TARGET} PRIVATE
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src
@@ -737,6 +765,9 @@ function(add_luajit_variant)
   if(WIN32)
     add_executable(${LJVAR_EXE_TARGET} ${LUAJIT_DIR}/src/luajit.c)
     target_compile_definitions(${LJVAR_EXE_TARGET} PRIVATE LUA_BUILD_AS_DLL LJ_DS_DEBUG_GETINFO_PATCH=0 ${LJVAR_COMPILE_DEFINITIONS})
+    if(variant_undef_opts)
+      target_compile_options(${LJVAR_EXE_TARGET} PRIVATE ${variant_undef_opts})
+    endif()
     target_include_directories(${LJVAR_EXE_TARGET} PRIVATE
       "${variant_binary_dir}"
       ${LUAJIT_DIR}/src
@@ -757,6 +788,9 @@ function(add_luajit_variant)
 
   add_dependencies(${LJVAR_EXE_TARGET} clear-stale-headers-${LJVAR_NAME})
   target_compile_definitions(${LJVAR_EXE_TARGET} PRIVATE LJ_DS_DEBUG_GETINFO_PATCH=0 ${LJVAR_COMPILE_DEFINITIONS})
+  if(variant_undef_opts)
+    target_compile_options(${LJVAR_EXE_TARGET} PRIVATE ${variant_undef_opts})
+  endif()
   target_include_directories(${LJVAR_EXE_TARGET} PRIVATE
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src

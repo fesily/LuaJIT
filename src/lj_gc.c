@@ -149,6 +149,16 @@ size_t lj_gc_separateudata(global_State *g, int all)
     } else {  /* Otherwise move userdata to be finalized to mmudata list. */
       m += sizeudata(gco2ud(o));
       markfinalized(o);
+#if LJ_OPT_TABLE_SWEEP
+      /* With table chains the sweep phase can still be active while the main
+      ** list is already swept (lua_close runs finalizers in that window).
+      ** If the sweep cursor sits on this userdata's link, it would follow the
+      ** object into the circular mmudata list. Move it to the predecessor
+      ** link, which stays on the main list and now holds the successor.
+      */
+      if (g->gc.state == GCSsweep && mref(g->gc.sweep, GCRef) == &o->gch.nextgc)
+	setmref(g->gc.sweep, p);
+#endif
       *p = o->gch.nextgc;
       if (gcref(g->gc.mmudata)) {  /* Link to end of mmudata list. */
 	GCobj *root = gcref(g->gc.mmudata);
@@ -385,6 +395,92 @@ static size_t gc_propagate_gray(global_State *g)
 
 /* -- Sweep phase --------------------------------------------------------- */
 
+#if LJ_OPT_TABLE_SWEEP
+static void tab_sweep_start(global_State *g)
+{
+  TabSweep *s = &G2GG(g)->ts;
+  unsigned i;
+  /* Reverse stripe order. Older stripes may have holes. */
+  s->lane = s->insert ? s->insert - 1u : LJ_TAB_CHAINS-1u;
+  s->active = 0;
+  for (i = 0; i < LJ_TAB_CHAINS; i++) {
+    s->pos[i] = &s->head[i];
+    if (gcref(s->head[i])) s->active |= 1u << i;
+  }
+}
+
+/* Each lane is visited once in a complete stripe. Clearing a bit cannot
+** affect any of the remaining lanes in that stripe. */
+static LJ_AINLINE void tab_visit(global_State *g, TabSweep *s, uint32_t lane,
+                                GCobj *o, int ow, uint32_t *active,
+                                GCtab **dead, unsigned *nd)
+{
+  lj_assertG(o && o->gch.gct == ~LJ_TTAB, "bad lane entry");
+  if ((o->gch.marked ^ LJ_GC_WHITES) & ow) {
+    makewhite(g, o);
+    s->pos[lane] = &o->gch.nextgc;
+  } else {
+    setgcrefr(*s->pos[lane], o->gch.nextgc);
+    dead[(*nd)++] = &o->tab;
+  }
+  if (LJ_UNLIKELY(!gcref(o->gch.nextgc))) *active &= ~(1u << lane);
+}
+
+/* Spend only the budget left by the main list. */
+static int tab_sweep(global_State *g, uint32_t lim)
+{
+  TabSweep *s = &G2GG(g)->ts;
+  int ow = otherwhite(g);
+  uint32_t i = s->lane, active = s->active;
+  GCtab *dead[GCSWEEPMAX];
+  unsigned nd = 0;
+  lj_assertG(lim <= GCSWEEPMAX, "bad sweep budget");
+  while (lim >= LJ_TAB_CHAINS && active == ((1u << LJ_TAB_CHAINS)-1u)) {
+    uint32_t first = i;
+    do {
+      GCobj *o = gcref(*s->pos[i]);
+      tab_visit(g, s, i, o, ow, &active, dead, &nd);
+      i = i ? i - 1u : LJ_TAB_CHAINS-1u;
+    } while (i != first);
+    lim -= LJ_TAB_CHAINS;
+  }
+  while (lim && active) {
+    GCobj *o;
+    if (LJ_UNLIKELY(!(active & (1u << i)))) {
+      uint32_t mask = active & (~0u >> (31-i));
+      i = lj_fls(mask ? mask : active);
+    }
+    o = gcref(*s->pos[i]);
+    tab_visit(g, s, i, o, ow, &active, dead, &nd);
+    i = i ? i - 1u : LJ_TAB_CHAINS-1u;
+    lim--;
+  }
+  s->active = active;
+  s->lane = i;
+  /* Keep the original lane order and finish all frees before returning. */
+#if defined(LJ_TAB_FREE_BATCH)
+  if (nd) lj_tab_free_batch(g, dead, nd);
+#else
+  for (i = 0; i < nd; i++) lj_tab_free(g, dead[i]);
+#endif
+  return active == 0;
+}
+
+static void tab_free_all(global_State *g)
+{
+  TabSweep *s = &G2GG(g)->ts;
+  unsigned i;
+  for (i = 0; i < LJ_TAB_CHAINS; i++) {
+    GCobj *o = gcref(s->head[i]);
+    while (o) {
+      GCobj *next = gcref(o->gch.nextgc);
+      lj_tab_free(g, &o->tab);
+      o = next;
+    }
+  }
+}
+#endif
+
 /* Type of GC free functions. */
 typedef void (LJ_FASTCALL *GCFreeFunc)(global_State *g, GCobj *o);
 
@@ -409,16 +505,25 @@ static const GCFreeFunc gc_freefunc[] = {
   (GCFreeFunc)lj_udata_free
 };
 
+#if LJ_OPT_TABLE_SWEEP
+#define gc_fullsweep(g, p)	gc_sweep(g, (p), ~(uint32_t)0, NULL)
+
+static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim, uint32_t *left)
+#else
 /* Full sweep of a GC list. */
 #define gc_fullsweep(g, p)	gc_sweep(g, (p), ~(uint32_t)0)
 
 /* Partial sweep of a GC list. */
 static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
+#endif
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
   int ow = otherwhite(g);
   GCobj *o;
   while ((o = gcref(*p)) != NULL && lim-- > 0) {
+#if LJ_OPT_TABLE_SWEEP
+    if (left) *left = lim;
+#endif
     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
       gc_fullsweep(g, &gco2th(o)->openupval);
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
@@ -659,6 +764,9 @@ void lj_gc_freeall(global_State *g)
   /* Free everything, except super-fixed objects (the main thread). */
   g->gc.currentwhite = LJ_GC_WHITES | LJ_GC_SFIXED;
   gc_fullsweep(g, &g->gc.root);
+#if LJ_OPT_TABLE_SWEEP
+  tab_free_all(g);
+#endif
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
     gc_sweepstr(g, &g->str.tab[i]);
 }
@@ -727,18 +835,33 @@ static size_t gc_onestep(lua_State *L)
   case GCSsweepstring: {
     GCSize old = g->gc.total;
     gc_sweepstr(g, &g->str.tab[g->gc.sweepstr++]);  /* Sweep one chain. */
-    if (g->gc.sweepstr > g->str.mask)
+    if (g->gc.sweepstr > g->str.mask) {
+#if LJ_OPT_TABLE_SWEEP
+      tab_sweep_start(g);
+#endif
       g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
+    }
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
     return GCSWEEPCOST;
     }
   case GCSsweep: {
     GCSize old = g->gc.total;
+#if LJ_OPT_TABLE_SWEEP
+    uint32_t left = GCSWEEPMAX;
+    GCRef *next = gc_sweep(g, mref(g->gc.sweep, GCRef), left, &left);
+    int done = !gcref(*next) && tab_sweep(g, left);
+    setmref(g->gc.sweep, next);
+#else
     setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
+#endif
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
+#if LJ_OPT_TABLE_SWEEP
+    if (done) {
+#else
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
+#endif
       if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */

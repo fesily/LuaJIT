@@ -13,6 +13,9 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#if LJ_OPT_TABLE_SWEEP
+#include "lj_dispatch.h"
+#endif
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -122,6 +125,23 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
   }
   if (hbits)
     newhpart(L, t, hbits);
+#if LJ_OPT_TABLE_SWEEP
+  {
+    global_State *g = G(L);
+    TabSweep *s = &G2GG(g)->ts;
+    uint32_t i = s->insert;
+    GCRef *p = &s->head[i];
+    /* Only raw array/node allocations intervene. Leave incomplete tables
+    ** on the ordinary list if construction throws. */
+    lj_assertG(gcref(g->gc.root) == obj2gco(t), "table is not list head");
+    setgcrefr(g->gc.root, t->nextgc);
+    s->insert = i+1 == LJ_TAB_CHAINS ? 0 : i+1;
+    /* Do not sweep a new head when the entire visited prefix died. */
+    if (LJ_UNLIKELY(s->pos[i] == p)) s->pos[i] = &t->nextgc;
+    setgcrefr(t->nextgc, *p);
+    setgcref(*p, obj2gco(t));
+  }
+#endif
   return t;
 }
 
