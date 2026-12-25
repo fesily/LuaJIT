@@ -38,7 +38,7 @@ for _, expr in ipairs{
   "bit.tobit(a[i]+0x7fffffff)<0",
   "bit.tobit(a[i]-0x7fffffff)<=0",
   "bit.bxor(a[i],65535)<0",
-  "bit.band(a[i],1)==0",
+  "bit.band(a[i],256)==0",
   "bit.bor(a[i],256)>0"
 } do
   exercise(expr)
