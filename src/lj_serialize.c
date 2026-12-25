@@ -401,6 +401,14 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
       TValue *oe = tvref(t->array) + narray;
       while (oa < oe) r = serialize_get(r, sbx, oa++);
     }
+#if LUA_COMPAT_TABLE_ITERATION
+    if (narray && tp < SER_TAG_TAB+4 && !tvisnil(arrayslot(t, 0))) {
+      TValue v = *arrayslot(t, 0);
+      setnilV(arrayslot(t, 0));
+      copyTV(sbufL(sbx), lj_tab_setint(sbufL(sbx), t, 0), &v);
+      lj_gc_anybarriert(sbufL(sbx), t);
+    }
+#endif
     if (nhash) {
       do {
 	TValue k, *v;

@@ -1957,6 +1957,24 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
 /* A pure, incomplete TDUP list has exactly the pending keys. Probe the
 ** copy, not the template. False is a present value. Evaluate the RHS
 ** first so a shadowed store still has its usual side effects. */
+/* No-extra-register fallback when the frame is at LJ_MAX_SLOTS: skip the
+** dynamic keyed store if the key equals any pending list index in [first, end). */
+static void ctor_skip_range(FuncState *fs, ExpDesc *tab, ExpDesc *val,
+                            uint32_t first, uint32_t end)
+{
+  BCPos skip = NO_JMP;
+  uint32_t i;
+  for (i = first; i < end; i++) {
+    ExpDesc k;
+    expr_init(&k, VKNUM, 0);
+    setintV(&k.u.nval, (int)i);
+    bcemit_AD(fs, BC_ISEQN, tab->u.s.aux, const_num(fs, &k));
+    jmp_append(fs, &skip, bcemit_jmp(fs));
+  }
+  bcemit_store(fs, tab, val);
+  jmp_tohere(fs, skip);
+}
+
 static void ctor_probe(FuncState *fs, ExpDesc *tab, ExpDesc *val, BCReg probe)
 {
   BCReg tmp = fs->freereg;
@@ -1978,7 +1996,8 @@ static int ctor_delay(FuncState *fs, ExpDesc *tab, ExpDesc *val,
   BCInsLine tail[2*CTOR_FLUSH];
   BCPos i, n = field-start;
   if (!n || n > 2*CTOR_FLUSH || fs->lasttarget > start ||
-      fs->jpc != NO_JMP || fs->pc > field+1) return 0;
+      fs->jpc != NO_JMP || fs->pc > field+1 ||
+      (hastemplate && fs->freereg + 1 >= LJ_MAX_SLOTS)) return 0;
   for (i = start; i < fs->pc; i++) {
     BCIns ins = fs->bcbase[i].ins;
     switch (bc_op(ins)) {
@@ -2015,6 +2034,10 @@ static void ctor_protect(FuncState *fs, ExpDesc *tab, ExpDesc *val,
   BCReg base = fs->freereg, idx = base+(end-first);
   uint32_t i, pass;
   if (idx + (end-1 > BCMAX_C) >= LJ_MAX_SLOTS) {
+    if (base + 1 >= LJ_MAX_SLOTS) {
+      ctor_skip_range(fs, tab, val, first, end);
+      return;
+    }
     /* A membership table needs just one free slot near the frame limit. */
     lua_State *L = fs->L;
     GCtab *keys = first == 1 ? lj_tab_new(L, end, 0) :
@@ -2157,7 +2180,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
         uint32_t first = narr - (narr-1)%CTOR_FLUSH;
         if (!expr_isk(&key)) {
           expr_toanyreg(fs, &val);
-          if (dense && narr > 2)
+          if (dense && narr > 2 && fs->freereg + 1 < LJ_MAX_SLOTS)
             ctor_probe(fs, e, &val, freg-1);
           else if (nhash != 1 || narr > CTOR_FLUSH ||
                    !ctor_delay(fs, e, &val, pc+1, field, log != NULL))

@@ -249,3 +249,67 @@ for i=1,assert(util.traceinfo(1)).nins do
   assert(op~="NEWREF")
 end
 assert(sized)
+
+-- string.buffer decoding of a zero-based array payload ({[0]=true}).
+do
+  local ok, buffer = pcall(require, "string.buffer")
+  if ok then
+    local t = buffer.decode(string.char(10, 1, 2))
+    assert(t[0] == true)
+    local k, v = next(t)
+    assert(k == 0 and v == true)
+    assert(next(t, k) == nil)
+    -- Duplicate key 0 across array slot 0 and hash part must still fail.
+    local bad_ok = pcall(buffer.decode, string.char(11, 1, 1, 2, 13, 0, 2))
+    assert(not bad_ok)
+  end
+end
+
+-- table.new(0, 1) must preserve singleton hash marker in JIT-compiled traces.
+do
+  local tnew = require("table.new")
+  local function order(t)
+    local out = {}
+    for k in pairs(t) do out[#out+1] = tostring(k) end
+    return table.concat(out, ",")
+  end
+  local function make_and_fill()
+    local t = tnew(0, 1)
+    t.a = 1
+    t.b = 2
+    t.c = 3
+    return order(t)
+  end
+  jit.off(make_and_fill)
+  local interp_order = make_and_fill()
+  jit.on(make_and_fill)
+  jit.flush()
+  local jit_order
+  for i = 1, 200 do jit_order = make_and_fill() end
+  assert(jit_order == interp_order,
+    "table.new(0,1) order mismatch: jit=" .. jit_order .. " interp=" .. interp_order)
+end
+
+-- Constructor probes near LJ_MAX_SLOTS (246 locals + k, x params) must compile
+-- and preserve list precedence over dynamic keyed stores.
+do
+  local decls = {}
+  for i = 1, 246 do decls[i] = "local l" .. i .. " = " .. i end
+  local body_dyn = "return function(k, x)\n" .. table.concat(decls, "\n") ..
+    "\nreturn {x, [k] = l1}\nend"
+  local f_dyn = assert(loadstring(body_dyn))()
+  local t1 = f_dyn(1, 7)
+  assert(t1[1] == 7)
+  local t2 = f_dyn(2, 7)
+  assert(t2[1] == 7 and t2[2] == 1)
+  local t3 = f_dyn("1", 7)
+  assert(t3[1] == 7 and t3["1"] == 1)
+
+  local body_dense = "return function(k, x)\n" .. table.concat(decls, "\n") ..
+    "\nreturn {10, 20, 30, [k] = x}\nend"
+  local f_dense = assert(loadstring(body_dense))()
+  local d1 = f_dense(2, 99)
+  assert(d1[1] == 10 and d1[2] == 20 and d1[3] == 30)
+  local d2 = f_dense(4, 99)
+  assert(d2[1] == 10 and d2[2] == 20 and d2[3] == 30 and d2[4] == 99)
+end

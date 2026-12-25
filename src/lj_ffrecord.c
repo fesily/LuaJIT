@@ -1543,8 +1543,13 @@ static void LJ_FASTCALL recff_table_new(jit_State *J, RecordFFData *rd)
   TRef trh = lj_opt_narrow_toint(J, J->base[1]);
   if (tref_isk(tra) && tref_isk(trh)) {
     int32_t a = IR(tref_ref(tra))->i;
-    if (a < 0x7fff) {
-      uint32_t hbits = hsize2hbits(IR(tref_ref(trh))->i);
+    int32_t h = IR(tref_ref(trh))->i;
+    if (a < 0x7fff
+#if LUA_COMPAT_TABLE_ITERATION
+	&& h != 1
+#endif
+       ) {
+      uint32_t hbits = hsize2hbits(h);
       a = a > 0 ? a+1 : 0;
       J->base[0] = emitir(IRTG(IR_TNEW, IRT_TAB), (uint32_t)a, hbits);
       return;
