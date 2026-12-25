@@ -149,6 +149,16 @@ size_t lj_gc_separateudata(global_State *g, int all)
     } else {  /* Otherwise move userdata to be finalized to mmudata list. */
       m += sizeudata(gco2ud(o));
       markfinalized(o);
+#if LJ_OPT_TABLE_SWEEP
+      /* With table chains the sweep phase can still be active while the main
+      ** list is already swept (lua_close runs finalizers in that window).
+      ** If the sweep cursor sits on this userdata's link, it would follow the
+      ** object into the circular mmudata list. Move it to the predecessor
+      ** link, which stays on the main list and now holds the successor.
+      */
+      if (g->gc.state == GCSsweep && mref(g->gc.sweep, GCRef) == &o->gch.nextgc)
+	setmref(g->gc.sweep, p);
+#endif
       *p = o->gch.nextgc;
       if (gcref(g->gc.mmudata)) {  /* Link to end of mmudata list. */
 	GCobj *root = gcref(g->gc.mmudata);
