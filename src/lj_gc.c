@@ -117,6 +117,9 @@ static void gc_mark_start(global_State *g)
 #endif
   gc_mark_gcroot(g);
   g->gc.gccycle++;
+#if LJ_OPT_GC_GRAYAGAIN
+  g->gc.remarked = 0;
+#endif
   g->gc.state = GCSpropagate;
 }
 
@@ -715,6 +718,16 @@ static size_t gc_onestep(lua_State *L)
   case GCSpropagate:
     if (gcref(g->gc.gray) != NULL)
       return propagatemark(g);  /* Propagate one gray object. */
+#if LJ_OPT_GC_GRAYAGAIN
+    /* Detach one generation only. Threads and new backward barriers
+    ** repopulate grayagain and still get the normal atomic pass. */
+    if (!g->gc.remarked && gcref(g->gc.grayagain)) {
+      g->gc.remarked = 1;
+      setgcrefr(g->gc.gray, g->gc.grayagain);
+      setgcrefnull(g->gc.grayagain);
+      return 0;
+    }
+#endif
     g->gc.state = GCSatomic;  /* End of mark phase. */
     return 0;
   case GCSatomic:
