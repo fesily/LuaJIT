@@ -54,6 +54,16 @@ static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
 **    Even state-of-the-art C compilers won't produce good code without this.
 */
 
+/* In non-GC64 builds setnilV only writes the tag. Canonicalize the
+** whole empty key so a dead key never looks like a free collision slot. */
+#if LUA_COMPAT_DEADKEY && !LJ_GC64
+#define tab_clear_key(k) ((k)->u64 = ~(uint64_t)0)
+#define tab_free_key(k) ((k)->u64 == ~(uint64_t)0)
+#else
+#define tab_clear_key(k) setnilV(k)
+#define tab_free_key(k) tvisnil(k)
+#endif
+
 /* Clear hash part of table. */
 static LJ_AINLINE void clearhpart(GCtab *t)
 {
@@ -63,7 +73,7 @@ static LJ_AINLINE void clearhpart(GCtab *t)
   for (i = 0; i <= hmask; i++) {
     Node *n = &node[i];
     setmref(n->next, NULL);
-    setnilV(&n->key);
+    tab_clear_key(&n->key);
     setnilV(&n->val);
   }
 }
@@ -147,7 +157,11 @@ GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
 /* The API of this function conforms to lua_createtable(). */
 GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
 {
-  return lj_tab_new(L, a ? a+1 : 0, hsize2hbits(h));
+  GCtab *t = lj_tab_new(L, a ? a+1 : 0, hsize2hbits(h));
+#if LUA_COMPAT_TABLE_ITERATION
+  if (h == 1) tab_singleton(t);
+#endif
+  return t;
 }
 
 #if LJ_HASJIT
@@ -274,7 +288,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     TValue *array = tvref(t->array);
     uint32_t i;
     t->asize = asize;  /* Note: This 'shrinks' even colocated arrays. */
+#if LUA_COMPAT_TABLE_ITERATION
+    for (i = asize ? asize : 1; i < oldasize; i++)  /* Reinsert old array values (1-based). */
+#else
     for (i = asize; i < oldasize; i++)  /* Reinsert old array values. */
+#endif
       if (!tvisnil(&array[i]))
 	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
     /* Physically shrink only separated arrays. */
@@ -301,10 +319,17 @@ static uint32_t countint(cTValue *key, uint32_t *bins)
   if (tvisnum(key)) {
     int64_t i64;
     int32_t k;
+#if LUA_COMPAT_TABLE_ITERATION
+    if (lj_num2int_cond(numV(key), i64, k, (uint32_t)(i64 - 1) < LJ_MAX_ASIZE - 1)) {
+      bins[(k == 1 ? 0 : 1 + lj_fls((uint32_t)(k - 1)))]++;
+      return 1;
+    }
+#else
     if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < LJ_MAX_ASIZE)) {
       bins[(k > 2 ? lj_fls((uint32_t)(k-1)) : 0)]++;
       return 1;
     }
+#endif
   }
   return 0;
 }
@@ -313,6 +338,23 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
 {
   uint32_t na, b, i;
   if (t->asize == 0) return 0;
+#if LUA_COMPAT_TABLE_ITERATION
+  for (na = 0, i = 1, b = 0; b < LJ_MAX_ABITS; b++) {
+    uint32_t n, top = 1u << b;
+    TValue *array;
+    if (top >= t->asize) {
+      top = t->asize - 1;
+      if (i > top)
+	break;
+    }
+    array = tvref(t->array);
+    for (n = 0; i <= top; i++)
+      if (!tvisnil(&array[i]))
+	n++;
+    bins[b] += n;
+    na += n;
+  }
+#else
   for (na = i = b = 0; b < LJ_MAX_ABITS; b++) {
     uint32_t n, top = 2u << b;
     TValue *array;
@@ -328,6 +370,7 @@ static uint32_t countarray(const GCtab *t, uint32_t *bins)
     bins[b] += n;
     na += n;
   }
+#endif
   return na;
 }
 
@@ -349,11 +392,19 @@ static uint32_t counthash(const GCtab *t, uint32_t *bins, uint32_t *narray)
 static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
 {
   uint32_t b, sum, na = 0, sz = 0, nn = *narray;
+#if LUA_COMPAT_TABLE_ITERATION
+  for (b = 0, sum = 0; 2*nn > (1u<<b) && sum != nn; b++)
+    if (bins[b] > 0 && 2*(sum += bins[b]) > (1u<<b)) {
+      sz = (1u<<b) + 1;
+      na = sum;
+    }
+#else
   for (b = 0, sum = 0; 2*nn > (1u<<b) && sum != nn; b++)
     if (bins[b] > 0 && 2*(sum += bins[b]) > (1u<<b)) {
       sz = (2u<<b)+1;
       na = sum;
     }
+#endif
   *narray = sz;
   return na;
 }
@@ -370,6 +421,9 @@ static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
   na = bestasize(bins, &asize);
   total -= na;
   lj_tab_resize(L, t, asize, hsize2hbits(total));
+#if LUA_COMPAT_TABLE_ITERATION
+  if (total == 1) tab_singleton(t);
+#endif
 }
 
 #if LJ_DS_PARSER_TABLE_PATCH
@@ -400,7 +454,17 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
 
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
 {
+#if LUA_COMPAT_TABLE_ITERATION
+  /* Array-only growth rebuilds the hash with a fresh free cursor. Only
+  ** a logical singleton has an exhausted cursor AND an unused node. */
+  Node *base = noderef(t->node);
+  int single = t->hmask == 1 && getfreetop(t, base) == base &&
+               (tab_free_key(&base[0].key) || tab_free_key(&base[1].key));
+#endif
   lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+#if LUA_COMPAT_TABLE_ITERATION
+  if (single) tab_singleton(t);
+#endif
 }
 
 /* -- Table getters ------------------------------------------------------- */
@@ -466,6 +530,21 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 {
   Node *n = hashkey(t, key);
+#if LUA_COMPAT_TABLE_ITERATION
+  /* A logical singleton must rehash even if the second key happens to
+  ** hit the unused physical slot. A full two-node table has no nil keys. */
+  if (t->hmask == 1 && tab_free_key(&n->key)) {
+    Node *base = noderef(t->node);
+    if (getfreetop(t, base) == base) {
+      Node *other = base + (n == base);
+      if (!tvisnil(&other->val)) {
+	rehashtab(L, t, key);
+	return lj_tab_set(L, t, key);
+      }
+      tab_clear_key(&other->key);
+    }
+  }
+#endif
   if (!tvisnil(&n->val) || t->hmask == 0) {
     Node *nodebase = noderef(t->node);
     Node *collide, *freenode = getfreetop(t, nodebase);
@@ -476,7 +555,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 	rehashtab(L, t, key);  /* Rehash table. */
 	return lj_tab_set(L, t, key);  /* Retry key insertion. */
       }
-    } while (!tvisnil(&(--freenode)->key));
+    } while (!tab_free_key(&(--freenode)->key));
     setfreetop(t, nodebase, freenode);
     lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
     collide = hashkey(t, &n->key);
@@ -612,20 +691,28 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
   TValue tmp;
   if (tvisint(key)) {
     int32_t k = intV(key);
-    if ((uint32_t)k < t->asize)
+    if (inarray(t, k))
       return (uint32_t)k + 1;
     setnumV(&tmp, (lua_Number)k);
     key = &tmp;
   } else if (tvisnum(key)) {
     int64_t i64;
     int32_t k;
+#if LUA_COMPAT_TABLE_ITERATION
+    if (lj_num2int_cond(numV(key), i64, k, i64 > 0 && (uint32_t)i64 < t->asize))
+#else
     if (lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < t->asize))
+#endif
       return (uint32_t)k + 1;
   }
   if (!tvisnil(key)) {
     Node *n = hashkey(t, key);
     do {
-      if (lj_obj_equal(&n->key, key))
+      if (lj_obj_equal(&n->key, key)
+#if LUA_COMPAT_DEADKEY
+	  || (tvisgcv(key) && n->key.u64 == tab_deadbits(key))
+#endif
+	 )
 	return t->asize + (uint32_t)((n+1) - noderef(t->node));
     } while ((n = nextnode(n)));
     if (key->u32.hi == LJ_KEYINDEX)  /* Despecialized ITERN while running. */

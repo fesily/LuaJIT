@@ -45,6 +45,14 @@ option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." 
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
+option(LUA_COMPAT_TABLE_ITERATION "Enable Lua 5.1 table iteration on x64." ON)
+option(LUA_COMPAT_DEADKEY "Mark deleted collectible keys during GC." OFF)
+if(NOT LUA_COMPAT_TABLE_ITERATION)
+  add_definitions(-DLUA_COMPAT_TABLE_ITERATION=0)
+endif()
+if(LUA_COMPAT_DEADKEY)
+  add_definitions(-DLUA_COMPAT_DEADKEY=1)
+endif()
 option(LUA_COMPAT_VARARG_N "Enable legacy Lua 5.1 arg.n population." OFF)
 option(LUAJIT_ENABLE_FSANITIZE "Enable fsanitize" OFF)
 option(LUAJIT_NUMMODE "num mode" 2)
@@ -976,3 +984,22 @@ MACRO(LUA_ADD_EXECUTABLE luajit_target)
   LUAJIT_add_custom_commands(${luajit_target} ${ARGN})
   add_executable(${luajit_target} ${target_srcs})
 ENDMACRO(LUA_ADD_EXECUTABLE luajit_target)
+
+if(LUA_COMPAT_TABLE_ITERATION AND LJ_TARGET_X64 AND NOT LUAJIT_DISABLE_JIT)
+  foreach(_variant default arenagc)
+    set(_vm luajit)
+    if(_variant STREQUAL "arenagc")
+      set(_vm luajit-arenagc)
+    endif()
+    foreach(_mode off on)
+      add_test(NAME iteration_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/regression.lua
+          ${CMAKE_CURRENT_BINARY_DIR}/variants/${_variant}/vmdef.lua)
+      add_test(NAME constructors_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/constructors.lua)
+      add_test(NAME deadkey_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/deadkey.lua
+          $<IF:$<BOOL:${LUA_COMPAT_DEADKEY}>,on,off>)
+    endforeach()
+  endforeach()
+endif()

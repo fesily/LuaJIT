@@ -1435,6 +1435,29 @@ static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
   emitir(IRTGI(IR_ABC), asizeref, ikey);  /* Emit regular bounds check. */
 }
 
+#if LUA_COMPAT_TABLE_ITERATION
+/* Prove a positive lower bound for common one-based index expressions.
+** The regular ABC still checks the upper bound. */
+static int rec_idx_positive(jit_State *J, TRef key)
+{
+  IRRef ref = tref_ref(key);
+  IRIns *ir = IR(ref);
+  int32_t ofs = 0;
+  if (ir->o == IR_KINT) return ir->i > 0;
+  if (ir->o == IR_ADD && irref_isk(ir->op2)) {
+    ofs = IR(ir->op2)->i;
+    ref = ir->op1;
+    ir = IR(ref);
+  }
+  if (ir->o == IR_BAND && irref_isk(ir->op2) && ofs > 0)
+    return (uint32_t)IR(ir->op2)->i <= (uint32_t)(INT32_MAX-ofs);
+  if (ref == J->scev.idx && J->scev.dir && J->scev.start &&
+      irt_isint(J->scev.t) && ir->o == IR_SLOAD)
+    return (int64_t)IR(J->scev.start)->i + ofs > 0;
+  return 0;
+}
+#endif
+
 /* Record indexed key lookup. */
 static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 			IRType1 *rbguard)
@@ -1458,6 +1481,33 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
     if ((MSize)k < LJ_MAX_ASIZE) {  /* Potential array key? */
       TRef ikey = lj_opt_narrow_index(J, key);
       TRef asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+#if LUA_COMPAT_TABLE_ITERATION
+      if (k > 0 && (MSize)k < t->asize) {  /* Currently an array key (1-based)? */
+	TRef arrayref;
+	if (rec_idx_positive(J, ikey)) {
+	  rec_idx_abc(J, asizeref, ikey, t->asize);
+	} else {
+	  /* One unsigned comparison covers both bounds. Keep the
+	  ** underflow guard on the loop-invariant array size. */
+	  TRef minusone = lj_ir_kint(J, -1);
+	  TRef limit, offset;
+	  emitir(IRTGI(IR_GT), asizeref, lj_ir_kint(J, 0));
+	  limit = emitir(IRTI(IR_ADD), asizeref, minusone);
+	  offset = emitir(IRTI(IR_ADD), ikey, minusone);
+	  emitir(IRTGI(IR_ABC), limit, offset);
+	}
+	arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+	return emitir(IRT(IR_AREF, IRT_PGC), arrayref, ikey);
+      } else {  /* Currently not in array (may be an array extension or key 0)? */
+	if (k == 0) {
+	  emitir(IRTGI(IR_EQ), ikey, lj_ir_kint(J, 0));
+	  key = lj_ir_knum_zero(J);  /* Guarded above, including -0. */
+	} else {
+	  emitir(IRTGI(IR_ULE), asizeref, ikey);  /* Inv. bounds check. */
+	}
+	/* And continue with the hash lookup. */
+      }
+#else
       if ((MSize)k < t->asize) {  /* Currently an array key? */
 	TRef arrayref;
 	rec_idx_abc(J, asizeref, ikey, t->asize);
@@ -1469,6 +1519,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 	  key = lj_ir_knum_zero(J);  /* Canonicalize 0 or +-0.0 to +0.0. */
 	/* And continue with the hash lookup. */
       }
+#endif
     } else if (!tref_isk(key)) {
       /* We can rule out const numbers which failed the integerness test
       ** above. But all other numbers are potential array keys.
@@ -1730,6 +1781,25 @@ int lj_record_next(jit_State *J, RecordIndex *ix)
   }
 }
 
+#if LUA_COMPAT_TABLE_ITERATION
+/* Only straight-line initialization of a fresh list may precede TSETM.
+** No observer, size load or intervening guard can see a larger array. */
+static int rec_list_init(jit_State *J, IRRef ref)
+{
+  if (IR(ref)->o != IR_TNEW) return 0;
+  while (++ref < J->cur.nins) {
+    IRIns *ir = IR(ref);
+    if (irt_isguard(ir->t)) return 0;
+    switch (ir->o) {
+    case IR_FLOAD: if (ir->op2 != IRFL_TAB_ARRAY) return 0; break;
+    case IR_AREF: case IR_ASTORE: case IR_CONV: break;
+    default: return 0;
+    }
+  }
+  return 1;
+}
+#endif
+
 static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
 {
   RecordIndex ix;
@@ -1737,6 +1807,22 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
   GCtab *t = tabV(&basev[ra-1]);
   settabV(J->L, &ix.tabv, t);
   ix.tab = getslot(J, ra-1);
+#if LUA_COMPAT_TABLE_ITERATION
+  /* TSETM grows the array before copying results, even across holes.
+  ** Individual NEWREFs can give different lengths and traversal order.
+  ** For a fresh list TNEW (e.g. {...}), specialize only this trace's
+  ** allocation to the recorded result count. Leave bytecode untouched. */
+  if (rn > ra && (MSize)i + (rn-ra) > t->asize) {
+    IRRef ref = tref_ref(ix.tab);
+    MSize size = (MSize)i + (rn-ra);
+    if (!t->hmask && size <= 0xffff && rec_list_init(J, ref)) {
+      lj_tab_reasize(J->L, t, size-1);
+      IR(ref)->op1 = (IRRef1)size;
+    } else {
+      lj_trace_err(J, LJ_TRERR_NYITMIX);
+    }
+  }
+#endif
   ix.idxchain = 0;
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
   if ((J->flags & JIT_F_OPT_SINK)) {
