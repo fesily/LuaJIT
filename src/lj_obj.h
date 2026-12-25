@@ -543,6 +543,9 @@ typedef struct GCtab {
   GCHeader;
   uint8_t nomm;		/* Negative cache for fast metamethods. */
   int8_t colo;		/* Array colocation. */
+#if LJ_OPT_HASH_COLO
+  uint8_t hcolo;	/* Original inline node count in GC64 padding. */
+#endif
   MRef array;		/* Array part. */
   /* 8B before metatable: classic gclist; HASGCMARK dead pad so
   ** offsetof(GCtab, metatable) == offsetof(GCudata, metatable) (vm_x64.dasc). */
@@ -561,6 +564,16 @@ typedef struct GCtab {
 } GCtab;
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
+#if LJ_OPT_HASH_COLO
+LJ_STATIC_ASSERT(sizeof(GCtab) == 64 && offsetof(GCtab, array) == 16);
+/* The sign bit records array separation. Both original capacities remain
+** part of the allocation even after either part has moved. */
+#define tab_inlinenodes(t) \
+  ((Node *)((char *)(t) + sizetabcolo((uint32_t)(t)->colo & 0x7f)))
+#define tab_inlinehash(t, n) ((t)->hcolo && (n) == tab_inlinenodes(t))
+#define tab_allocsize(t) \
+  (sizetabcolo((uint32_t)(t)->colo & 0x7f) + (t)->hcolo*sizeof(Node))
+#endif
 #define tabref(r)	((GCtab *)gcref((r)))
 #define noderef(r)	(mref((r), Node))
 #define nextnode(n)	(mref((n)->next, Node))
