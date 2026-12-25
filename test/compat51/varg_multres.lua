@@ -35,3 +35,27 @@ end
 -- More results than the recorder's slot limit must fall back safely.
 local many = {n=260, [1]="first", [260]="last"}
 forward(many, 0, unpack(many, 1, many.n))
+
+-- Large-arity trace exit with minimal stack headroom (fresh coroutine stack).
+do
+  local function g(x, y)
+    if x == 180 then return "exit" end
+    return (x or 0) + (y or 0)
+  end
+  local function f(n, ...)
+    local last
+    for i = 1, n do
+      local ok, res = pcall(g, i, ...)
+      assert(ok)
+      last = res
+    end
+    return last
+  end
+  local args = {}
+  for i = 1, 160 do args[i] = i end
+  local co = coroutine.create(function(...)
+    return f(200, ...)
+  end)
+  local ok, res = coroutine.resume(co, unpack(args, 1, 160))
+  assert(ok and res == 201)
+end

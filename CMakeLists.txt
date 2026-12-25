@@ -699,7 +699,7 @@ function(add_luajit_variant)
   set(varg_test "${LUAJIT_DIR}/test/compat51/varg_multres.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres
     COMMAND ${LJVAR_EXE_TARGET} "${varg_test}")
-  if(NOT LUAJIT_DISABLE_JIT)
+  if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${varg_test}")
     add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres_ir
