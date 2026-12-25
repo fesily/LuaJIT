@@ -596,7 +596,7 @@ LJFOLDF(bufput_bufstr)
 	fleft->prev == hdr &&
 	fleft->op1 == IR(hdr)->op1 &&
 	!(irt_isphi(fright->t) && IR(hdr)->prev) &&
-	(!LJ_HASBUFFER || J->chain[IR_CALLA] < hdr)) {
+	((!LJ_HASBUFFER && !LJ_OPT_STRING_CASE) || J->chain[IR_CALLA] < hdr)) {
       IRRef ref = fins->op1;
       IR(ref)->op2 = IRBUFHDR_APPEND;  /* Modify BUFHDR. */
       IR(ref)->op1 = fright->op1;

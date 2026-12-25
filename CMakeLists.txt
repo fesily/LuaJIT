@@ -698,7 +698,7 @@ function(add_luajit_variant)
   set(case_test "${LUAJIT_DIR}/test/compat51/string_case.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_string_case
     COMMAND ${LJVAR_EXE_TARGET} "${case_test}")
-  if(NOT LUAJIT_DISABLE_JIT)
+  if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_case_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${case_test}")
     add_test(NAME ${LJVAR_EXE_TARGET}_string_case_ir
