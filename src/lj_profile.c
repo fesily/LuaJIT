@@ -155,6 +155,10 @@ void LJ_FASTCALL lj_profile_interpreter(lua_State *L)
     profile_unlock(ps);
     ps->cb(ps->data, L, samples, ps->vmstate);  /* Invoke user callback. */
     profile_lock(ps);
+#if LJ_HASJIT && LJ_OPT_HOOK_REPATCH
+    if ((mask & HOOK_EVENTMASK) || (g->hookmask & HOOK_EVENTMASK))
+      lj_trace_hookpatch(G2J(g), mask & HOOK_EVENTMASK);
+#endif
     mask |= (g->hookmask & HOOK_PROFILE);
   }
   g->hookmask = mask;

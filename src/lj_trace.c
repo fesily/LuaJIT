@@ -238,6 +238,56 @@ static void trace_unpatch(jit_State *J, GCtrace *T)
   }
 }
 
+#if LJ_OPT_HOOK_REPATCH
+/* Synchronous hook transitions only. The saved word belongs to the trace.
+** Never keep a separate list of PCs or trace numbers across collection. */
+void lj_trace_hookpatch(jit_State *J, int enable)
+{
+  MSize i;
+  for (i = 1; i < J->sizetrace; i++) {
+    GCtrace *T = traceref(J, i);
+    GCproto *pt;
+    BCIns *pc;
+    if (!T || T == &J->cur || T->root || T->traceno != i ||
+        (!enable && !T->hookins) || gc_obj_isdead(J2G(J), obj2gco(T)))
+      continue;
+    pt = &gcref(T->startpt)->pt;
+    pc = mref(T->startpc, BCIns);
+    if (enable) {
+      BCOp op = bc_op(*pc);
+      /* A recording can temporarily expose the original instruction.
+      ** Transfer its pending restoration before abort cleanup runs. */
+      if (J->patchpc == pc && bc_d(J->patchins) == i) {
+        if (*pc == T->startins) T->hookins = J->patchins;
+        J->patchpc = NULL;
+        continue;
+      }
+      /* Only the installed owner can claim a site. A flushed root may
+      ** still exist in the trace array until the next collection. */
+      if ((op == BC_JFORL || op == BC_JITERL || op == BC_JLOOP ||
+           op == BC_JFUNCF) && bc_d(*pc) == i) {
+        T->hookins = *pc;
+        trace_unpatch(J, T);
+      }
+    } else {
+      BCIns ins = T->hookins;
+      T->hookins = 0;
+      /* Respect invalidation, changed bytecode (e.g. ISNEXT fallback),
+      ** and prototype-local JIT policy. */
+      if (bc_d(ins) != i || !pt->trace || (pt->flags & PROTO_NOJIT) ||
+          *pc != T->startins)
+        continue;
+      if (bc_op(ins) == BC_JFORL) {
+        BCIns *init = pc + bc_j(T->startins);
+        if (bc_op(*init) != BC_FORI || init + bc_j(*init) != pc) continue;
+        setbc_op(init, BC_JFORI);
+      }
+      *pc = ins;
+    }
+  }
+}
+#endif
+
 /* Flush a root trace. */
 static void trace_flushroot(jit_State *J, GCtrace *T)
 {
@@ -248,6 +298,11 @@ static void trace_flushroot(jit_State *J, GCtrace *T)
   if (pt->trace == T->traceno) {  /* Trace is first in chain. Easy. */
     pt->trace = T->nextroot;
 unpatch:
+#if LJ_OPT_HOOK_REPATCH
+    T->hookins = 0;  /* Cancel restoration even if the trace stays alive. */
+    if (J->patchpc == mref(T->startpc, BCIns) && bc_d(J->patchins) == T->traceno)
+      J->patchpc = NULL;
+#endif
     /* Unpatch modified bytecode only if the trace has not been flushed. */
     trace_unpatch(J, T);
   } else if (pt->trace) {  /* Otherwise search in chain of root traces. */
@@ -509,6 +564,12 @@ static void trace_start(jit_State *J)
     J->exitno = exitno;
   );
   lj_record_setup(J);
+#if LJ_OPT_HOOK_REPATCH
+  /* A trace-start observer can install a hook. ITERN setup overwrites
+  ** the asynchronous abort state, so recheck after setup initializes PC. */
+  if (J2G(J)->hookmask & HOOK_EVENTMASK)
+    lj_trace_err(J, LJ_TRERR_RECERR);
+#endif
 }
 
 /* Stop tracing. */
@@ -730,6 +791,11 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
 	J->parent = parent;
 	J->exitno = exitno;
       );
+#if LJ_OPT_HOOK_REPATCH
+      /* A record observer may have unpatched the current instruction. */
+      if (J2G(J)->hookmask & HOOK_EVENTMASK)
+        lj_trace_err(J, LJ_TRERR_RECERR);
+#endif
       lj_record_ins(J);
       break;
 
@@ -793,6 +859,12 @@ void lj_trace_ins(jit_State *J, const BCIns *pc)
     J->state = LJ_TRACE_ERR;
 }
 
+#if LJ_OPT_HOOK_REPATCH
+#define TRACE_BLOCKED (HOOK_GC|HOOK_VMEVENT|HOOK_EVENTMASK)
+#else
+#define TRACE_BLOCKED (HOOK_GC|HOOK_VMEVENT)
+#endif
+
 /* A hotcount triggered. Start recording a root trace. */
 void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
 {
@@ -802,7 +874,7 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
   hotcount_set(J2GG(J), pc, J->param[JIT_P_hotloop]*HOTCOUNT_LOOP);
   /* Only start a new trace if not recording or inside __gc call or vmevent. */
   if (J->state == LJ_TRACE_IDLE &&
-      !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
+      !(J2G(J)->hookmask & TRACE_BLOCKED)) {
     J->parent = 0;  /* Root trace. */
     J->exitno = 0;
     J->state = LJ_TRACE_START;
@@ -815,7 +887,7 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc)
 static void trace_hotside(jit_State *J, const BCIns *pc)
 {
   SnapShot *snap = &traceref(J, J->parent)->snap[J->exitno];
-  if (!(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT)) &&
+  if (!(J2G(J)->hookmask & TRACE_BLOCKED) &&
       isluafunc(curr_func(J->L)) &&
       snap->count != SNAPCOUNT_DONE &&
       ++snap->count >= J->param[JIT_P_hotexit]) {
@@ -831,7 +903,7 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
 {
   /* Only start a new trace if not recording or inside __gc call or vmevent. */
   if (J->state == LJ_TRACE_IDLE &&
-      !(J2G(J)->hookmask & (HOOK_GC|HOOK_VMEVENT))) {
+      !(J2G(J)->hookmask & TRACE_BLOCKED)) {
     J->parent = 0;  /* Have to treat it like a root trace. */
     /* J->exitno is set to the invoking trace. */
     J->state = LJ_TRACE_START;
