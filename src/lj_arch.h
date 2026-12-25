@@ -743,6 +743,14 @@
 #define LUAJIT_ENABLE_FIN_UDATA_COMPAT	1
 #endif
 
+/* Drain one grayagain generation during incremental propagation. */
+#ifndef LJ_OPT_GC_GRAYAGAIN
+#define LJ_OPT_GC_GRAYAGAIN 0
+#endif
+#if LJ_OPT_GC_GRAYAGAIN && LJ_HASGCMARK
+#error "LJ_OPT_GC_GRAYAGAIN requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+
 #ifndef LJ_TARGET_UNALIGNED
 #define LJ_TARGET_UNALIGNED	0
 #endif

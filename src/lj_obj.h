@@ -711,6 +711,8 @@ typedef struct GCState {
   uint8_t gccycle;	/* GC cycle counter. */
 #if LJ_HASGCMARK
   uint8_t gcmarkflags;	/* Phase 3: only GCF_MEMPROF (bit3) when enabled; bits 0-2 free. */
+#elif LJ_OPT_GC_GRAYAGAIN
+  uint8_t remarked;	/* One incremental grayagain pass per cycle. */
 #else
   uint8_t unused0;
 #endif
