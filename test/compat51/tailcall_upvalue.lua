@@ -317,8 +317,10 @@ local function dump_case()
   if force_off then jit.off(wrapper, true) end
   local blob = string.dump(wrapper)
   if jit then
-    assert(blob:byte(4) == 0x81, "retained C-tail dump version")
-    for _, version in ipairs({2, 0x80}) do
+    local ver = blob:byte(4)
+    assert(ver == 0x81 or ver == 0x89, "retained C-tail dump version")
+    local older = ver == 0x89 and {2, 0x80, 0x81, 0x88} or {2, 0x80}
+    for _, version in ipairs(older) do
       local old = blob:sub(1, 3) .. string.char(version) .. blob:sub(5)
       local rejected, message = loadstring(old)
       assert(rejected == nil and message:find("incompatible bytecode", 1, true),
