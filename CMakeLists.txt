@@ -792,13 +792,13 @@ function(add_luajit_variant)
     set(remove_test "${LUAJIT_DIR}/test/compat51/table_remove.lua")
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove
       COMMAND ${LJVAR_EXE_TARGET} "${remove_test}")
-    if(NOT LUAJIT_DISABLE_JIT)
+    if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
     endif()
-  elseif(NOT LUAJIT_DISABLE_JIT)
+  elseif(LJ_HASJIT_1)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
