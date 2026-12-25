@@ -909,6 +909,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Record VARG with multiple results entering the trace from the caller. */
+#ifndef LJ_OPT_VARG_MULTRES
+#define LJ_OPT_VARG_MULTRES LJ_DS
+#endif
+
 #ifndef LJ_UNPACK_PATCH
 #define LJ_UNPACK_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
