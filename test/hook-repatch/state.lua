@@ -84,4 +84,60 @@ debug.sethook()
 assert(switched and not u.traceinfo(1))
 run()
 assert(u.traceinfo(1))
+-- Reconcile trace patch state when jit.profile restores hookmask.
+do
+  local profile = require("jit.profile")
+  local util = require("jit.util")
+  local function hot(n)
+    local s = 0
+    for i = 1, n do s = s + i end
+    return s
+  end
+  jit.flush()
+  assert(hot(5000) == 12502500)
+  local before = 0
+  while util.traceinfo(before + 1) do before = before + 1 end
+  assert(before >= 1)
+  -- Case A: profile callback installs a hook when none was active; restore must repatch.
+  local fired = false
+  profile.start("i1", function()
+    if not fired then
+      fired = true
+      debug.sethook(function() end, "l")
+    end
+  end)
+  for _ = 1, 200000 do
+    if fired then break end
+    hot(5000)
+  end
+  profile.stop()
+  assert(fired, "profile callback did not fire (case A)")
+  local after = 0
+  assert(hot(5000) == 12502500)
+  while util.traceinfo(after + 1) do after = after + 1 end
+  assert(after == before, "profile restore left traces unpatched: " .. before .. " vs " .. after)
+  -- Case B: active hook before profile; callback toggles hook off; restore must keep unpatched.
+  local hits = 0
+  debug.sethook(function() hits = hits + 1 end, "l")
+  local fired_b = false
+  profile.start("i1", function()
+    if not fired_b then
+      fired_b = true
+      debug.sethook(function() end, "l")
+      debug.sethook()
+    end
+  end)
+  for _ = 1, 20000 do
+    if fired_b then break end
+    hot(200)
+  end
+  profile.stop()
+  assert(fired_b, "profile callback did not fire (case B)")
+  -- Re-register the hook function (callback cleared hookf while profile restored mask).
+  debug.sethook(function() hits = hits + 1 end, "l")
+  local hits_before = hits
+  assert(hot(200) == 20100)
+  debug.sethook()
+  assert(hits > hits_before, "hook missed events after profile restore")
+end
 print("state OK")

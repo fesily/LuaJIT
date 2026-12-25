@@ -353,7 +353,7 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   g->hookmask = (uint8_t)((g->hookmask & ~HOOK_EVENTMASK) | mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
 #if LJ_HASJIT && LJ_OPT_HOOK_REPATCH
-  if (!async_hook && ((mask == 0) != (oldevents == 0)))
+  if (!async_hook && (mask != 0 || oldevents != 0))
     lj_trace_hookpatch(G2J(g), mask);
 #endif
   lj_dispatch_update(g, 0);
