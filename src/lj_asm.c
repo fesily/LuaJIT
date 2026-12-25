@@ -37,6 +37,15 @@
 
 /* -- Assembler state and common macros ----------------------------------- */
 
+/* Only the SysV x64 GC64 scalar backend provides split-lane copies. */
+#if defined(LJ_OPT_SIDE_COALESCE) && LJ_OPT_SIDE_COALESCE && \
+    LJ_TARGET_X64 && LJ_GC64 && \
+    !LJ_ABI_WIN && !LJ_DUALNUM
+#define LJ_SIDE_QUEUE 1
+#else
+#define LJ_SIDE_QUEUE 0
+#endif
+
 /* Assembler state. */
 typedef struct ASMState {
   RegCost cost[RID_MAX];  /* Reference and blended allocation cost for regs. */
@@ -108,6 +117,9 @@ typedef struct ASMState {
   intptr_t krefk[RID_NUM_KREF];
 #endif
   IRRef1 phireg[RID_MAX];  /* PHI register references. */
+#if LJ_SIDE_QUEUE
+  IRRef1 parent_spill_owner[128];  /* One owner per aligned pair. */
+#endif
   uint16_t parentmap[LJ_MAX_JSLOTS];  /* Parent instruction to RegSP map. */
 } ASMState;
 
@@ -432,6 +444,35 @@ static int32_t ra_spill(ASMState *as, IRIns *ir)
   lj_assertA(ir >= as->ir + REF_TRUE,
 	     "spill of K%03d", REF_BIAS - (int)(ir - as->ir));
   if (!ra_hasspill(slot)) {
+#if LJ_SIDE_QUEUE
+    /* Inherit matching double slots without reserving a register. */
+    if (as->parent && irt_isnum(ir->t) &&
+        ir >= IR(REF_FIRST) && ir <= IR(as->stopins)) {
+      int ps = regsp_spill(as->parentmap[ir-IR(REF_FIRST)]);
+      if (ps && as->parent_spill_owner[ps/2] == (IRRef)(ir-as->ir)) {
+        ir->s = (uint8_t)ps;
+        return sps_scale(ps);
+      }
+    }
+    if (as->parent && (irt_is64(ir->t) || !as->oddspill)) {
+      while (as->evenspill < 256 && as->parent_spill_owner[as->evenspill/2])
+        as->evenspill += 2;
+      if (as->evenspill >= 256) {
+        /* Reclaim an unused parent spill reservation before overflowing. */
+        unsigned k;
+        for (k = (SPS_FIRST+1)/2; k < 128; k++) {
+          IRRef owner = as->parent_spill_owner[k];
+          if (owner && !ra_hasspill(IR(owner)->s)) {
+            as->parent_spill_owner[k] = 0;
+            slot = (int32_t)(2*k);
+            if (!irt_is64(ir->t)) as->oddspill = slot+1;
+            ir->s = (uint8_t)slot;
+            return sps_scale(slot);
+          }
+        }
+      }
+    }
+#endif
     if (irt_is64(ir->t)) {
       slot = as->evenspill;
       as->evenspill += 2;
@@ -1931,6 +1972,73 @@ static void asm_head_root(ASMState *as)
   as->T->topslot = gcref(as->T->startpt)->pt.framesize;
 }
 
+#if LJ_SIDE_QUEUE
+#define SIDE_MEM (2*RID_MAX)
+#define SIDE_OFS(x) sps_scale((int)(x)-SIDE_MEM)
+#include "lj_side_x64.h"
+#include "lj_side.h"
+
+static void asm_head_side(ASMState *as)
+{
+  SidePlan plan;
+  unsigned i, end = 0, count = 0;
+  int conflict = 0;
+  IRIns *irp = &as->parent->ir[REF_BASE];
+  RegSet pallow = RSET_GPR;
+  Reg pbase;
+  int32_t delta;
+  if (as->snapno && as->topslot > as->parent->topslot)
+    asm_snap_alloc(as, 0);
+  pbase = asm_head_side_base(as, irp);
+  if (pbase != RID_NONE) rset_clear(pallow, pbase);
+  delta = asm_stack_adjust(as) - (int32_t)as->parent->spadjust;
+  if (delta < 0) delta = 0;
+  as->T->spadjust = (uint16_t)(as->parent->spadjust+delta);
+  /* Reuse the bitset as a source footprint during the dependency scan. */
+  memset(plan.active, 0, sizeof(plan.active));
+  for (i = REF_FIRST; i <= as->stopins; i++) {
+    IRIns *ir = IR(i);
+    RegSP rs = as->parentmap[i-REF_FIRST];
+    unsigned ps = regsp_spill(rs);
+    unsigned src = ps ? SIDE_MEM+ps+delta/4 : 2*regsp_reg(rs);
+    unsigned k;
+    if (!ps && src/2 < RID_MIN_FPR) rset_clear(pallow, src/2);
+    if (!ra_used(ir)) continue;
+    if (!ps && (src >= SIDE_MEM || (src/2 >= RID_MIN_FPR) != !!irt_isfp(ir->t)))
+      lj_trace_err(as->J, LJ_TRERR_NYICOAL);
+    if (ra_hasreg(ir->r)) ra_free(as, ir->r);
+    for (k = 0; k < 2; k++) {
+      unsigned dst, width = irt_is64(ir->t) ? 2 : 1;
+      if (k ? !ra_hasspill(ir->s) : !ra_hasreg(ir->r)) continue;
+      dst = k ? SIDE_MEM+ir->s : 2*ir->r;
+      if (src == dst) continue;
+      if (dst+width > SIDE_N || (width == 2 && ((src|dst)&1)))
+        lj_trace_err(as->J, LJ_TRERR_NYICOAL);
+      if (dst+width > end) end = dst+width;
+      /* Record only real moves. A register write kills its upper lane,
+      ** even for a 32-bit target. The emitter runs in reverse order. */
+      if (!conflict) {
+        uint32_t bits = SIDE_BIT(dst)*((!k || width == 2) ? 3u : 1u);
+        conflict = (plan.active[dst>>5] & bits) != 0;
+        if (src < SIDE_N)
+          plan.active[src>>5] |= SIDE_BIT(src)*(width == 2 ? 3u : 1u);
+      }
+      plan.order[count++] = (uint16_t)dst;
+      plan.from[dst] = (uint16_t)src;
+      plan.owner[dst] = (IRRef1)i;
+    }
+  }
+  if (!conflict) {
+    for (i = 0; i < count; i++) {
+      unsigned d = plan.order[i];
+      side_transfer(as, IR(plan.owner[d]), plan.from[d], d, 0);
+    }
+  } else {
+    side_queue(as, &plan, count, end);
+  }
+  emit_setvmstate(as, (int32_t)as->T->traceno);
+  emit_spsub(as, delta);
+#else
 /* Head of a side trace.
 **
 ** The current simplistic algorithm requires that all slots inherited
@@ -2096,6 +2204,7 @@ static void asm_head_side(ASMState *as)
     /* Continue with coalescing to fix up the broken cycle(s). */
   }
 
+#endif
   /* Inherit top stack slot already checked by parent trace. */
   as->T->topslot = as->parent->topslot;
   if (as->topslot > as->T->topslot) {  /* Need to check for higher slot? */
@@ -2464,6 +2573,17 @@ static void asm_setup_regsp(ASMState *as)
     as->oddspill = as->evenspill++;
   else
     as->oddspill = 0;
+#if LJ_SIDE_QUEUE
+  if (as->parent) {
+    IRRef i;
+    memset(as->parent_spill_owner, 0, sizeof(as->parent_spill_owner));
+    for (i = REF_FIRST; i <= as->stopins; i++) {
+      unsigned s = regsp_spill(as->parentmap[i-REF_FIRST]);
+      if (s >= as->evenspill && !(s&1) && irt_isnum(IR(i)->t))
+        as->parent_spill_owner[s/2] = (IRRef1)i;
+    }
+  }
+#endif
 }
 
 /* -- Assembler core ------------------------------------------------------ */
