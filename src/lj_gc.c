@@ -65,6 +65,11 @@ static void gc_mark(global_State *g, GCobj *o)
   white2gray(o);
   if (LJ_UNLIKELY(gct == ~LJ_TUDATA)) {
     GCtab *mt = tabref(gco2ud(o)->metatable);
+#if LJ_OPT_UDATA_BITMAP
+    GCudata *ud = gco2ud(o);
+    UDBlock *b = mref(ud->udblock, UDBlock);
+    if (b) b->pending &= ~((uint64_t)1 << ud->udslot);
+#endif
     gray2black(o);  /* Userdata are never gray. */
     if (mt) gc_markobj(g, mt);
     gc_markobj(g, tabref(gco2ud(o)->env));
@@ -105,6 +110,11 @@ static void gc_mark_gcroot(global_State *g)
 /* Start a GC cycle and mark the root set. */
 static void gc_mark_start(global_State *g)
 {
+#if LJ_OPT_UDATA_BITMAP
+  UDBlock *b;
+  for (b = mref(g->gc.udblocks, UDBlock); b; b = b->older)
+    b->pending = b->active;  /* Also reset after an interrupted mark. */
+#endif
   setgcrefnull(g->gc.gray);
   setgcrefnull(g->gc.grayagain);
   setgcrefnull(g->gc.weak);
@@ -134,6 +144,56 @@ static void gc_mark_mmudata(global_State *g)
   }
 }
 
+#if LJ_OPT_UDATA_BITMAP
+/* Only the existing atomic boundary decides eligibility. No objects
+** move or leave the main list during the incremental mark. */
+size_t lj_gc_separateudata(global_State *g, int all)
+{
+  UDBlock *b = mref(g->gc.udblocks, UDBlock), *prev = NULL;
+  size_t m = 0;
+  while (b) {
+    UDBlock *older = b->older;
+    uint64_t bits = all ? b->active : b->pending;
+    while (bits) {
+      unsigned i = lj_fls64(bits);  /* Newest first within each block. */
+      uint64_t mask = (uint64_t)1 << i;
+      GCRef *p = b->link[i];
+      GCobj *o = gcref(*p);
+      GCudata *ud = gco2ud(o);
+      lj_assertG(ud->udslot == i && mref(ud->udblock, UDBlock) == b &&
+		 !isfinalized(ud), "invalid userdata index");
+      bits ^= mask;
+      if (!all && !iswhite(o)) continue;
+      b->active &= ~mask;
+      setmref(ud->udblock, NULL);
+      markfinalized(o);
+      if (lj_meta_fastg(g, tabref(ud->metatable), MM_gc)) {
+	GCobj *root = gcref(g->gc.mmudata);
+	m += sizeudata(ud);
+	*p = o->gch.nextgc;
+	lj_udata_relink(p);
+	if (root) {
+	  setgcrefr(o->gch.nextgc, root->gch.nextgc);
+	  setgcref(root->gch.nextgc, o);
+	} else {
+	  setgcref(o->gch.nextgc, o);
+	}
+	setgcref(g->gc.mmudata, o);
+      }
+    }
+    b->pending = 0;
+    if (!b->active) {
+      if (prev) prev->older = older;
+      else setmref(g->gc.udblocks, older);
+      lj_mem_freet(g, b);
+    } else {
+      prev = b;
+    }
+    b = older;
+  }
+  return m;
+}
+#else
 /* Separate userdata objects to be finalized to mmudata list. */
 size_t lj_gc_separateudata(global_State *g, int all)
 {
@@ -163,6 +223,7 @@ size_t lj_gc_separateudata(global_State *g, int all)
   }
   return m;
 }
+#endif
 
 /* -- Propagation phase --------------------------------------------------- */
 
@@ -430,6 +491,9 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive object");
       setgcrefr(*p, o->gch.nextgc);
+#if LJ_OPT_UDATA_BITMAP
+      if (o->gch.gct == ~LJ_TUDATA) lj_udata_relink(p);
+#endif
       if (o == gcref(g->gc.root))
 	setgcrefr(g->gc.root, o->gch.nextgc);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
@@ -616,6 +680,9 @@ static void gc_finalize(lua_State *L)
   /* Add userdata back to the main userdata list and make it white. */
   setgcrefr(o->gch.nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, o);
+#if LJ_OPT_UDATA_BITMAP
+  lj_udata_relink(&o->gch.nextgc);
+#endif
   gc_obj_makewhite(g, o);
   /* Resolve the __gc metamethod. */
   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
@@ -659,6 +726,13 @@ void lj_gc_freeall(global_State *g)
   /* Free everything, except super-fixed objects (the main thread). */
   g->gc.currentwhite = LJ_GC_WHITES | LJ_GC_SFIXED;
   gc_fullsweep(g, &g->gc.root);
+#if LJ_OPT_UDATA_BITMAP
+  while (mref(g->gc.udblocks, UDBlock)) {
+    UDBlock *b = mref(g->gc.udblocks, UDBlock);
+    setmref(g->gc.udblocks, b->older);
+    lj_mem_freet(g, b);
+  }
+#endif
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
     gc_sweepstr(g, &g->str.tab[i]);
 }
