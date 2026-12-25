@@ -2,7 +2,7 @@
 local function check(n, force)
   collectgarbage("collect")
   collectgarbage("stop")
-  local seen,keep,raised={}, {}, {}
+  local seen,keep,raised,bad={}, {}, {}, 0
   local wk=setmetatable({}, {__mode="k"})
   local wv=setmetatable({}, {__mode="v"})
   local function add(i)
@@ -11,8 +11,10 @@ local function check(n, force)
     if i%3==0 then mt.__gc=function() seen[#seen+1]=-i end end
     wk[u]=i;wv[i]=u
     mt.__gc=function(x)
+      -- Errors raised inside __gc are caught by the collector, so record
+      -- failures and check them after collection. Only count passing calls.
+      if not (wk[x]==i and wv[i]==nil) then bad=bad+1; return end
       seen[#seen+1]=i
-      assert(wk[x]==i and wv[i]==nil)
       if i%11==0 then raised[i]=x end
     end
     if i%5==0 then keep[i]=u end
@@ -22,6 +24,7 @@ local function check(n, force)
   for i=1,4 do collectgarbage("step",1) end
   if force then collectgarbage("collect")
   else while not collectgarbage("step",16) do end end
+  assert(bad==0, "weak userdata check failed in __gc: "..bad)
   local k=0
   for i=n,1,-1 do
     if i%5~=0 and i%13~=0 then

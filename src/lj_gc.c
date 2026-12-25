@@ -107,13 +107,17 @@ static void gc_mark_gcroot(global_State *g)
       gc_markobj(g, gcref(g->gcroot[i]));
 }
 
-/* Start a GC cycle and mark the root set. */
-static void gc_mark_start(global_State *g)
+/* Start a GC cycle and mark the root set. Returns the cost of resetting the
+** userdata index blocks (0 without LJ_OPT_UDATA_BITMAP). */
+static size_t gc_mark_start(global_State *g)
 {
+  size_t cost = 0;
 #if LJ_OPT_UDATA_BITMAP
   UDBlock *b;
-  for (b = mref(g->gc.udblocks, UDBlock); b; b = b->older)
+  for (b = mref(g->gc.udblocks, UDBlock); b; b = b->older) {
     b->pending = b->active;  /* Also reset after an interrupted mark. */
+    cost += sizeof(UDBlock);
+  }
 #endif
   setgcrefnull(g->gc.gray);
   setgcrefnull(g->gc.grayagain);
@@ -128,6 +132,7 @@ static void gc_mark_start(global_State *g)
   gc_mark_gcroot(g);
   g->gc.gccycle++;
   g->gc.state = GCSpropagate;
+  return cost;
 }
 
 /* Mark userdata in mmudata list. */
@@ -784,8 +789,7 @@ static size_t gc_onestep(lua_State *L)
   global_State *g = G(L);
   switch (g->gc.state) {
   case GCSpause:
-    gc_mark_start(g);  /* Start a new GC cycle by marking all GC roots. */
-    return 0;
+    return gc_mark_start(g);  /* Start a new GC cycle by marking all GC roots. */
   case GCSpropagate:
     if (gcref(g->gc.gray) != NULL)
       return propagatemark(g);  /* Propagate one gray object. */
