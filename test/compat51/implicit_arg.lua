@@ -68,3 +68,29 @@ if puc then
     end
     assert(total == 30000)
 end
+
+-- Varying caller argument counts into a JIT-compiled implicit-arg callee.
+do
+  local function callee(a, ...)
+    return a, arg.n, arg[1], arg[2], arg[3]
+  end
+  local function dispatch(k)
+    if k == 0 then return callee(10)
+    elseif k == 1 then return callee(10, 1)
+    elseif k == 2 then return callee(10, 1, 2)
+    else return callee(10, 1, 2, 3) end
+  end
+  for i = 1, 400 do
+    local k = i % 4
+    local a, n, v1, v2, v3 = dispatch(k)
+    assert(a == 10)
+    if mode == "legacy" then
+      assert(n == nil)
+    else
+      assert(n == k)
+    end
+    assert(v1 == (k >= 1 and 1 or nil))
+    assert(v2 == (k >= 2 and 2 or nil))
+    assert(v3 == (k >= 3 and 3 or nil))
+  end
+end

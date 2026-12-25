@@ -62,6 +62,7 @@ ENDIF()
 
 IF(LUAJIT_DISABLE_GC64)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_GC64)
+  LIST(APPEND CMAKE_REQUIRED_DEFINITIONS -DLUAJIT_DISABLE_GC64)
 ENDIF()
 
 IF(LUAJIT_DISABLE_JIT)
@@ -94,6 +95,7 @@ endif()
 
 IF(LUA_COMPAT_VARARG_N)
   ADD_DEFINITIONS(-DLUA_COMPAT_VARARG_N=1)
+  LIST(APPEND CMAKE_REQUIRED_DEFINITIONS -DLUA_COMPAT_VARARG_N=1)
 ENDIF()
 
 IF(LUAJIT_NUMMODE)
@@ -258,6 +260,14 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LUA_COMPAT_ARG51_ON)
+unset(LUA_COMPAT_VARARG_N_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LUA_COMPAT_VARARG_N
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LUA_COMPAT_VARARG_N_ON)
 
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
@@ -833,7 +843,7 @@ add_luajit_variant(
 set(_lj_arg_mode legacy)
 if(LUA_COMPAT_ARG51_ON)
   set(_lj_arg_mode puc51)
-elseif(LUA_COMPAT_VARARG_N)
+elseif(LUA_COMPAT_VARARG_N_ON)
   set(_lj_arg_mode legacy_n)
 endif()
 set(LUAJIT_ARG51_PEER "" CACHE FILEPATH
