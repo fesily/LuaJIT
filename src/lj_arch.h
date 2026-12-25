@@ -879,6 +879,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* ASCII case conversion and fused buffer writes. */
+#ifndef LJ_OPT_STRING_CASE
+#define LJ_OPT_STRING_CASE LJ_DS
+#endif
+
 #ifndef LUA_COMPAT_GFIND
 #define LUA_COMPAT_GFIND LUAJIT_ENABLE_LUA51COMPAT
 #endif
