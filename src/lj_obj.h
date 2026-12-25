@@ -389,9 +389,7 @@ typedef struct GCproto {
 #if LJ_DS_PUC51_DUMP
   uint32_t dsnodecount;	/* DS: total prototypes in this compile (0: unknown). */
   uint32_t dsnodeidx;	/* DS: reuses the GC64 padding slot (see the static
-			** assert that pins gclist's offset). LJ_DS_PUC51_DUMP
-			** currently requires LJ_GC64: non-GC64 builds do not
-			** define these fields. */
+			** assert that pins gclist's offset). */
 #else
   uint32_t unused_gc64;
 #endif
@@ -427,6 +425,12 @@ typedef struct GCproto {
 			** only forge chunkname above, so this is what makes a stack frame
 			** "trusted" for the item-server call-stack guard. Never serialized
 			** by string.dump/load: reloaded chunks have it NULL. */
+#endif
+#if !LJ_GC64 && LJ_DS_PUC51_DUMP
+  /* 32-bit (non-GC64): no GC64 padding slot before gclist; keep the dump
+  ** metadata at the end so gclist stays at the GChead offset. */
+  uint32_t dsnodecount;	/* DS: total prototypes in this compile (0: unknown). */
+  uint32_t dsnodeidx;
 #endif
 } GCproto;
 

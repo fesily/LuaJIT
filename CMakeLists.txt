@@ -109,7 +109,11 @@ if (LUAJIT_ENABLE_FSANITIZE)
 endif()
 
 CHECK_TYPE_SIZE("void*" SIZEOF_VOID_P)
-IF(SIZEOF_VOID_P EQUAL 8)
+IF(UNIX AND NOT APPLE)
+  # Match LuaJIT's Linux Makefile for both 32-bit and 64-bit builds: large-file
+  # APIs keep off_t 64-bit so lj_io_patch's ftello hook has the right type.
+  ADD_DEFINITIONS(-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
+ELSEIF(SIZEOF_VOID_P EQUAL 8)
   ADD_DEFINITIONS(-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
 ENDIF()
 
@@ -323,7 +327,10 @@ ENDIF()
 CHECK_LIBRARY_EXISTS(m sin "" MINILUA_USE_LIBM)
 
 add_custom_command(OUTPUT ${LUAJIT_DIR}/src/luajit_relver.txt
-  COMMAND git show -s --format=%ct > ${LUAJIT_DIR}/src/luajit_relver.txt
+  COMMAND ${CMAKE_COMMAND}
+    -DLUAJIT_DIR=${LUAJIT_DIR}
+    -DOUT=${LUAJIT_DIR}/src/luajit_relver.txt
+    -P ${LUAJIT_DIR}/cmake/write_relver.cmake
   WORKING_DIRECTORY ${LUAJIT_DIR}/src/
 )
 
@@ -779,13 +786,15 @@ add_luajit_variant(
   COMPILE_DEFINITIONS ${LUAJIT_DEFAULT_VARIANT_DEFS}
 )
 
-add_luajit_variant(
-  NAME arenagc
-  LIB_TARGET luajit-5.1-arenagc
-  LIB_OUTPUT_NAME lua51DS_arenagc
-  EXE_TARGET luajit-arenagc
-  COMPILE_DEFINITIONS LUAJIT_ENABLE_GCARENA
-)
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+  add_luajit_variant(
+    NAME arenagc
+    LIB_TARGET luajit-5.1-arenagc
+    LIB_OUTPUT_NAME lua51DS_arenagc
+    EXE_TARGET luajit-arenagc
+    COMPILE_DEFINITIONS LUAJIT_ENABLE_GCARENA
+  )
+endif()
 
 # Self-checking Lua 5.1 compat scripts (test/compat51): each asserts and exits
 # non-zero on failure. The implicit vararg 'arg' (LUA_COMPAT_VARARG) cases;
@@ -835,7 +844,11 @@ if(LUA_COMPAT_TAILCALL_COUNT_ON)
 endif()
 
 # Retained C-tail frames must keep local/upvalue aliases in both GC variants.
-foreach(_lj_upvalue_vm luajit luajit-arenagc)
+set(_lj_tailcall_test_vms luajit)
+if(TARGET luajit-arenagc)
+  list(APPEND _lj_tailcall_test_vms luajit-arenagc)
+endif()
+foreach(_lj_upvalue_vm IN LISTS _lj_tailcall_test_vms)
   set(_lj_upvalue_mode)
   if(NOT LUA_COMPAT_TAILCALL_CFRAME_ON)
     set(_lj_upvalue_mode stock)
@@ -847,20 +860,21 @@ foreach(_lj_upvalue_vm luajit luajit-arenagc)
     WORKING_DIRECTORY ${LUAJIT_DIR} LABELS luajit_compat51 TIMEOUT 30)
 endforeach()
 
-foreach(_lj_hook_vm luajit luajit-arenagc)
-  set(_lj_hook_modes)
-  if(NOT LUA_COMPAT_TAILCALL_COUNT_ON)
-    list(APPEND _lj_hook_modes nocount)
-  endif()
-  if(NOT LUA_COMPAT_TAILCALL_CFRAME_ON)
-    list(APPEND _lj_hook_modes nocframe)
-  endif()
-  add_test(NAME ${_lj_hook_vm}_compat51_tailcall_hooks
-    COMMAND ${_lj_hook_vm} ${LUAJIT_DIR}/test/compat51/tailcall_hooks.lua
-      ${_lj_hook_modes})
-  set_tests_properties(${_lj_hook_vm}_compat51_tailcall_hooks PROPERTIES
-    WORKING_DIRECTORY ${LUAJIT_DIR} LABELS luajit_compat51 TIMEOUT 30)
-endforeach()
+# Virtual tail-call hook frames only exist on backends with tail-call counts
+# (x64+GC64 / DS); the interpreter on 32-bit x86 uses stock tail-call frames.
+if(LUA_COMPAT_TAILCALL_COUNT_ON)
+  foreach(_lj_hook_vm IN LISTS _lj_tailcall_test_vms)
+    set(_lj_hook_modes)
+    if(NOT LUA_COMPAT_TAILCALL_CFRAME_ON)
+      list(APPEND _lj_hook_modes nocframe)
+    endif()
+    add_test(NAME ${_lj_hook_vm}_compat51_tailcall_hooks
+      COMMAND ${_lj_hook_vm} ${LUAJIT_DIR}/test/compat51/tailcall_hooks.lua
+        ${_lj_hook_modes})
+    set_tests_properties(${_lj_hook_vm}_compat51_tailcall_hooks PROPERTIES
+      WORKING_DIRECTORY ${LUAJIT_DIR} LABELS luajit_compat51 TIMEOUT 30)
+  endforeach()
+endif()
 
 # DS engine API scripts (test/ds): lua_gc LUA_GCSTEPTIME/LUA_GCSTEP2
 # time-sliced GC cycles complete, collect and run finalizers.
