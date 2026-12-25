@@ -15,7 +15,8 @@ for i=1,32 do
     for _,fields in ipairs{
       a.."=1", a.."=1,"..b.."=2", a.."=nil,"..b.."=false",
       a.."=x,"..b.."=x+1", a.."=1,"..b.."=2,[k]=3",
-      a.."=1,"..b.."=2,11", a.."=1,[0]=4", a.."=1,"..b.."=2,z=5"
+      a.."=1,"..b.."=2,11", a.."=1,[0]=4", a.."=1,"..b.."=2,z=5",
+      "[true]=1", a.."=1,[true]=2", "[false]=1,"..b.."=2"
     } do
       local f=assert(loadstring("local x,k=...;return {"..fields.."}","=order"))
       local t=f(7,"dynamic")

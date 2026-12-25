@@ -2051,12 +2051,13 @@ static void expr_table(LexState *ls, ExpDesc *e)
 #endif
 #if LJ_OPT_TDUP_SMALL
       int ordered = !needarr && nhash >= 1 && nhash <= 2 &&
-        tmp_indx == (int)nhash && t->hmask == 1 && tvisstr(logkeys) &&
+        tmp_indx == (int)nhash && t->hmask == 1 &&
+        (!tmp_t || tmp_t->asize >= (MSize)tmp_indx) && tvisstr(logkeys) &&
         (nhash == 1 || (tvisstr(logkeys+1) &&
          strV(logkeys) != strV(logkeys+1)));
       if (!ordered)
 #endif
-        lj_tab_rehash_bykeys(fs->L, t, logkeys, tmp_indx);
+        lj_tab_rehash_bykeys(fs->L, t, tmp_t, logkeys, (MSize)tmp_indx);
     }
 #else
     if (needarr && t->asize < narr)
