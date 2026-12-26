@@ -611,6 +611,22 @@ static int str_find_aux(lua_State *L, int find)
     const char *pstr = strdata(p);
     const char *sstr = strdata(s) + st;
     int anchor = 0;
+#if LJ_OPT_STRING_PATTERNS
+    if (lj_str_issuffixpat(p)) {
+      MSize ofs = (MSize)lj_str_find_notchar_end(sstr, s->len - st,
+                                                (uint8_t)pstr[2]);
+      if (pstr[4] == '+' && ofs == s->len - st) {
+        setnilV(L->top - 1);
+      } else if (find) {
+        setintV(L->top - 2, (int32_t)(st + ofs) + 1);
+        setintV(L->top - 1, (int32_t)s->len);
+        return 2;
+      } else {
+        lua_pushlstring(L, sstr + ofs, s->len - st - ofs);
+      }
+      return 1;
+    }
+#endif
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
     ms.src_init = strdata(s);
@@ -745,6 +761,54 @@ LJLIB_CF(string_gsub)
   if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
 	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
     lj_err_arg(L, 3, LJ_ERR_NOSFT);
+#if LJ_OPT_STRING_PATTERNS
+  /* Fast path for 1-byte literal patterns (e.g. '\\', '"', '\n', '%.' etc.). */
+  if (!anchor) {
+    MSize patl = strV(L->base+1)->len;
+    int lit = -1;
+    if (patl == 1 && p[0] != '\0' && !strchr("^$()%.[]*+-?", p[0])) {
+      lit = (unsigned char)p[0];
+    } else if (patl == 2 && p[0] == '%' && p[1] != '\0' &&
+               !lj_char_isalnum(uchar(p[1]))) {
+      lit = (unsigned char)p[1];
+    }
+    if (lit >= 0) {
+      const char *hit = (max_s > 0 && srcl > 0)
+			  ? (const char *)memchr(src, lit, srcl)
+			  : NULL;
+      if (hit == NULL) {
+	/* Zero matches: return original string without allocating a buffer. */
+	lua_pushvalue(L, 1);
+	lua_pushinteger(L, 0);
+	return 2;
+      }
+      if (tr == LUA_TSTRING || tr == LUA_TNUMBER) {
+	size_t repll;
+	const char *repl = lua_tolstring(L, 3, &repll);
+	if (memchr(repl, L_ESC, repll) == NULL) {
+	  const char *cur = src;
+	  const char *end = src + srcl;
+	  luaL_buffinit(L, &b);
+	  while (hit != NULL && n < max_s) {
+	    if (hit > cur)
+	      luaL_addlstring(&b, cur, (size_t)(hit - cur));
+	    if (repll > 0)
+	      luaL_addlstring(&b, repl, repll);
+	    n++;
+	    cur = hit + 1;
+	    if (cur >= end || n >= max_s) break;
+	    hit = (const char *)memchr(cur, lit, (size_t)(end - cur));
+	  }
+	  if (cur < end)
+	    luaL_addlstring(&b, cur, (size_t)(end - cur));
+	  luaL_pushresult(&b);
+	  lua_pushinteger(L, n);
+	  return 2;
+	}
+      }
+    }
+  }
+#endif
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.src_init = src;
