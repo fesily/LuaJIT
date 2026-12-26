@@ -1976,10 +1976,53 @@ LJFOLDF(comm_swap)
   return NEXTFOLD;
 }
 
+#if LJ_OPT_BAND_FOLD
+/* A prior guard on the same SSA value can fix the bits tested here.
+** Bound each search independently so long traces stay cheap to record. */
+static IRRef fold_band_guard(jit_State *J, IROp op)
+{
+  IRRef x = fleft->op1, ref = J->chain[op];
+  uint32_t mask = (uint32_t)IR(fleft->op2)->i;
+  uint32_t k = (uint32_t)fright->i;
+  int limit = 16;
+  for (; ref > x && limit > 0; ref = IR(ref)->prev, limit--) {
+    IRIns *guard = IR(ref);
+    IRIns *band = IR(guard->op1);
+    uint32_t prevmask, value;
+    if (!irt_isguard(guard->t) || guard->op1 <= x ||
+        band->o != IR_BAND || !irt_isint(band->t) || band->op1 != x ||
+        IR(band->op2)->o != IR_KINT || IR(guard->op2)->o != IR_KINT)
+      continue;
+    prevmask = (uint32_t)IR(band->op2)->i;
+    value = (uint32_t)IR(guard->op2)->i;
+    if (op == IR_EQ) {
+      /* A subset has a known value. Even partial overlap can prove != 0. */
+      if ((mask & ~prevmask) == 0)
+        return CONDFOLD(((value & mask) == k) == (fins->o == IR_EQ));
+      if (k == 0 && (value & mask) != 0)
+        return CONDFOLD(fins->o == IR_NE);
+    } else if (value == 0 && (prevmask & ~mask) == 0) {
+      /* A nonzero subset implies a nonzero superset. */
+      return CONDFOLD(fins->o == IR_NE);
+    }
+  }
+  return NEXTFOLD;
+}
+#endif
+
 LJFOLD(EQ any any)
 LJFOLD(NE any any)
 LJFOLDF(comm_equal)
 {
+#if LJ_OPT_BAND_FOLD
+  if (fleft->o == IR_BAND && irt_isint(fleft->t) && fright->o == IR_KINT &&
+      IR(fleft->op2)->o == IR_KINT && irt_isguard(fins->t)) {
+    IRRef result = fold_band_guard(J, IR_EQ);
+    if (result == NEXTFOLD && fright->i == 0)
+      result = fold_band_guard(J, IR_NE);
+    if (result != NEXTFOLD) return result;
+  }
+#endif
   /* For non-numbers only: x == x ==> drop; x ~= x ==> fail */
   if (fins->op1 == fins->op2 &&
       (!irt_isnum(fins->t) ||
