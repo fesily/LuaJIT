@@ -870,10 +870,6 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
         getlocal_tail_frame load_eof_retry minmax str_escapes str_order51
         str_intern_collide tailcall_debug)
-  if(LUAJIT_DISABLE_JIT AND
-      _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
-    continue() # These unrelated scripts explicitly enable the JIT engine.
-  endif()
   if(NOT LUA_COMPAT_TAILCALL_COUNT_ON AND
       _lj_compat51_case MATCHES "^(getlocal_tail_frame|tailcall_debug)$")
     continue() # These cases explicitly require virtual tail frames.
