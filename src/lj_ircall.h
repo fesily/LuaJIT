@@ -155,6 +155,13 @@ typedef struct CCallInfo {
 #define XA2_64		0
 #endif
 
+#if LJ_OPT_STRING_PATTERNS
+#define IRCALL_SUFFIX(_) \
+  _(ANY, lj_str_find_notchar_end, 3, N, INT, 0)
+#else
+#define IRCALL_SUFFIX(_)
+#endif
+
 /* Function definitions for CALL* instructions. */
 #if LJ_OPT_TABLE_REMOVE
 #if LJ_TARGET_X64 && LJ_GC64
@@ -172,6 +179,7 @@ typedef struct CCallInfo {
 #define IRCALLDEF(_) \
   _(ANY,	lj_str_cmp,		2,  FN, INT, CCI_NOFPRCLOBBER) \
   _(ANY,	lj_str_find,		4,   N, PGC, 0) \
+  IRCALL_SUFFIX(_) \
   _(ANY,	lj_str_new,		3,   S, STR, CCI_L|CCI_T) \
   _(ANY,	lj_strscan_num,		2,  FN, INT, 0) \
   _(ANY,	lj_strfmt_int,		2,  FN, STR, CCI_L|CCI_T) \
