@@ -84,4 +84,27 @@ if jit then
     end
   end
   print("table.remove hash: ok")
+
+  -- Integer arithmetic overflow on pos must not wrap into [1, #t] under JIT.
+  local tobit = bit.tobit
+  local function check_overflow(op, x0, y0, x1, y1)
+    local t = {10, 20, 30, 40, 50}
+    local xs, ys, out = {}, {}, {}
+    for i = 1, 100 do
+      xs[i] = (i < 70) and x0 or x1
+      ys[i] = (i < 70) and y0 or y1
+    end
+    for i = 1, 100 do
+      local a, b = tobit(xs[i]), tobit(ys[i])
+      local p = op == "add" and (a + b) or op == "sub" and (a - b) or (a * b)
+      out[i] = remove(t, p)
+      t[#t+1] = 99
+    end
+    assert(out[1] == 10 and out[69] == 99)
+    assert(out[70] == nil and out[100] == nil and #t == 36)
+  end
+  check_overflow("add", 0, 1, -2147483648, -2147483647)
+  check_overflow("sub", 1, 0, -2147483648, 2147483647)
+  check_overflow("mul", 1, 1, 2147483647, 2147483647)
+  print("table.remove overflow: ok")
 end

@@ -1527,6 +1527,18 @@ static TRef recff_remove_load(jit_State *J, TRef ref, cTValue *slot)
   return irtype_ispri(type) ? TREF_PRI(type) : val;
 }
 
+/* Convert pos to int32 without stripping overflow checks on integer ops. */
+static TRef recff_remove_pos(jit_State *J, TRef tr)
+{
+  if (tref_isstr(tr))
+    tr = emitir(IRTG(IR_STRTO, IRT_NUM), tr, 0);
+  if (tref_isnum(tr))
+    return emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
+  if (!tref_isinteger(tr))
+    lj_trace_err(J, LJ_TRERR_BADTYPE);
+  return tr;
+}
+
 static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
 {
   TRef tab = J->base[0], len, pos, asize, array, dst;
@@ -1540,7 +1552,7 @@ static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
   len = emitir(IRTI(IR_ALEN), tab, TREF_NIL);
   /* Truncate once, before both the bounds check and the array access. */
   i = explicit_pos ? argv2int(J, &rd->argv[1]) : n;
-  pos = explicit_pos ? lj_opt_narrow_toint(J, J->base[1]) : len;
+  pos = explicit_pos ? recff_remove_pos(J, J->base[1]) : len;
   if (i < 1 || i > n) {
     if (i < 1)
       emitir(IRTGI(IR_LT), pos, lj_ir_kint(J, 1));
