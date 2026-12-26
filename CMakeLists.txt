@@ -284,6 +284,14 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_OPT_STRING_PATTERNS_ON)
+# jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; the IR test needs it.
+unset(LJ_HAS_JITUTIL CACHE)
+check_c_source_compiles([=[
+#ifdef LUAJIT_DISABLE_JITUTIL
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_HAS_JITUTIL)
 
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
@@ -828,10 +836,10 @@ function(add_luajit_variant)
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns
     COMMAND ${LJVAR_EXE_TARGET} "${pattern_test}")
-  if(NOT LUAJIT_DISABLE_JIT)
+  if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${pattern_test}")
-    if(LJ_OPT_STRING_PATTERNS_ON)
+    if(LJ_OPT_STRING_PATTERNS_ON AND LJ_HAS_JITUTIL)
       add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_patterns.lua"
                 "${variant_vmdef_lua}")
