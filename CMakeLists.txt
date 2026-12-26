@@ -307,6 +307,16 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_HAS_JITUTIL)
+# load_eof_retry pins the PUC 5.1 double reader call on an initial EOF.
+unset(LJ_DS_PUC51_LOAD_EOF_RETRY_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if LJ_DS_PUC51_LOAD_EOF_RETRY
+int main(void) { return 0; }
+#else
+#error "not enabled"
+#endif
+]=] LJ_DS_PUC51_LOAD_EOF_RETRY_ON)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_MINMAX
@@ -886,6 +896,9 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   endif()
   if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
+  endif()
+  if(NOT LJ_DS_PUC51_LOAD_EOF_RETRY_ON AND _lj_compat51_case STREQUAL "load_eof_retry")
+    continue() # Pins LJ_DS_PUC51_LOAD_EOF_RETRY (off with LUAJIT_DISABLE_DS).
   endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
     COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua)
