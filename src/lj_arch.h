@@ -737,6 +737,17 @@
 #undef LUAJIT_STRTAB_OPENADDR
 #endif
 
+/* Track classic userdata candidates in allocation order. */
+#ifndef LJ_OPT_UDATA_BITMAP
+#define LJ_OPT_UDATA_BITMAP 0
+#endif
+#if LJ_OPT_UDATA_BITMAP && LJ_HASGCMARK
+#error "LJ_OPT_UDATA_BITMAP requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+#if LJ_OPT_UDATA_BITMAP && !LJ_GC64
+#error "LJ_OPT_UDATA_BITMAP requires GC64"
+#endif
+
 /* 0=strict (mt must already have __gc); 1=5.1 compat + late-bound __gc backfill.
 ** Default 1: LuaJIT is 5.1-based (newproxy; mt.__gc after setmetatable). */
 #ifndef LUAJIT_ENABLE_FIN_UDATA_COMPAT

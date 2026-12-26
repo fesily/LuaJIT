@@ -13,8 +13,25 @@
 
 GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
 {
+#if LJ_OPT_UDATA_BITMAP
+  global_State *g = G(L);
+  GCudata *ud;
+  UDBlock *b = mref(g->gc.udblocks, UDBlock);
+  /* Reserve first. If userdata allocation fails the empty block stays
+  ** attached and can be reused, or freed by the next GC. */
+  if (!b || b->top == 64) {
+    UDBlock *n = (UDBlock *)lj_mem_new(L, sizeof(UDBlock));
+    n->older = b;
+    n->active = n->pending = 0;
+    n->top = 0;
+    setmref(g->gc.udblocks, n);
+    b = n;
+  }
+  ud = (GCudata *)lj_mem_newgcou(L, sizeof(GCudata) + sz);
+#else
   GCudata *ud = (GCudata *)lj_mem_newgcou(L, sizeof(GCudata) + sz);
   global_State *g = G(L);
+#endif
   newwhite(g, ud);  /* Not finalized. */
   UNUSED(g);  /* HASGCMARK: newwhite ignores g; classic uses it below. */
   ud->gct = ~LJ_TUDATA;
@@ -29,6 +46,14 @@ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
   ** instead, so no chain link is needed there. */
   setgcrefr(ud->nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, obj2gco(ud));
+#if LJ_OPT_UDATA_BITMAP
+  lj_udata_relink(&ud->nextgc);
+  ud->udslot = (uint8_t)b->top++;
+  setmref(ud->udblock, b);
+  b->link[ud->udslot] = &mainthread(g)->nextgc;
+  b->active |= (uint64_t)1 << ud->udslot;
+  b->pending |= (uint64_t)1 << ud->udslot;
+#endif
 #endif
   return ud;
 }

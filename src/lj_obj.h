@@ -334,11 +334,19 @@ typedef struct GCstr {
 typedef struct GCudata {
   GCHeader;
   uint8_t udtype;	/* Userdata type. */
+#if LJ_OPT_UDATA_BITMAP
+  uint8_t udslot;	/* Position in a 64-entry block. */
+#else
   uint8_t unused2;
+#endif
   GCRef env;		/* Should be at same offset in GCfunc. */
   MSize len;		/* Size of payload. */
   GCRef metatable;	/* Must be at same offset in GCtab. */
+#if LJ_OPT_UDATA_BITMAP
+  MRef udblock;		/* NULL after leaving the candidate registry. */
+#else
   uint32_t align1;	/* To force 8 byte alignment of the payload. */
+#endif
 } GCudata;
 
 /* Userdata types. */
@@ -730,6 +738,9 @@ typedef struct GCState {
   MRef ssb;		/* GCobj **: SSB base. */
   MRef ssbtop;		/* GCobj **: SSB write pointer. */
   MRef ssblim;		/* GCobj **: SSB limit. */
+#elif LJ_OPT_UDATA_BITMAP
+  MRef udblocks;	/* Newest first. Not GC roots. */
+  MRef unused_ssb[2];
 #else
   MRef unused_ssb[3];
 #endif
