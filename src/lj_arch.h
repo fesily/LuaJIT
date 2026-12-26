@@ -875,6 +875,14 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Keep the first operand on ties and unordered min/max comparisons. */
+#ifndef LUA_COMPAT_MINMAX
+#define LUA_COMPAT_MINMAX (LJ_TARGET_X86ORX64 && LUAJIT_ENABLE_LUA51COMPAT)
+#endif
+#if LUA_COMPAT_MINMAX && !LJ_TARGET_X86ORX64
+#error "LUA_COMPAT_MINMAX is only supported on x86/x64"
+#endif
+
 /* Use the native table.remove and its trace recorder in DS builds. */
 #ifndef LJ_OPT_TABLE_REMOVE
 #if LJ_DS
@@ -912,6 +920,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 ** LUA_COMPAT_LEX_UNICODE, so a stock-LuaJIT build keeps stock behaviour. */
 #ifndef LUA_COMPAT_LEX_XESC
 #define LUA_COMPAT_LEX_XESC LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* Lua 5.1 treats %g and %G as literals in string patterns. */
+#ifndef LUA_COMPAT_PATTERN_G
+#define LUA_COMPAT_PATTERN_G (LUAJIT_ENABLE_LUA51COMPAT && !LJ_52)
 #endif
 
 #ifndef LUA_COMPAT_STRFMT
