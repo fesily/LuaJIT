@@ -268,6 +268,17 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_MINMAX_ON)
+# math.mod registration and table.setn errors (PR #7). math.mod needs
+# LJ_DS && LUA_COMPAT_MATH, table.setn needs LUA_COMPAT_SETN; the tests below
+# check both, so gate them on all three.
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_DS && LUA_COMPAT_MATH && LUA_COMPAT_SETN
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LUA_COMPAT_STDLIB51_ON)
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
   SET(DASM_EXTRAS ${DASM_EXTRAS} -LN -D WIN)
@@ -809,7 +820,7 @@ add_luajit_variant(
 # off), and an out-of-range decimal escape reports the 5.1 wording.
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry minmax str_escapes str_order51
+        getlocal_tail_frame load_eof_retry minmax stdlib51 str_escapes str_order51
         str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
@@ -822,12 +833,25 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
   endif()
+  if(NOT LUA_COMPAT_STDLIB51_ON AND _lj_compat51_case STREQUAL "stdlib51")
+    continue() # Requires LJ_DS with LUA_COMPAT_MATH and LUA_COMPAT_SETN.
+  endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
     COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua)
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
 endforeach()
+
+# open_math.c checks that luaopen_math alone registers math.mod (PR #7).
+if(LUA_COMPAT_STDLIB51_ON)
+  add_executable(compat51-open-math test/compat51/open_math.c)
+  target_include_directories(compat51-open-math PRIVATE "${LUAJIT_DIR}/src")
+  target_link_libraries(compat51-open-math PRIVATE luajit-5.1)
+  add_test(NAME luajit_compat51_open_math COMMAND compat51-open-math)
+  set_tests_properties(luajit_compat51_open_math PROPERTIES
+    LABELS luajit_compat51)
+endif()
 
 if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
   add_test(NAME luajit_compat51_minmax_joff
