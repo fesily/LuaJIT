@@ -260,6 +260,14 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_TAILCALL_CFRAME_ON)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LUA_COMPAT_MINMAX
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LUA_COMPAT_MINMAX_ON)
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
   SET(DASM_EXTRAS ${DASM_EXTRAS} -LN -D WIN)
@@ -801,7 +809,7 @@ add_luajit_variant(
 # off), and an out-of-range decimal escape reports the 5.1 wording.
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry str_escapes str_order51
+        getlocal_tail_frame load_eof_retry minmax str_escapes str_order51
         str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
@@ -811,12 +819,23 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
       _lj_compat51_case MATCHES "^(getlocal_tail_frame|tailcall_debug)$")
     continue() # These cases explicitly require virtual tail frames.
   endif()
+  if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
+    continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
+  endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
     COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua)
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
 endforeach()
+
+if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
+  add_test(NAME luajit_compat51_minmax_joff
+    COMMAND luajit -joff ${LUAJIT_DIR}/test/compat51/minmax.lua)
+  set_tests_properties(luajit_compat51_minmax_joff PROPERTIES
+    WORKING_DIRECTORY ${LUAJIT_DIR}
+    LABELS luajit_compat51)
+endif()
 
 # Tail-call compatibility is guaranteed only for interpreted functions.
 if(LUA_COMPAT_TAILCALL_COUNT_ON)
