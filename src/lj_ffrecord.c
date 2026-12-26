@@ -1527,13 +1527,18 @@ static TRef recff_remove_load(jit_State *J, TRef ref, cTValue *slot)
   return irtype_ispri(type) ? TREF_PRI(type) : val;
 }
 
-/* Convert pos to int32 without stripping overflow checks on integer ops. */
+/* Convert pos to int32 without stripping overflow checks or backpropagating
+** truncation across arithmetic. */
 static TRef recff_remove_pos(jit_State *J, TRef tr)
 {
   if (tref_isstr(tr))
     tr = emitir(IRTG(IR_STRTO, IRT_NUM), tr, 0);
-  if (tref_isnum(tr))
-    return emitir(IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
+  if (tref_isnum(tr)) {
+    if (tref_isk(tr))
+      return lj_ir_kint(J, lj_num2int(ir_knum(IR(tref_ref(tr)))->n));
+    lj_ir_set(J, IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
+    return lj_ir_emit(J);
+  }
   if (!tref_isinteger(tr))
     lj_trace_err(J, LJ_TRERR_BADTYPE);
   return tr;

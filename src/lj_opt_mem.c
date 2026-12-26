@@ -98,9 +98,6 @@ static IRRef array_call_limit(jit_State *J, IRRef lim, IRRef tab)
 /* Check whether there's no aliasing table.clear. */
 static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
 {
-#if LJ_OPT_TABLE_REMOVE
-  return array_call_limit(J, lim, ta) == lim;
-#else
   IRRef ref = J->chain[IR_CALLS];
   while (ref > lim) {
     IRIns *calls = IR(ref);
@@ -110,6 +107,15 @@ static int fwd_aa_tab_clear(jit_State *J, IRRef lim, IRRef ta)
     ref = calls->prev;
   }
   return 1;  /* No conflict. Can safely FOLD/CSE. */
+}
+
+/* Check whether there's no aliasing table.clear or array shift. */
+static int fwd_aa_tab_array(jit_State *J, IRRef lim, IRRef ta)
+{
+#if LJ_OPT_TABLE_REMOVE
+  return array_call_limit(J, lim, ta) == lim;
+#else
+  return fwd_aa_tab_clear(J, lim, ta);
 #endif
 }
 
@@ -214,7 +220,8 @@ static TRef fwd_ahload(jit_State *J, IRRef xref)
     IRRef tab = ir->op1;
     ir = IR(tab);
     if ((ir->o == IR_TNEW || (ir->o == IR_TDUP && irref_isk(xr->op2))) &&
-	fwd_aa_tab_clear(J, tab, tab)) {
+	(xr->o == IR_AREF ? fwd_aa_tab_array(J, tab, tab)
+			  : fwd_aa_tab_clear(J, tab, tab))) {
       /* A NEWREF with a number key may end up pointing to the array part.
       ** But it's referenced from HSTORE and not found in the ASTORE chain.
       ** Or a NEWREF may rehash the table and move unrelated number keys.
@@ -458,8 +465,8 @@ TRef LJ_FASTCALL lj_opt_fwd_alen(jit_State *J)
     if (IR(ref)->op1 == tab) {
       IRRef sref;
 
-      /* Search for aliasing table.clear. */
-      if (!fwd_aa_tab_clear(J, ref, tab))
+      /* Search for aliasing table.clear or array shift. */
+      if (!fwd_aa_tab_array(J, ref, tab))
 	break;
 
       /* Search for hint-forwarding or conflicting store. */
@@ -493,7 +500,7 @@ TRef LJ_FASTCALL lj_opt_fwd_alen(jit_State *J)
   op = IR(tab)->o;
   if (lim == tab &&
       (op == IR_TNEW || op == IR_TDUP) &&
-      fwd_aa_tab_clear(J, tab, tab)) {
+      fwd_aa_tab_array(J, tab, tab)) {
     /* Search for conflicting store. */
     int32_t len = 0;
     IRRef sref = J->chain[IR_ASTORE];

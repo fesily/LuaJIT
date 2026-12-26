@@ -107,4 +107,16 @@ if jit then
   check_overflow("sub", 1, 0, -2147483648, 2147483647)
   check_overflow("mul", 1, 1, 2147483647, 2147483647)
   print("table.remove overflow: ok")
+
+  -- Truncation must not backpropagate across arithmetic (trunc(x + 2) ~= trunc(x) + 2).
+  local xs, out = {}, {}
+  for i = 1, 100 do
+    xs[i] = i <= 70 and 0.5 or (i == 71 and -0.5 or i == 72 and -1.5 or i == 73 and -0.1 or -0.9)
+  end
+  for i = 1, 100 do
+    local t = {10, 20, 30, 40}
+    out[i] = remove(t, xs[i] + 2)
+  end
+  assert(out[70] == 20 and out[71] == 10 and out[72] == nil and out[73] == 10 and out[74] == 10)
+  print("table.remove trunc: ok")
 end
