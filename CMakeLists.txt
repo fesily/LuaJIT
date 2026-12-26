@@ -250,6 +250,22 @@ IF(LJ_NO_UNWIND_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D NO_UNWIND)
   LIST(APPEND TARGET_ARCH "LUAJIT_NO_UNWIND=1")
 ENDIF()
+# CHECK_C_SOURCE_COMPILES inherits CMAKE_C_FLAGS and CMAKE_REQUIRED_DEFINITIONS,
+# but NOT directory ADD_DEFINITIONS / add_compile_definitions (such as
+# -DLUAJIT_ENABLE_LUA52COMPAT). Carry directory COMPILE_DEFINITIONS into the
+# feature probes below, matching luajit_probe_variant_dasm.
+set(_lj_saved_req_defs "${CMAKE_REQUIRED_DEFINITIONS}")
+get_directory_property(_lj_probe_dir_defs COMPILE_DEFINITIONS)
+foreach(_def IN LISTS _lj_probe_dir_defs)
+  if(_def MATCHES "^[-/]D")
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "${_def}")
+  else()
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D${_def}")
+  endif()
+endforeach()
+if(CMAKE_REQUIRED_DEFINITIONS)
+  list(REMOVE_DUPLICATES CMAKE_REQUIRED_DEFINITIONS)
+endif()
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
 CHECK_C_SOURCE_COMPILES("
@@ -291,6 +307,7 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_MINMAX_ON)
+set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
   SET(DASM_EXTRAS ${DASM_EXTRAS} -LN -D WIN)
