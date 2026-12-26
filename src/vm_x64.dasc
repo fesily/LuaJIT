@@ -1953,7 +1953,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov RDd, 1+2
   |  jmp ->fff_res
   |
-  |.macro math_minmax, name, cmovop, sseop
+  |.macro math_minmax, name, cmovop, sseop, compat
   |  .ffunc_1 name
   |  mov RAd, 2
   |.if DUALNUM
@@ -1993,13 +1993,24 @@ static void build_subroutines(BuildCtx *ctx)
   |6:
   |  movsd xmm1, qword [BASE+RA*8-8]
   |7:
+  |.if compat
+  |  // Keep the accumulator on ties and unordered comparisons.
+  |  sseop xmm1, xmm0
+  |  movaps xmm0, xmm1
+  |.else
   |  sseop xmm0, xmm1
+  |.endif
   |  add RAd, 1
   |  jmp <5
   |.endmacro
   |
-  |  math_minmax math_min, cmovg, minsd
-  |  math_minmax math_max, cmovl, maxsd
+#if LUA_COMPAT_MINMAX
+  |  math_minmax math_min, cmovg, minsd, 1
+  |  math_minmax math_max, cmovl, maxsd, 1
+#else
+  |  math_minmax math_min, cmovg, minsd, 0
+  |  math_minmax math_max, cmovl, maxsd, 0
+#endif
   |
   |//-- String library -----------------------------------------------------
   |
@@ -2806,6 +2817,26 @@ static void build_subroutines(BuildCtx *ctx)
   |.else
   |.define NEXT_RES_PTR,	[rsp+aword*1]
   |.macro NEXT_RES_IDX, op2;	lea edx, [NEXT_IDX+op2]; .endmacro
+  |.endif
+  |
+  |.if LJ_OPT_TABLE_REMOVE
+  |// Array shift for short moves. Only clobber the three argument
+  |// registers and rax. The recorder guards 1 <= pos < len < asize.
+  |.if JIT
+  |->vm_tab_remove_shift:
+  |  endbr
+  |  mov CARG1, TAB:CARG1->array
+  |  mov CARG2d, CARG2d
+  |  mov CARG3d, CARG3d
+  |1:
+  |  mov rax, [CARG1+CARG2*8+8]
+  |  mov [CARG1+CARG2*8], rax
+  |  add CARG2, 1
+  |  cmp CARG2, CARG3
+  |  jb <1
+  |  mov qword [CARG1+CARG3*8], LJ_TNIL
+  |  ret
+  |.endif
   |.endif
   |
   |// TValue *lj_vm_next(GCtab *t, uint32_t idx)

@@ -224,13 +224,11 @@ HOST_XCFLAGS= -I.
 HOST_XLDFLAGS=
 HOST_XLIBS=
 HOST_ACFLAGS= $(CCOPTIONS) $(HOST_XCFLAGS) $(TARGET_ARCH) $(HOST_CFLAGS)
-# Keep buildvm IR call IDs in sync with the target.
-HOST_ACFLAGS+= $(filter -DLJ_OPT_STRING_PATTERNS=%,$(TARGET_CFLAGS))
 # buildvm bakes GCproto/global_State offsets into the generated interpreter.
 # XCFLAGS already reaches HOST_ACFLAGS through CCOPTIONS; forward the
 # layout-affecting -D subset of TARGET_CFLAGS too (e.g.
 # -DLJ_DS_PUC51_DUMP=0) so host and target macros never diverge.
-HOST_ACFLAGS+= $(filter -DLJ_DS_% -DLUAJIT_% -DLUA_COMPAT_%,$(TARGET_CFLAGS))
+HOST_ACFLAGS+= $(filter -DLJ_DS_% -DLJ_OPT_% -DLUAJIT_% -DLUA_COMPAT_%,$(TARGET_FLAGS) $(TARGET_CFLAGS))
 HOST_ALDFLAGS= $(LDOPTIONS) $(HOST_XLDFLAGS) $(HOST_LDFLAGS)
 HOST_ALIBS= $(HOST_XLIBS) $(LIBS) $(HOST_LIBS)
 
@@ -491,6 +489,9 @@ ifneq (,$(findstring LJ_HASGCMARK 1,$(TARGET_TESTARCH)))
 endif
 ifneq (,$(findstring LUA_COMPAT_TAILCALL_COUNT 1,$(TARGET_TESTARCH)))
   DASM_AFLAGS+= -D LUA_COMPAT_TAILCALL_COUNT
+endif
+ifneq (,$(findstring LJ_OPT_TABLE_REMOVE 1,$(TARGET_TESTARCH)))
+  DASM_AFLAGS+= -D LJ_OPT_TABLE_REMOVE
 endif
 DASM_AFLAGS+= -D VER=$(subst LJ_ARCH_VERSION_,,$(filter LJ_ARCH_VERSION_%,$(subst LJ_ARCH_VERSION ,LJ_ARCH_VERSION_,$(TARGET_TESTARCH))))
 ifeq (Windows,$(TARGET_SYS))

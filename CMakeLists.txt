@@ -52,6 +52,17 @@ MARK_AS_ADVANCED(LUAJIT_DISABLE_FFI LUAJIT_ENABLE_LUA52COMPAT
   LUAJIT_DISABLE_GC64
   LUAJIT_DISABLE_JIT LUAJIT_CPU_SSE2 LUAJIT_CPU_NOCMOV)
 
+# By default lj_arch.h follows LJ_DS. Accept an explicit CMake override.
+if(DEFINED LJ_OPT_TABLE_REMOVE)
+  if(LJ_OPT_TABLE_REMOVE)
+    set(_lj_remove 1)
+  else()
+    set(_lj_remove 0)
+  endif()
+  add_definitions(-DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+endif()
+
 IF(LUAJIT_DISABLE_FFI)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_FFI)
 ENDIF()
@@ -239,6 +250,22 @@ IF(LJ_NO_UNWIND_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D NO_UNWIND)
   LIST(APPEND TARGET_ARCH "LUAJIT_NO_UNWIND=1")
 ENDIF()
+# CHECK_C_SOURCE_COMPILES inherits CMAKE_C_FLAGS and CMAKE_REQUIRED_DEFINITIONS,
+# but NOT directory ADD_DEFINITIONS / add_compile_definitions (such as
+# -DLUAJIT_ENABLE_LUA52COMPAT). Carry directory COMPILE_DEFINITIONS into the
+# feature probes below, matching luajit_probe_variant_dasm.
+set(_lj_saved_req_defs "${CMAKE_REQUIRED_DEFINITIONS}")
+get_directory_property(_lj_probe_dir_defs COMPILE_DEFINITIONS)
+foreach(_def IN LISTS _lj_probe_dir_defs)
+  if(_def MATCHES "^[-/]D")
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "${_def}")
+  else()
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D${_def}")
+  endif()
+endforeach()
+if(CMAKE_REQUIRED_DEFINITIONS)
+  list(REMOVE_DUPLICATES CMAKE_REQUIRED_DEFINITIONS)
+endif()
 # Leave the default to lj_arch.h unless explicitly overridden by CMake.
 if(DEFINED LJ_OPT_STRING_PATTERNS)
   if(LJ_OPT_STRING_PATTERNS)
@@ -271,6 +298,18 @@ int main() { return 0; }
 IF(LUA_COMPAT_TAILCALL_COUNT_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_TAILCALL_COUNT)
 ENDIF()
+unset(LJ_OPT_TABLE_REMOVE_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_OPT_TABLE_REMOVE
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LJ_OPT_TABLE_REMOVE_ON)
+IF(LJ_OPT_TABLE_REMOVE_ON)
+  SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
+ENDIF()
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_TAILCALL_CFRAME
@@ -279,6 +318,15 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_TAILCALL_CFRAME_ON)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LUA_COMPAT_MINMAX
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LUA_COMPAT_MINMAX_ON)
+set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
   SET(DASM_EXTRAS ${DASM_EXTRAS} -LN -D WIN)
@@ -479,6 +527,9 @@ int main(void)
 #endif
 #if LUA_COMPAT_TAILCALL_COUNT
   printf(\" -D LUA_COMPAT_TAILCALL_COUNT\");
+#endif
+#if LJ_OPT_TABLE_REMOVE
+  printf(\" -D LJ_OPT_TABLE_REMOVE\");
 #endif
 #if LJ_TARGET_MIPSR6
   printf(\" -D MIPSR6\");
@@ -793,6 +844,22 @@ function(add_luajit_variant)
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src
     ${LUAJIT_DIR}/dynasm)
+
+  if(LJ_OPT_TABLE_REMOVE_ON)
+    set(remove_test "${LUAJIT_DIR}/test/compat51/table_remove.lua")
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove
+      COMMAND ${LJVAR_EXE_TARGET} "${remove_test}")
+    if(LJ_HASJIT_1)
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
+        COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+    endif()
+  elseif(LJ_HASJIT_1)
+    # With the optimization disabled the original Lua builtin has bytecode.
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
+      COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
+  endif()
 endfunction()
 
 # Classic GC + ASan: SYSMALLOC so the system allocator is visible to ASan.
@@ -833,7 +900,7 @@ add_luajit_variant(
 # off), and an out-of-range decimal escape reports the 5.1 wording.
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry str_escapes str_order51
+        getlocal_tail_frame load_eof_retry minmax str_escapes str_order51
         str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
@@ -843,12 +910,23 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
       _lj_compat51_case MATCHES "^(getlocal_tail_frame|tailcall_debug)$")
     continue() # These cases explicitly require virtual tail frames.
   endif()
+  if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
+    continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
+  endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
     COMMAND luajit ${LUAJIT_DIR}/test/compat51/${_lj_compat51_case}.lua)
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
 endforeach()
+
+if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
+  add_test(NAME luajit_compat51_minmax_joff
+    COMMAND luajit -joff ${LUAJIT_DIR}/test/compat51/minmax.lua)
+  set_tests_properties(luajit_compat51_minmax_joff PROPERTIES
+    WORKING_DIRECTORY ${LUAJIT_DIR}
+    LABELS luajit_compat51)
+endif()
 
 # Tail-call compatibility is guaranteed only for interpreted functions.
 if(LUA_COMPAT_TAILCALL_COUNT_ON)

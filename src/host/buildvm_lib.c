@@ -388,6 +388,10 @@ void emit_lib(BuildCtx *ctx)
 	}
 	if (!strcmp(buf, "#if LJ_52"))
 	  ok = LJ_52;
+	else if (!strcmp(buf, "#if LJ_OPT_TABLE_REMOVE"))
+	  ok = LJ_OPT_TABLE_REMOVE;
+	else if (!strcmp(buf, "#if !LJ_OPT_TABLE_REMOVE"))
+	  ok = !LJ_OPT_TABLE_REMOVE;
 	else if (!strcmp(buf, "#if LJ_HASJIT"))
 	  ok = LJ_HASJIT;
 	else if (!strcmp(buf, "#if LJ_HASFFI"))

@@ -14,6 +14,19 @@
 #include "lj_err.h"
 #include "lj_tab.h"
 
+#if LJ_OPT_TABLE_REMOVE
+/* Move existing references within one array. No new GC edges. */
+void lj_tab_remove_shift(GCtab *t, int32_t pos, int32_t len)
+{
+  TValue *array = tvref(t->array);
+  lj_assertX(pos >= 1 && pos < len && (uint32_t)len < t->asize,
+             "bad lj_tab_remove_shift bounds");
+  memmove(&array[pos], &array[pos + 1],
+          (size_t)(len - pos) * sizeof(TValue));
+  setnilV(&array[len]);
+}
+#endif
+
 /* -- Object hashing ------------------------------------------------------ */
 
 /* Hash an arbitrary key and return its anchor position in the hash table. */
