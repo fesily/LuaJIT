@@ -1032,7 +1032,7 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   lj_assertJ(map + nent == flinks, "inconsistent frames in snapshot");
 
   /* Compute current stack top. */
-  switch (bc_op(*pc)) {
+  switch (bc_mres_op(*pc)) {
   default:
     if (bc_op(*pc) < BC_FUNCF) {
       L->top = curr_topL(L);
