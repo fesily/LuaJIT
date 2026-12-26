@@ -156,6 +156,19 @@ typedef struct CCallInfo {
 #endif
 
 /* Function definitions for CALL* instructions. */
+#if LJ_OPT_TABLE_REMOVE
+#if LJ_TARGET_X64 && LJ_GC64
+#define IRCALLCOND_X64GC(x) x
+#else
+#define IRCALLCOND_X64GC(x) NULL
+#endif
+#define IRCALL_REMOVE(_) \
+  _(X64GC, lj_vm_tab_remove_shift, 3, S, NIL, CCI_NOFPRCLOBBER) \
+  _(ANY, lj_tab_remove_shift, 3, S, NIL, 0)
+#else
+#define IRCALL_REMOVE(_)
+#endif
+
 #define IRCALLDEF(_) \
   _(ANY,	lj_str_cmp,		2,  FN, INT, CCI_NOFPRCLOBBER) \
   _(ANY,	lj_str_find,		4,   N, PGC, 0) \
@@ -191,6 +204,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_tab_new_ah,		3,   A, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
+  IRCALL_REMOVE(_) \
   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \

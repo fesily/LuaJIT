@@ -1443,12 +1443,28 @@ static void asm_callid(ASMState *as, IRIns *ir, IRCallID id)
   asm_gencall(as, ci, args);
 }
 
+#if LJ_OPT_TABLE_REMOVE && LJ_TARGET_X64 && LJ_GC64
+/* The leaf shift stub uses the platform ABI, but preserves all other regs. */
+#if LJ_ABI_WIN
+#define RSET_SHIFT (RSET_ACD | RID2RSET(RID_R8D))
+#else
+#define RSET_SHIFT (RID2RSET(RID_RET) | RID2RSET(RID_EDI) | \
+                    RID2RSET(RID_ESI) | RID2RSET(RID_EDX))
+#endif
+#endif
+
 static void asm_call(ASMState *as, IRIns *ir)
 {
   IRRef args[CCI_NARGS_MAX];
   const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
   asm_collectargs(as, ir, ci, args);
-  asm_setupresult(as, ir, ci);
+#if LJ_OPT_TABLE_REMOVE && LJ_TARGET_X64 && LJ_GC64
+  if (ir->op2 == IRCALL_lj_vm_tab_remove_shift) {
+    as->invmcp = as->flagmcp = NULL;
+    ra_evictset(as, RSET_SHIFT);
+  } else
+#endif
+    asm_setupresult(as, ir, ci);
   asm_gencall(as, ci, args);
 }
 
@@ -2298,6 +2314,12 @@ static void asm_setup_regsp(ASMState *as)
     case IR_CALLN: case IR_CALLA: case IR_CALLS: {
       const CCallInfo *ci = &lj_ir_callinfo[ir->op2];
       ir->prev = asm_setup_call_slots(as, ir, ci);
+#if LJ_OPT_TABLE_REMOVE && LJ_TARGET_X64 && LJ_GC64
+      if (ir->op2 == IRCALL_lj_vm_tab_remove_shift) {
+        if (inloop) as->modset |= RSET_SHIFT;
+        continue;
+      }
+#endif
       if (inloop)
 	as->modset |= (ci->flags & CCI_NOFPRCLOBBER) ?
 		      (RSET_SCRATCH & ~RSET_FPR) : RSET_SCRATCH;

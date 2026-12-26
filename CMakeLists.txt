@@ -52,6 +52,17 @@ MARK_AS_ADVANCED(LUAJIT_DISABLE_FFI LUAJIT_ENABLE_LUA52COMPAT
   LUAJIT_DISABLE_GC64
   LUAJIT_DISABLE_JIT LUAJIT_CPU_SSE2 LUAJIT_CPU_NOCMOV)
 
+# By default lj_arch.h follows LJ_DS. Accept an explicit CMake override.
+if(DEFINED LJ_OPT_TABLE_REMOVE)
+  if(LJ_OPT_TABLE_REMOVE)
+    set(_lj_remove 1)
+  else()
+    set(_lj_remove 0)
+  endif()
+  add_definitions(-DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_TABLE_REMOVE=${_lj_remove})
+endif()
+
 IF(LUAJIT_DISABLE_FFI)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_FFI)
 ENDIF()
@@ -239,6 +250,22 @@ IF(LJ_NO_UNWIND_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D NO_UNWIND)
   LIST(APPEND TARGET_ARCH "LUAJIT_NO_UNWIND=1")
 ENDIF()
+# CHECK_C_SOURCE_COMPILES inherits CMAKE_C_FLAGS and CMAKE_REQUIRED_DEFINITIONS,
+# but NOT directory ADD_DEFINITIONS / add_compile_definitions (such as
+# -DLUAJIT_ENABLE_LUA52COMPAT). Carry directory COMPILE_DEFINITIONS into the
+# feature probes below, matching luajit_probe_variant_dasm.
+set(_lj_saved_req_defs "${CMAKE_REQUIRED_DEFINITIONS}")
+get_directory_property(_lj_probe_dir_defs COMPILE_DEFINITIONS)
+foreach(_def IN LISTS _lj_probe_dir_defs)
+  if(_def MATCHES "^[-/]D")
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "${_def}")
+  else()
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D${_def}")
+  endif()
+endforeach()
+if(CMAKE_REQUIRED_DEFINITIONS)
+  list(REMOVE_DUPLICATES CMAKE_REQUIRED_DEFINITIONS)
+endif()
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
 CHECK_C_SOURCE_COMPILES("
@@ -251,6 +278,18 @@ int main() { return 0; }
 " LUA_COMPAT_TAILCALL_COUNT_ON)
 IF(LUA_COMPAT_TAILCALL_COUNT_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_TAILCALL_COUNT)
+ENDIF()
+unset(LJ_OPT_TABLE_REMOVE_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_OPT_TABLE_REMOVE
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LJ_OPT_TABLE_REMOVE_ON)
+IF(LJ_OPT_TABLE_REMOVE_ON)
+  SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
 ENDIF()
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
@@ -268,6 +307,7 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_MINMAX_ON)
+set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
   SET(DASM_EXTRAS ${DASM_EXTRAS} -LN -D WIN)
@@ -468,6 +508,9 @@ int main(void)
 #endif
 #if LUA_COMPAT_TAILCALL_COUNT
   printf(\" -D LUA_COMPAT_TAILCALL_COUNT\");
+#endif
+#if LJ_OPT_TABLE_REMOVE
+  printf(\" -D LJ_OPT_TABLE_REMOVE\");
 #endif
 #if LJ_TARGET_MIPSR6
   printf(\" -D MIPSR6\");
@@ -769,6 +812,22 @@ function(add_luajit_variant)
     "${variant_binary_dir}"
     ${LUAJIT_DIR}/src
     ${LUAJIT_DIR}/dynasm)
+
+  if(LJ_OPT_TABLE_REMOVE_ON)
+    set(remove_test "${LUAJIT_DIR}/test/compat51/table_remove.lua")
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove
+      COMMAND ${LJVAR_EXE_TARGET} "${remove_test}")
+    if(LJ_HASJIT_1)
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
+        COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
+      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+    endif()
+  elseif(LJ_HASJIT_1)
+    # With the optimization disabled the original Lua builtin has bytecode.
+    add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
+      COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
+  endif()
 endfunction()
 
 # Classic GC + ASan: SYSMALLOC so the system allocator is visible to ASan.

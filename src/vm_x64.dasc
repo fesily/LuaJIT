@@ -2819,6 +2819,26 @@ static void build_subroutines(BuildCtx *ctx)
   |.macro NEXT_RES_IDX, op2;	lea edx, [NEXT_IDX+op2]; .endmacro
   |.endif
   |
+  |.if LJ_OPT_TABLE_REMOVE
+  |// Array shift for short moves. Only clobber the three argument
+  |// registers and rax. The recorder guards 1 <= pos < len < asize.
+  |.if JIT
+  |->vm_tab_remove_shift:
+  |  endbr
+  |  mov CARG1, TAB:CARG1->array
+  |  mov CARG2d, CARG2d
+  |  mov CARG3d, CARG3d
+  |1:
+  |  mov rax, [CARG1+CARG2*8+8]
+  |  mov [CARG1+CARG2*8], rax
+  |  add CARG2, 1
+  |  cmp CARG2, CARG3
+  |  jb <1
+  |  mov qword [CARG1+CARG3*8], LJ_TNIL
+  |  ret
+  |.endif
+  |.endif
+  |
   |// TValue *lj_vm_next(GCtab *t, uint32_t idx)
   |// Next idx returned in edx.
   |->vm_next:

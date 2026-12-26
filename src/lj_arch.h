@@ -883,6 +883,18 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #error "LUA_COMPAT_MINMAX is only supported on x86/x64"
 #endif
 
+/* Use the native table.remove and its trace recorder in DS builds. */
+#ifndef LJ_OPT_TABLE_REMOVE
+#if LJ_DS && !LJ_52
+#define LJ_OPT_TABLE_REMOVE 1
+#else
+#define LJ_OPT_TABLE_REMOVE 0
+#endif
+#endif
+#if LJ_OPT_TABLE_REMOVE && LJ_52
+#error "LJ_OPT_TABLE_REMOVE is incompatible with LUAJIT_ENABLE_LUA52COMPAT"
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
 #endif
