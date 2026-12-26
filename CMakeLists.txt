@@ -299,6 +299,14 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_TAILCALL_CFRAME_ON)
+# jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; IR tests need it.
+unset(LJ_HAS_JITUTIL CACHE)
+check_c_source_compiles([=[
+#ifdef LUAJIT_DISABLE_JITUTIL
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_HAS_JITUTIL)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_MINMAX
@@ -820,10 +828,12 @@ function(add_luajit_variant)
     if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
-      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
-        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+          COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      endif()
     endif()
-  elseif(LJ_HASJIT_1)
+  elseif(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
