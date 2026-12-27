@@ -2522,6 +2522,24 @@ static void build_subroutines(BuildCtx *ctx)
   |//-- Trace exit handler -------------------------------------------------
   |//-----------------------------------------------------------------------
   |
+  |.if LJ_HASSTITCHENTRY
+  |->vm_stitch_entry:
+  |  // SysV x64 traced C call. RD = nargs+1, PC = live C header.
+  |  endbr
+  |  lea RA, [rsp+16]
+  |  mov r13, [RA-8]
+  |  mov r12, [RA]
+  |  mov rsp, RA
+  |  mov MULTRES, RDd
+  |  mov qword [DISPATCH+DISPATCH_GL(jit_base)], 0
+  |  set_vmstate INTERP
+  |  // FUNCC/W and the call hook set L->base before calling C.
+  |  // Dispatch dynamically to preserve wrappers and hooks.
+  |  movzx OP, byte [PC]
+  |  add PC, 4
+  |  jmp aword [DISPATCH+OP*8]
+  |
+  |.endif
   |// Called from an exit stub with the exit number on the stack.
   |// The 16 bit exit number is stored with two (sign-extended) push imm8.
   |->vm_exit_handler:

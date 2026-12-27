@@ -3001,6 +3001,17 @@ static void asm_tail_fixup(ASMState *as, TraceNo lnk)
   }
   /* Emit exit branch. */
   target = lnk ? traceref(as->J, lnk)->mcode : (MCode *)(void *)lj_vm_exit_interp;
+#if LJ_HASSTITCHENTRY
+  if (!lnk && as->T->linktype == LJ_TRLINK_STITCH) {
+    SnapShot *snap = &as->T->snap[as->T->nsnap-1];
+    const BCIns *pc = snap_pc(&as->T->snapmap[snap->mapofs + snap->nent]);
+    global_State *g = J2G(as->J);
+    /* Only C headers. Fast functions still need the generic exit.
+    ** The existing far jump slot also keeps the generic exit. */
+    if (pc == &g->bc_cfunc_ext || pc == &g->bc_cfunc_int)
+      target = (MCode *)(void *)lj_vm_stitch_entry;
+  }
+#endif
   if (lnk || jmprel_ok(mcp + 5, target)) {  /* Direct jump. */
     *mcp++ = XI_JMP; mcp += 4;
     *(int32_t *)(mcp-4) = jmprel(as->J, mcp, target);
