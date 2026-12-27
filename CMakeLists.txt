@@ -325,6 +325,108 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_MINMAX_ON)
+# Configuration-specific flags (CMAKE_C_FLAGS_<CONFIG>) are invisible to the
+# probes above: try_compile only sees CMAKE_C_FLAGS plus, for multi-config
+# generators, the flags of one configuration (Debug by default). Re-run the
+# jit.util and EOF-retry probes once per configuration with that
+# configuration's flags, so tests can be registered per configuration.
+# try_compile would also add the flags of its own configuration, so those are
+# cleared while probing and the wanted configuration's flags are passed
+# through CMAKE_REQUIRED_FLAGS instead.
+set(_lj_probe_cfgs Debug Release RelWithDebInfo MinSizeRel)
+if(CMAKE_CONFIGURATION_TYPES)
+  list(APPEND _lj_probe_cfgs ${CMAKE_CONFIGURATION_TYPES})
+elseif(CMAKE_BUILD_TYPE)
+  list(APPEND _lj_probe_cfgs ${CMAKE_BUILD_TYPE})
+endif()
+list(REMOVE_DUPLICATES _lj_probe_cfgs)
+set(_lj_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+foreach(_cfg IN LISTS _lj_probe_cfgs)
+  string(TOUPPER "${_cfg}" _ucfg)
+  set(_lj_saved_cfg_${_ucfg} "${CMAKE_C_FLAGS_${_ucfg}}")
+  set(CMAKE_C_FLAGS_${_ucfg} "")
+endforeach()
+foreach(_cfg IN LISTS _lj_probe_cfgs)
+  string(TOUPPER "${_cfg}" _ucfg)
+  set(CMAKE_REQUIRED_FLAGS "${_lj_saved_req_flags} ${_lj_saved_cfg_${_ucfg}}")
+  unset(LJ_HAS_JITUTIL_${_ucfg} CACHE)
+  check_c_source_compiles([=[
+#ifdef LUAJIT_DISABLE_JITUTIL
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_HAS_JITUTIL_${_ucfg})
+  unset(LJ_DS_PUC51_LOAD_EOF_RETRY_ON_${_ucfg} CACHE)
+  check_c_source_compiles([=[
+#include "lj_arch.h"
+#if LJ_DS_PUC51_LOAD_EOF_RETRY
+int main(void) { return 0; }
+#else
+#error "not enabled"
+#endif
+]=] LJ_DS_PUC51_LOAD_EOF_RETRY_ON_${_ucfg})
+endforeach()
+foreach(_cfg IN LISTS _lj_probe_cfgs)
+  string(TOUPPER "${_cfg}" _ucfg)
+  set(CMAKE_C_FLAGS_${_ucfg} "${_lj_saved_cfg_${_ucfg}}")
+endforeach()
+set(CMAKE_REQUIRED_FLAGS "${_lj_saved_req_flags}")
+
+# Classify a per-configuration probe: sets <var>_ALL (every configuration has
+# the feature), <var>_NONE (none has it) and <var>_CONFIGS (the configurations
+# that have it). Single-configuration generators only build CMAKE_BUILD_TYPE,
+# or no configuration flags at all when it is empty; then the plain probe
+# result <var> decides, as before.
+macro(LJ_CLASSIFY_CONFIG_PROBE var)
+  if(CMAKE_CONFIGURATION_TYPES)
+    set(${var}_CONFIGS)
+    foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+      string(TOUPPER "${_cfg}" _ucfg)
+      if(${var}_${_ucfg})
+        list(APPEND ${var}_CONFIGS ${_cfg})
+      endif()
+    endforeach()
+    if(${var}_CONFIGS)
+      set(${var}_ALL 1)
+      foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+        if(NOT _cfg IN_LIST ${var}_CONFIGS)
+          set(${var}_ALL 0)
+        endif()
+      endforeach()
+    else()
+      set(${var}_ALL 0)
+    endif()
+    if(${var}_CONFIGS)
+      set(${var}_NONE 0)
+    else()
+      set(${var}_NONE 1)
+    endif()
+    # Generator expression: true in configurations where the feature is off.
+    set(_lj_enabled_conds)
+    foreach(_cfg IN LISTS ${var}_CONFIGS)
+      list(APPEND _lj_enabled_conds "$<CONFIG:${_cfg}>")
+    endforeach()
+    list(JOIN _lj_enabled_conds "," _lj_enabled_conds)
+    set(${var}_DISABLED "$<NOT:$<OR:${_lj_enabled_conds}>>")
+  else()
+    if(CMAKE_BUILD_TYPE)
+      string(TOUPPER "${CMAKE_BUILD_TYPE}" _ucfg)
+      set(${var}_ACTIVE ${${var}_${_ucfg}})
+    else()
+      set(${var}_ACTIVE ${${var}})
+    endif()
+    if(${var}_ACTIVE)
+      set(${var}_ALL 1)
+      set(${var}_NONE 0)
+    else()
+      set(${var}_ALL 0)
+      set(${var}_NONE 1)
+    endif()
+    set(${var}_CONFIGS)
+  endif()
+endmacro()
+LJ_CLASSIFY_CONFIG_PROBE(LJ_HAS_JITUTIL)
+LJ_CLASSIFY_CONFIG_PROBE(LJ_DS_PUC51_LOAD_EOF_RETRY_ON)
 set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
@@ -838,15 +940,23 @@ function(add_luajit_variant)
     if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
-      if(LJ_HAS_JITUTIL)
+      if(NOT LJ_HAS_JITUTIL_NONE)
         add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
           COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+        if(NOT LJ_HAS_JITUTIL_ALL)
+          set_tests_properties(${LJVAR_EXE_TARGET}_table_remove_ir PROPERTIES
+            DISABLED "${LJ_HAS_JITUTIL_DISABLED}")
+        endif()
       endif()
     endif()
-  elseif(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
+  elseif(LJ_HASJIT_1 AND NOT LJ_HAS_JITUTIL_NONE)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
+    if(NOT LJ_HAS_JITUTIL_ALL)
+      set_tests_properties(${LJVAR_EXE_TARGET}_table_remove_original PROPERTIES
+        DISABLED "${LJ_HAS_JITUTIL_DISABLED}")
+    endif()
   endif()
 endfunction()
 
@@ -897,7 +1007,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
   endif()
-  if(NOT LJ_DS_PUC51_LOAD_EOF_RETRY_ON AND _lj_compat51_case STREQUAL "load_eof_retry")
+  if(LJ_DS_PUC51_LOAD_EOF_RETRY_ON_NONE AND _lj_compat51_case STREQUAL "load_eof_retry")
     continue() # Pins LJ_DS_PUC51_LOAD_EOF_RETRY (off with LUAJIT_DISABLE_DS).
   endif()
   add_test(NAME luajit_compat51_${_lj_compat51_case}
@@ -905,6 +1015,11 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
+  if(NOT LJ_DS_PUC51_LOAD_EOF_RETRY_ON_ALL AND _lj_compat51_case STREQUAL "load_eof_retry")
+    # Multi-config build where only some configurations retry on EOF.
+    set_tests_properties(luajit_compat51_load_eof_retry PROPERTIES
+      DISABLED "${LJ_DS_PUC51_LOAD_EOF_RETRY_ON_DISABLED}")
+  endif()
 endforeach()
 
 if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
