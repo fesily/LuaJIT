@@ -934,6 +934,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Use exact binary64 operands for short decimal conversions. */
+#ifndef LJ_OPT_STRSCAN_FAST
+#define LJ_OPT_STRSCAN_FAST 0
+#endif
+
 /* Specialized suffix searches and single-byte substitutions. */
 #ifndef LJ_OPT_STRING_PATTERNS
 #define LJ_OPT_STRING_PATTERNS LJ_DS

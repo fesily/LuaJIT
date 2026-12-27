@@ -12,6 +12,19 @@
 #include "lj_char.h"
 #include "lj_strscan.h"
 
+#if LJ_OPT_STRSCAN_FAST
+#include <float.h>
+#endif
+
+/* Require binary64 evaluation without reciprocal approximations. */
+#if LJ_OPT_STRSCAN_FAST && LJ_64 && !defined(__FAST_MATH__) && \
+    !defined(_M_FP_FAST) && !defined(__RECIPROCAL_MATH__) && \
+    defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD == 0
+#define STRSCAN_FAST 1
+#else
+#define STRSCAN_FAST 0
+#endif
+
 /* -- Scanning numbers ---------------------------------------------------- */
 
 /*
@@ -371,6 +384,27 @@ static StrScanFmt strscan_bin(const uint8_t *p, TValue *o,
   return fmt;
 }
 
+#if STRSCAN_FAST
+/* Clinger's fast path. Integers through 2^53 and powers of ten through
+** 10^22 are exact in binary64. Round once, using division for e < 0.
+*/
+static LJ_AINLINE int strscan_fast(TValue *o, uint64_t x, int32_t e, int32_t neg)
+{
+  static const double pow10[] = {
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8,
+    1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+    1e18, 1e19, 1e20, 1e21, 1e22
+  };
+  double n;
+  if (x > U64x(00200000,00000000) || (uint32_t)(e+22) > 44) return 0;
+  n = (double)(int64_t)x;
+  if (e < 0) n /= pow10[-e];
+  else if (e > 0) n *= pow10[e];
+  o->n = neg ? -n : n;
+  return 1;
+}
+#endif
+
 /* Scan string containing a number. Returns format. Returns value in o. */
 StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 			   uint32_t opt)
@@ -406,7 +440,13 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     int cmask = LJ_CHAR_DIGIT;
     int base = (opt & STRSCAN_OPT_C) && *p == '0' ? 0 : 10;
     const uint8_t *sp, *dp = NULL;
-    uint32_t dig = 0, hasdig = 0, x = 0;
+    uint32_t dig = 0, hasdig = 0;
+#if STRSCAN_FAST
+    uint32_t rawdig;
+    uint64_t x = 0;
+#else
+    uint32_t x = 0;
+#endif
     int32_t ex = 0;
 
     /* Determine base and skip leading zeros. */
@@ -443,6 +483,9 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     }
     if (!(hasdig | dig)) return STRSCAN_ERROR;
 
+#if STRSCAN_FAST
+    rawdig = dig;  /* x still includes fractional trailing zeros. */
+#endif
     /* Handle decimal point. */
     if (dp) {
       if (base == 2) return STRSCAN_ERROR;
@@ -501,7 +544,7 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
     if (fmt == STRSCAN_INT && base == 10 &&
 	(dig < 10 || (dig == 10 && *sp <= '2' && x < 0x80000000u+neg))) {
       if ((opt & STRSCAN_OPT_TONUM)) {
-	o->n = neg ? -(double)x : (double)x;
+	o->n = neg ? -(double)(uint32_t)x : (double)(uint32_t)x;
 	return STRSCAN_NUM;
       } else if (x == 0 && neg) {
 	o->n = -0.0;
@@ -519,7 +562,12 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
       fmt = strscan_hex(sp, o, fmt, opt, ex, neg, dig);
     else if (base == 2)
       fmt = strscan_bin(sp, o, fmt, opt, ex, neg, dig);
+#if STRSCAN_FAST
+    else if (base != 10 || fmt != STRSCAN_NUM || rawdig > 16 ||
+	     !strscan_fast(o, x, ex - (int32_t)(rawdig-dig), neg))
+#else
     else
+#endif
       fmt = strscan_dec(sp, o, fmt, opt, ex, neg, dig);
 
     /* Try to convert number to integer, if requested. */
