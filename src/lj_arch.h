@@ -934,6 +934,16 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Use the short VM entry for stitched C calls on SysV x64. */
+#ifndef LJ_OPT_STITCH_ENTRY
+#define LJ_OPT_STITCH_ENTRY 0
+#endif
+#if LJ_OPT_STITCH_ENTRY && LJ_HASJIT && LJ_TARGET_X64 && LJ_GC64 && !LJ_ABI_WIN
+#define LJ_HASSTITCHENTRY 1
+#else
+#define LJ_HASSTITCHENTRY 0
+#endif
+
 /* Specialized suffix searches and single-byte substitutions. */
 #ifndef LJ_OPT_STRING_PATTERNS
 #define LJ_OPT_STRING_PATTERNS LJ_DS

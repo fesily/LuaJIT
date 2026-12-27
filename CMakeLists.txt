@@ -52,6 +52,11 @@ MARK_AS_ADVANCED(LUAJIT_DISABLE_FFI LUAJIT_ENABLE_LUA52COMPAT
   LUAJIT_DISABLE_GC64
   LUAJIT_DISABLE_JIT LUAJIT_CPU_SSE2 LUAJIT_CPU_NOCMOV)
 
+option(LJ_OPT_STITCH_ENTRY "Use the short VM entry for stitched C calls on SysV x64." OFF)
+if(LJ_OPT_STITCH_ENTRY)
+  add_definitions(-DLJ_OPT_STITCH_ENTRY=1)
+endif()
+
 # By default lj_arch.h follows LJ_DS. Accept an explicit CMake override.
 if(DEFINED LJ_OPT_TABLE_REMOVE)
   if(LJ_OPT_TABLE_REMOVE)
@@ -306,6 +311,11 @@ int main() { return 0; }
 IF(LUA_COMPAT_TAILCALL_COUNT_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_TAILCALL_COUNT)
 ENDIF()
+unset(LJ_HASSTITCHENTRY_1 CACHE)
+LJ_TEST_ARCH_VALUE(LJ_HASSTITCHENTRY 1)
+if(LJ_HASSTITCHENTRY_1)
+  list(APPEND DASM_FLAGS -D LJ_HASSTITCHENTRY)
+endif()
 unset(LJ_OPT_TABLE_REMOVE_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
@@ -535,6 +545,9 @@ int main(void)
 #endif
 #if LUA_COMPAT_TAILCALL_COUNT
   printf(\" -D LUA_COMPAT_TAILCALL_COUNT\");
+#endif
+#if LJ_HASSTITCHENTRY
+  printf(\" -D LJ_HASSTITCHENTRY\");
 #endif
 #if LJ_OPT_TABLE_REMOVE
   printf(\" -D LJ_OPT_TABLE_REMOVE\");
@@ -831,6 +844,14 @@ function(add_luajit_variant)
     endif()
     target_link_libraries(${LJVAR_EXE_TARGET} ${LIBS})
     set_target_properties(${LJVAR_EXE_TARGET} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
+
+  if(LJ_HASSTITCHENTRY_1 AND LJ_HAS_JITUTIL)
+    set(stitch_test "${LJVAR_EXE_TARGET}_stitch_entry")
+    add_executable(${stitch_test} "${LUAJIT_DIR}/test/stitch_entry.c")
+    target_include_directories(${stitch_test} PRIVATE "${variant_binary_dir}" "${LUAJIT_DIR}/src")
+    target_link_libraries(${stitch_test} ${LJVAR_LIB_TARGET} ${LIBS})
+    add_test(NAME ${stitch_test} COMMAND ${stitch_test} "${LUAJIT_DIR}/test/stitch_entry.lua")
   endif()
 
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
