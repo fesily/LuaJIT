@@ -109,6 +109,9 @@ XCFLAGS=
 #XCFLAGS+= -DLUAJIT_NUMMODE=1
 #XCFLAGS+= -DLUAJIT_NUMMODE=2
 #
+# Use immediate stores for stitched frame constants on x64 GC64.
+#XCFLAGS+= -DLJ_OPT_STITCH_IMM=1
+#
 # Disable LJ_GC64 mode for x64.
 #XCFLAGS+= -DLUAJIT_DISABLE_GC64
 #

@@ -2798,6 +2798,13 @@ static void asm_stack_restore(ASMState *as, SnapShot *snap)
 	Reg src = ra_alloc1(as, ref, rset_exclude(RSET_GPR, RID_BASE));
 	emit_movtomro(as, src, RID_BASE, ofs);
       }
+#if LJ_OPT_STITCH_IMM && LJ_TARGET_X64 && LJ_GC64
+    } else if ((sn & SNAP_FRAME) && as->T->linktype == LJ_TRLINK_STITCH &&
+	       ir->o == IR_KNUM && checki32((int64_t)ir_knum(ir)->u64)) {
+      /* MOV r/m64, imm32 sign-extends the raw frame bits. */
+      emit_i32(as, (int32_t)ir_knum(ir)->u64);
+      emit_rmro(as, XO_MOVmi, REX_64, RID_BASE, ofs);
+#endif
     } else if (irt_isnum(ir->t)) {
       Reg src = ra_alloc1(as, ref, RSET_FPR);
       emit_rmro(as, XO_MOVSDto, src, RID_BASE, ofs);
