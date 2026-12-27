@@ -853,6 +853,11 @@ function(add_luajit_variant)
     ${LUAJIT_DIR}/src
     ${LUAJIT_DIR}/dynasm)
 
+  if(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
+    add_test(NAME ${LJVAR_EXE_TARGET}_trace_unlink
+      COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_trace_unlink.lua")
+  endif()
+
   if(LJ_OPT_TABLE_REMOVE_ON)
     set(remove_test "${LUAJIT_DIR}/test/compat51/table_remove.lua")
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove

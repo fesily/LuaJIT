@@ -248,6 +248,8 @@ static void trace_flushroot(jit_State *J, GCtrace *T)
   if (pt->trace == T->traceno) {  /* Trace is first in chain. Easy. */
     pt->trace = T->nextroot;
 unpatch:
+    /* A caller may still link to T. Drop its stale chain of siblings. */
+    T->nextroot = 0;
     /* Unpatch modified bytecode only if the trace has not been flushed. */
     trace_unpatch(J, T);
   } else if (pt->trace) {  /* Otherwise search in chain of root traces. */
@@ -267,8 +269,12 @@ void lj_trace_flush(jit_State *J, TraceNo traceno)
 {
   if (traceno > 0 && traceno < J->sizetrace) {
     GCtrace *T = traceref(J, traceno);
-    if (T && T->root == 0)
+    if (T && T->root == 0) {
+      /* A black prototype or predecessor may gain a white successor.
+      ** Only a single-root flush leaves this new edge in the chain. */
+      if (T->nextroot) lj_gc_barriertrace(J2G(J), T->nextroot);
       trace_flushroot(J, T);
+    }
   }
 }
 
