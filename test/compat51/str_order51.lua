@@ -159,5 +159,5 @@ check("jit on")
 if jit then
   jit.off()
   check("jit off")  -- Second pass also re-hits the already interned keys.
-  jit.on()
+  pcall(jit.on)  -- No-op error when the JIT is compiled out.
 end

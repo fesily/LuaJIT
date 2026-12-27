@@ -16,7 +16,7 @@ local function alloc_kb(fn, calls)
     end
     local grown = collectgarbage("count") - before
     collectgarbage("restart")
-    jit.on()
+    pcall(jit.on)  -- No-op error when the JIT is compiled out.
     return grown
 end
 

@@ -829,13 +829,15 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
   while (lua_getstack(L1, level++, (lua_Debug*)&ar)) {
     GCfunc *fn;
     if (level > lim) {
-#if LJ_DS_TRACEBACK_PATCH
+#if LJ_DS_TRACEBACK_PATCH || LUA_COMPAT_TAILCALL_COUNT
       /* DST engine parity: 5.1 db_errorfb advances the *numeric* level
       ** (`while (lua_getstack(L1, level+LEVELS2, &ar)) level++;`).  Upstream
       ** LuaJIT's `level = ar.i_ci - TRACEBACK_LEVELS2` is wrong as soon as the
       ** LUA_COMPAT_TAILCALL_COUNT layer materializes virtual tail levels: every
       ** virtual level reports i_ci == 0, so the walk restarts at a negative
-      ** level and re-prints frames (duplicates + phantom C frames). */
+      ** level and re-prints frames (duplicates + phantom C frames).  Use the
+      ** numeric walk whenever virtual tail levels exist, even if the DS
+      ** traceback formatting is off (LUAJIT_DISABLE_DS). */
       if (!lua_getstack(L1, level + TRACEBACK_LEVELS2, (lua_Debug*)&ar)) {
 	level--;
       } else {
