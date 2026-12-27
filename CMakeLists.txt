@@ -45,6 +45,7 @@ option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." 
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
+option(LJ_OPT_STRSCAN_FAST "Use exact binary64 operands for short decimals." OFF)
 option(LUA_COMPAT_VARARG_N "Enable legacy Lua 5.1 arg.n population." OFF)
 option(LUAJIT_ENABLE_FSANITIZE "Enable fsanitize" OFF)
 option(LUAJIT_NUMMODE "num mode" 2)
@@ -91,6 +92,10 @@ ENDIF()
 IF(LUAJIT_CPU_NOCMOV)
   ADD_DEFINITIONS(-DLUAJIT_CPU_NOCMOV)
 ENDIF()
+
+if(LJ_OPT_STRSCAN_FAST)
+  add_definitions(-DLJ_OPT_STRSCAN_FAST=1)
+endif()
 
 IF(LUA_COMPAT_VARARG_N)
   ADD_DEFINITIONS(-DLUA_COMPAT_VARARG_N=1)
@@ -831,6 +836,14 @@ function(add_luajit_variant)
     endif()
     target_link_libraries(${LJVAR_EXE_TARGET} ${LIBS})
     set_target_properties(${LJVAR_EXE_TARGET} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
+
+  set(strscan_test "${LUAJIT_DIR}/test/test_strscan.lua")
+  add_test(NAME ${LJVAR_EXE_TARGET}_strscan
+    COMMAND ${LJVAR_EXE_TARGET} "${strscan_test}")
+  if(LJ_HASJIT_1)
+    add_test(NAME ${LJVAR_EXE_TARGET}_strscan_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${strscan_test}")
   endif()
 
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
