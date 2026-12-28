@@ -169,7 +169,7 @@ static void trace_save(jit_State *J, GCtrace *T)
   perftools_addtrace(T);
 #endif
 #if LJ_HASSYSPROF
-  lj_sysprof_add_trace(T);
+  lj_sysprof_add_trace(J2G(J), T);
 #endif
 }
 
@@ -179,7 +179,7 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
   if (T->traceno) {
     lj_gdbjit_deltrace(J, T);
 #if LJ_HASSYSPROF
-    lj_sysprof_del_trace(T);
+    lj_sysprof_del_trace(J2G(J), T);
 #endif
     if (T->traceno < J->freetrace)
       J->freetrace = T->traceno;
@@ -293,7 +293,7 @@ int lj_trace_flushall(lua_State *L)
 	trace_flushroot(J, T);
       lj_gdbjit_deltrace(J, T);
 #if LJ_HASSYSPROF
-      lj_sysprof_del_trace(T);
+      lj_sysprof_del_trace(J2G(J), T);
 #endif
       T->traceno = T->link = 0;  /* Blacklist the link for cont_stitch. */
       setgcrefnull(J->trace[i]);

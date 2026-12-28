@@ -713,6 +713,8 @@ $(LIB_VMDEF): $(BUILDVM_T) $(LJLIB_C)
 
 # All the library modules include the generated definitions.
 $(LJLIB_O): lj_libdef.h
+lj_mixprof.o: luajit.h
+lj_sysprof.o lj_mapi.o lj_trace.o lj_state.o lj_parse.o lj_bcread.o: lj_sysprof.h
 
 lj_folddef.h: $(BUILDVM_T) lj_opt_fold.c
 	$(E) "BUILDVM   $@"

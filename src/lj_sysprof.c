@@ -2,6 +2,10 @@
 ** Implementation of sysprof - platform and Lua profiler.
 */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #define lj_sysprof_c
 #define LUA_CORE
 
@@ -27,8 +31,8 @@
 
 #include <errno.h>
 #include <signal.h>
-#if LJ_TARGET_WINDOWS
 #include <stdlib.h>
+#if LJ_TARGET_WINDOWS
 /*
 ** There is no async signal delivery on Windows: the profile timer runs in
 ** a separate thread which steals the sample point from the profiled thread
@@ -37,37 +41,20 @@
 */
 #else
 #include <pthread.h>
+#include <ucontext.h>
+#if LJ_TARGET_ARM
 #include <execinfo.h>
+#else
+/* Use the same ABI declarations as lj_err.c. Including unwind.h would
+** conflict with its private exception types in an amalgamated build. */
+struct _Unwind_Context;
+extern uintptr_t _Unwind_GetIPInfo(struct _Unwind_Context *, int *);
+extern int _Unwind_Backtrace(int (*)(struct _Unwind_Context *, void *), void *);
+enum { SYSPROF_UNWIND_GO = 0, SYSPROF_UNWIND_END = 5 };
+#endif
 #include <time.h>
 #endif
 
-/*
-** Number of profiler frames we need to omit during stack
-** unwinding. This is only relevant for the POSIX backend, where the
-** sample is taken from the signal handler running on the profiled stack.
-**   +------------------------+
-** 0 | default_backtrace_host |
-**   +------------------------+
-** 1 | stream_backtrace_host  |
-**   +------------------------+
-** 2 |  stream_{guest/host}   |
-**   +------------------------+
-** 3 |      stream_event      |
-**   +------------------------+
-** 4 | sysprof_record_sample  |
-**   +------------------------+
-** 5 | sysprof_signal_handler |
-**   +------------------------+
-*/
-#if LJ_TARGET_WINDOWS
-/*
-** The host stack is unwound from the saved CONTEXT of the profiled thread,
-** so the sampler frames are not present on it at all.
-*/
-#define SYSPROF_HANDLER_STACK_DEPTH 0
-#else
-#define SYSPROF_HANDLER_STACK_DEPTH 6
-#endif
 #define SYSPROF_BACKTRACE_FRAME_MAX 512
 
 /* Check that vmstate fits in 4 bits (see streaming format) */
@@ -85,29 +72,6 @@ enum sysprof_state {
   SPS_HALT
 };
 
-/* Machine code ranges of the JIT traces that can appear in a sample. The
-** array is sized from the trace cache limit (JIT_P_maxtrace), which is the
-** upper bound of J->sizetrace.
-*/
-
-/*
-** Trace records created while the timer thread still owns the stream (the C
-** symbol dump of the prologue) are queued and written by that thread when it
-** finishes. Only plain values are queued: no GC object is touched by the
-** consumer, and the interval table is borrowed from the mcode entry.
-*/
-#define SYSPROF_MAX_PENDING_TRACES	64
-
-struct sysprof_pending_trace {
-  uint32_t traceno;
-  uintptr_t mcode;
-  uint32_t size;
-  GCproto *pt;
-  BCLine line;
-  const lj_symtab_trace_iv *iv;
-  uint32_t niv;
-};
-
 struct sysprof {
   global_State *g; /* Profiled VM. */
 #if LJ_TARGET_WINDOWS
@@ -116,9 +80,7 @@ struct sysprof {
   uintptr_t stack_low; /* Stack bounds of the profiled thread. */
   uintptr_t stack_high;
   int frozen; /* The profiled thread is suspended by the sampler. */
-  int prologue_c_pending; /* C symbols are dumped by the profiler thread. */
-  struct sysprof_pending_trace pending[SYSPROF_MAX_PENDING_TRACES];
-  uint32_t npending;	/* Traces queued while the symbols were dumped. */
+  volatile int prologue_c_pending; /* C symbols are dumped by the profiler thread. */
   uintptr_t vm_func[4]; /* Function entries of the VM assembly. */
   int nvm_func;
   uint8_t *own_buf; /* Buffer owned by the deferred writer (or NULL). */
@@ -127,6 +89,7 @@ struct sysprof {
   size_t pending_len;
 #else
   pthread_t thread; /* Profiled thread. */
+  uintptr_t sample_pc; /* Interrupted instruction, when available. */
 #endif
   volatile sig_atomic_t state; /* Internal state. */
   /* Sample clock: the start in 100ns units since 1601, and the elapsed time
@@ -149,25 +112,19 @@ struct sysprof {
   lj_profile_timer timer; /* Profiling timer. */
   int saved_errno; /* Saved errno when profiler failed. */
 #if LJ_HASJIT
-  /*
-  ** Snapshot of the trace machine code ranges. It is maintained on the
-  ** profiled thread and only read by the sampler: the JIT state must not be
-  ** walked from another thread, it may be suspended in the middle of a
-  ** reallocation of the trace array.
-  */
+  /* Indexed by TraceNo, sized to the VM's actual slot array. Only the
+  ** profiled thread mutates it, with sampling disabled during updates. */
   struct sysprof_mcode {
     uintptr_t start;
-    uint32_t size;
-    uint32_t traceno;
-    /* Machine code intervals with the Lua position of each (see
-    ** lj_symtab_trace_intervals). Owned by this entry, freed at stop; the
-    ** entries are zeroed on del_trace, never freed then: the sampler may be
-    ** in the middle of a lookup.
-    */
     lj_symtab_trace_iv *iv;
+    uintptr_t pt;       /* Opaque symbol, never dereferenced by the sampler. */
+    BCLine line;
+    uint32_t size;
     uint32_t niv;
+#if LJ_TARGET_WINDOWS
+    int pending;        /* Created during the C symbol dump. */
+#endif
   } *mcode;
-  uint32_t nmcode;	/* Entries in use. */
   uint32_t mcode_cap;	/* Allocated entries; never shrinks while profiling. */
 #endif
 };
@@ -309,35 +266,24 @@ static void sysprof_flush_pending(struct sysprof *sp);
 
 static void stream_prologue_c(struct sysprof *sp)
 {
-  int i;
   lj_symtab_dump_c(&sp->out);
   lj_wbuf_addn(&sp->out, ljp_header, sizeof(ljp_header));
   stream_time_base(sp);
-  /*
-  ** Traces created while the symbols were dumped are queued by the profiled
-  ** thread. They are events of the sample stream (like the ones the profiled
-  ** thread writes itself), so they go after the header; drain until the queue
-  ** stays empty, a trace can be created in between.
-  */
-  for (i = 0; i < 16; i++) {
-    sysprof_flush_pending(sp);
-    if (sp->npending == 0)
-      break;
-  }
-  sp->prologue_c_pending = 0;
-
+  /* Hand the stream to the VM after publishing all pending symbols. */
+  profile_lock(sp);
+  sysprof_flush_pending(sp);
   if (LJ_UNLIKELY(lj_wbuf_test_flag(&sp->out, STREAM_ERRIO | STREAM_STOP))) {
     sp->saved_errno = lj_wbuf_errno(&sp->out);
-    lj_wbuf_terminate(&sp->out);
     sp->state = SPS_HALT;
   }
+  sp->prologue_c_pending = 0;
+  profile_unlock(sp);
 }
 
 static void sysprof_startup(void)
 {
   struct sysprof *sp = &sysprof;
-  if (sp->state == SPS_PROFILE && stream_is_needed(sp) &&
-      sp->prologue_c_pending)
+  if (stream_is_needed(sp) && sp->prologue_c_pending)
     stream_prologue_c(sp);
 }
 #endif
@@ -485,94 +431,78 @@ static void *stream_frame_host(int frame_no, void *addr)
 {
   struct sysprof *sp = &sysprof;
   uintptr_t pc = (uintptr_t)addr;
-  uintptr_t func = 0;
-  /*
-  ** We don't want the profiler stack to be streamed, as it will
-  ** burden the profile with unnecessary information.
-  */
-  if (LJ_UNLIKELY(frame_no <= SYSPROF_HANDLER_STACK_DEPTH))
-    return addr;
-  else if (LJ_UNLIKELY(sp->opt.mode == LUAM_SYSPROF_LEAF &&
-                         frame_no > SYSPROF_HANDLER_STACK_DEPTH))
+  uintptr_t func;
+  /* The backtracer already starts at the interrupted instruction. */
+  if (!pc || (sp->opt.mode == LUAM_SYSPROF_LEAF && frame_no > 1))
     return NULL;
 
   lj_wbuf_addu64(&sp->out, pc);
-  if (pc != 0)
-    func = stream_func_begin(pc);
+  func = stream_func_begin(pc);
   /* Offset within the function, plus one; zero means "unknown". */
   lj_wbuf_addu64(&sp->out, func != 0 && pc >= func ? pc - func + 1 : 0);
-  return addr;
+  return sp->opt.mode == LUAM_SYSPROF_LEAF ? NULL : addr;
 }
 
-#if LJ_TARGET_WINDOWS && LJ_HASJIT
-/* Remember the machine code range of a trace. Profiled thread only. */
-static void sysprof_add_mcode(struct sysprof *sp, uintptr_t start, uint32_t size,
-			      uint32_t traceno, lj_symtab_trace_iv *iv,
-			      uint32_t niv)
+#if LJ_HASJIT
+/* Trace numbers are reused, and maxtrace can change during a session. Grow
+** with the VM's trace array, not the number of compilations. Takes
+** ownership of iv only on success. */
+static int sysprof_add_mcode(struct sysprof *sp, const GCtrace *tr,
+                             lj_symtab_trace_iv *iv, uint32_t niv)
 {
-  if (size == 0 || sp->mcode == NULL || sp->nmcode >= sp->mcode_cap) {
-    free(iv);
-    return;
+  uint32_t id = tr->traceno;
+  struct sysprof_mcode *mc;
+  if (id == 0 || !tr->szmcode) return 0;
+  if (id >= sp->mcode_cap) {
+    uint32_t n = G2J(sp->g)->sizetrace;
+    if (id >= n) return 0;
+    mc = (struct sysprof_mcode *)realloc(sp->mcode, n * sizeof(*mc));
+    if (!mc) return 0;
+    memset(mc + sp->mcode_cap, 0, (n - sp->mcode_cap) * sizeof(*mc));
+    sp->mcode = mc;
+    sp->mcode_cap = n;
   }
-  sp->mcode[sp->nmcode].start = start;
-  sp->mcode[sp->nmcode].size = size;
-  sp->mcode[sp->nmcode].iv = iv;
-  sp->mcode[sp->nmcode].niv = niv;
-  sp->mcode[sp->nmcode].traceno = traceno;
-  sp->nmcode++;
+  mc = &sp->mcode[id];
+  free(mc->iv);
+  mc->start = (uintptr_t)tr->mcode;
+  mc->size = tr->szmcode;
+  {
+    GCproto *pt = gco2pt(gcref(tr->startpt));
+    mc->pt = (uintptr_t)pt;
+    mc->line = lj_debug_line(pt, proto_bcpos(pt, mref(tr->startpc, const BCIns)));
+  }
+  mc->iv = iv;
+  mc->niv = niv;
+  return 1;
 }
 
-/* Snapshot the traces that exist when profiling starts. Profiled thread only. */
+static const struct sysprof_mcode *sysprof_mcode_of(const struct sysprof *sp,
+                                                   uint32_t id)
+{
+  return id < sp->mcode_cap && sp->mcode[id].size ? &sp->mcode[id] : NULL;
+}
+
 static void sysprof_collect_mcode(struct sysprof *sp)
 {
   jit_State *J = G2J(sp->g);
   MSize n;
-
-  /*
-  ** The trace array never grows beyond JIT_P_maxtrace (lj_trace.c), so that
-  ** is the exact bound for the ranges we may have to report. Allocated once,
-  ** on the profiled thread, so the sampler never sees the array move.
-  */
-  sp->nmcode = 0;
-  sp->mcode_cap = (uint32_t)J->param[JIT_P_maxtrace] + 1;
-  sp->mcode = (struct sysprof_mcode *)malloc(sizeof(*sp->mcode) *
-					     sp->mcode_cap);
-  if (sp->mcode == NULL) {
-    sp->mcode_cap = 0;
-    return;
-  }
   for (n = 1; n < J->sizetrace; n++) {
     GCtrace *T = traceref(J, n);
-    if (T != NULL && T->mcode != NULL) {
+    if (T != NULL && T != &J->cur && T->mcode != NULL) {
       lj_symtab_trace_iv *iv = NULL;
       int niv = lj_symtab_trace_intervals(T, &iv);
-      sysprof_add_mcode(sp, (uintptr_t)T->mcode, T->szmcode, T->traceno, iv,
-			(uint32_t)niv);
+      if (!sysprof_add_mcode(sp, T, iv, (uint32_t)niv)) free(iv);
     }
   }
 }
 
-/* Trace entry whose machine code contains pc, NULL if none. */
-static const void *sysprof_trace_at(const struct sysprof *sp, uintptr_t pc)
-{
-  uint32_t i;
-  for (i = 0; i < sp->nmcode; i++) {
-    if (pc >= sp->mcode[i].start &&
-	pc < sp->mcode[i].start + sp->mcode[i].size)
-      return &sp->mcode[i];
-  }
-  return NULL;
-}
-
-/* Release the machine code snapshot and the interval tables. */
 static void sysprof_free_mcode(struct sysprof *sp)
 {
   uint32_t i;
-  for (i = 0; i < sp->nmcode; i++)
-    free(sp->mcode[i].iv);
+  for (i = 1; i < sp->mcode_cap; i++) free(sp->mcode[i].iv);
   free(sp->mcode);
   sp->mcode = NULL;
-  sp->nmcode = sp->mcode_cap = 0;
+  sp->mcode_cap = 0;
 }
 
 /* Lua position of an address inside a trace: the last interval whose offset
@@ -599,26 +529,21 @@ static const lj_symtab_trace_iv *sysprof_iv_at(const struct sysprof_mcode *mc,
   return &mc->iv[found];
 }
 
-/* Lua position of a host frame address (JIT compiled code only). */
-static const lj_symtab_trace_iv *sysprof_iv_at_pc(const struct sysprof *sp,
-						  uintptr_t pc)
-{
-  const struct sysprof_mcode *mc =
-    (const struct sysprof_mcode *)sysprof_trace_at(sp, pc);
-  return mc != NULL ? sysprof_iv_at(mc, pc) : NULL;
-}
-
-/* Snapshot entry of a trace, found by trace number. */
-static const struct sysprof_mcode *sysprof_mcode_of(const struct sysprof *sp,
-						    uint32_t traceno)
+#if LJ_TARGET_WINDOWS
+/* A native caller can belong to a different trace from the sampled one. */
+static const struct sysprof_mcode *sysprof_trace_at(const struct sysprof *sp,
+                                                   uintptr_t pc)
 {
   uint32_t i;
-  for (i = 0; i < sp->nmcode; i++)
-    if (sp->mcode[i].traceno == traceno && sp->mcode[i].size != 0)
-      return &sp->mcode[i];
+  for (i = 1; i < sp->mcode_cap; i++) {
+    const struct sysprof_mcode *mc = &sp->mcode[i];
+    if (pc - mc->start < mc->size) return mc;
+  }
   return NULL;
 }
+#endif
 
+#if defined(EXITSTUBS_PER_GROUP)
 /*
 ** Exit stubs are shared by all traces: there is one group per
 ** EXITSTUBS_PER_GROUP exit numbers, and each stub only pushes its exit number
@@ -642,8 +567,6 @@ static const lj_symtab_trace_iv *sysprof_iv_at_stub(const struct sysprof *sp,
   if ((int32_t)traceno < 0)
     return NULL;  /* Not executing a trace, the stub is not ours. */
   J = G2J(sp->g);
-  if (traceno >= J->sizetrace)
-    return NULL;
   mc = sysprof_mcode_of(sp, (uint32_t)traceno);
   if (mc == NULL)
     return NULL;
@@ -666,6 +589,10 @@ static const lj_symtab_trace_iv *sysprof_iv_at_stub(const struct sysprof *sp,
   return NULL;
 }
 
+#endif
+#endif
+
+#if LJ_TARGET_WINDOWS && LJ_HASJIT
 /*
 ** Skip a frame that cannot be unwound generically.
 **
@@ -819,10 +746,11 @@ static void default_backtrace_host(
       break;
   }
 }
-#else
-static void default_backtrace_host(
-    void *(*writer)(int frame_no, void *addr))
+#elif LJ_TARGET_ARM
+/* ARM EHABI does not expose _Unwind_GetIPInfo. */
+static void default_backtrace_host(void *(*writer)(int, void *))
 {
+  enum { SYSPROF_HANDLER_STACK_DEPTH = 6 };
   static void *backtrace_buf[SYSPROF_BACKTRACE_FRAME_MAX] = {};
 
   struct sysprof *sp = &sysprof;
@@ -838,6 +766,51 @@ static void default_backtrace_host(
       return;
   }
 }
+#else
+struct sysprof_walk {
+  void *(*writer)(int frame_no, void *addr);
+  int depth;
+};
+
+/* The JIT's DWARF registration is for exception dispatch, with no CFA
+** instructions to unwind the frame (lj_err.c). Report the machine PC but
+** never ask the unwinder to step through it. Check each frame, since a
+** sample can land inside a native call made from a trace. */
+static int sysprof_walk_native(struct _Unwind_Context *ctx, void *arg)
+{
+  struct sysprof_walk *w = arg;
+  int before = 0;
+  uintptr_t pc = _Unwind_GetIPInfo(ctx, &before);
+  MCLink *area;
+  if (!pc || !w->writer) return SYSPROF_UNWIND_END;
+  /* An interrupted frame has an exact PC rather than a return address.
+  ** Its depth varies with inlining and the signal trampoline. */
+  if (!w->depth && !before && pc != sysprof.sample_pc)
+    return SYSPROF_UNWIND_GO;
+  if (w->depth >= SYSPROF_BACKTRACE_FRAME_MAX ||
+      !w->writer(++w->depth, (void *)pc))
+    return SYSPROF_UNWIND_END;
+#if LJ_HASMCREUSE
+  area = (MCLink *)G2J(sysprof.g)->mchead;  /* Active area may be older. */
+#else
+  area = (MCLink *)G2J(sysprof.g)->mcarea;
+#endif
+  for (; area; area = (MCLink *)area->next)
+    if (pc - (uintptr_t)area < area->size)
+      return SYSPROF_UNWIND_END;
+  return SYSPROF_UNWIND_GO;
+}
+
+static void default_backtrace_host(
+    void *(*writer)(int frame_no, void *addr))
+{
+  struct sysprof_walk walk = { writer, 0 };
+  if (writer && sysprof.sample_pc && sysprof.opt.mode == LUAM_SYSPROF_LEAF) {
+    writer(1, (void *)sysprof.sample_pc);
+    return;
+  }
+  _Unwind_Backtrace(sysprof_walk_native, &walk);
+}
 #endif
 
 static void stream_backtrace_host(struct sysprof *sp)
@@ -850,39 +823,31 @@ static void stream_backtrace_host(struct sysprof *sp)
 #if LJ_HASJIT
 static void stream_trace(struct sysprof *sp, uint32_t vmstate)
 {
-  stream_sample_header(sp, vmstate);
   struct lj_wbuf *out = &sp->out;
   uint32_t traceno = sp->g->vmstate;
-  jit_State *J = G2J(sp->g);
-  GCtrace *trace = traceref(J, traceno);
-
-  GCproto *pt = gco2pt(gcref(trace->startpt));
-  BCLine line = pt->firstline;
-
+  const struct sysprof_mcode *mc = sysprof_mcode_of(sp, traceno);
+  uintptr_t pt = mc ? mc->pt : 0;
+  BCLine line = mc ? mc->line : 0;
+  const lj_symtab_trace_iv *iv = NULL;
 #if LJ_TARGET_WINDOWS
-  /*
-  ** Prefer the interval that covers the sampled address: it names the
-  ** function and line of the bytecode the trace is at, not just the line
-  ** the trace started at.
-  */
-  if (sysprof_sample_ctx_valid) {
-    uintptr_t pc = (uintptr_t)sysprof_sample_ctx.Rip;
-    const lj_symtab_trace_iv *iv = sysprof_iv_at_pc(sp, pc);
-    if (iv == NULL)
-      iv = sysprof_iv_at_stub(sp, pc);
-    if (iv != NULL) {
-      pt = iv->pt;
-      line = iv->line;
-    }
-  }
+  uintptr_t pc = sysprof_sample_ctx_valid ? (uintptr_t)sysprof_sample_ctx.Rip : 0;
+  if (pc && (!mc || pc - mc->start >= mc->size)) mc = sysprof_trace_at(sp, pc);
+#else
+  uintptr_t pc = sp->sample_pc;
 #endif
+  if (mc && pc - mc->start < mc->size) iv = sysprof_iv_at(mc, pc);
+#if defined(EXITSTUBS_PER_GROUP)
+  if (pc && !iv) iv = sysprof_iv_at_stub(sp, pc);
+#endif
+  if (iv) {
+    pt = (uintptr_t)iv->pt;
+    line = iv->line;
+  }
 
+  stream_sample_header(sp, vmstate);
   lj_wbuf_addu64(out, traceno);
-  lj_wbuf_addu64(out, (uintptr_t)pt);
+  lj_wbuf_addu64(out, pt);
   lj_wbuf_addu64(out, (uint64_t)line);
-  /* The native callers of the trace: the frame in mcode is unwound through
-  ** the trace's stack layout, see sysprof_unwind_jit().
-  */
   stream_backtrace_host(sp);
 }
 #endif
@@ -1036,7 +1001,6 @@ static void sysprof_record_sample(struct sysprof *sp, siginfo_t *info)
   stream_event(sp, vmstate);
   if (LJ_UNLIKELY(lj_wbuf_test_flag(&sp->out, STREAM_ERRIO|STREAM_STOP))) {
     sp->saved_errno = lj_wbuf_errno(&sp->out);
-    lj_wbuf_terminate(&sp->out);
     sp->state = SPS_HALT;
   }
 }
@@ -1098,8 +1062,18 @@ static void sysprof_signal_handler(int sig, siginfo_t *info, void *ctx)
 {
   struct sysprof *sp = &sysprof;
 #if !LJ_TARGET_WINDOWS
+  int saved_errno = errno;
   UNUSED(sig);
+  if (!pthread_equal(pthread_self(), sp->thread)) return;
+#if LJ_TARGET_X64 && defined(REG_RIP)
+  sp->sample_pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
+#elif LJ_TARGET_X86 && defined(REG_EIP)
+  sp->sample_pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_EIP];
+#elif LJ_TARGET_ARM64
+  sp->sample_pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.pc;
+#else
   UNUSED(ctx);
+#endif
 #endif
 
   switch (sp->state) {
@@ -1127,38 +1101,28 @@ static void sysprof_signal_handler(int sig, siginfo_t *info, void *ctx)
       lj_assertX(0, "bad sysprof profiler state");
       break;
   }
+#if !LJ_TARGET_WINDOWS
+  errno = saved_errno;
+#endif
 }
 
-
-static void sysprof_queue_trace(struct sysprof *sp, const struct GCtrace *tr,
-				const lj_symtab_trace_iv *iv, uint32_t niv)
-{
-  struct sysprof_pending_trace *p;
-  if (sp->npending >= SYSPROF_MAX_PENDING_TRACES)
-    return;  /* Only degrades the name of a trace, the sample stays valid. */
-  p = &sp->pending[sp->npending];
-  p->traceno = (uint32_t)tr->traceno;
-  p->mcode = (uintptr_t)tr->mcode;
-  p->size = tr->szmcode;
-  p->pt = &gcref(tr->startpt)->pt;
-  p->line = lj_debug_line(p->pt, proto_bcpos(p->pt, mref(tr->startpc, const BCIns)));
-  p->iv = iv;
-  p->niv = niv;
-  sp->npending++;  /* Publish last: the timer thread reads the entry. */
-}
-
-/* Write the queued trace records (timer thread, owns the stream here). */
+#if LJ_TARGET_WINDOWS && LJ_HASJIT
+/* The timer cannot sample until the C prologue is complete. Use the live
+** index itself as the pending queue, so a GC or a reused ID also retires
+** the pending symbol. No GC object or separate interval copy is needed. */
 static void sysprof_flush_pending(struct sysprof *sp)
 {
-  uint32_t i, n = sp->npending;
-  for (i = 0; i < n; i++) {
-    const struct sysprof_pending_trace *p = &sp->pending[i];
+  uint32_t i;
+  for (i = 1; i < sp->mcode_cap; i++) {
+    struct sysprof_mcode *p = &sp->mcode[i];
     uint32_t k;
+    if (!p->pending) continue;
+    p->pending = 0;
     lj_wbuf_addbyte(&sp->out, LJP_SYMTAB_TRACE_EVENT);
-    lj_wbuf_addu64(&sp->out, p->traceno);
-    lj_wbuf_addu64(&sp->out, (uintptr_t)p->pt);
+    lj_wbuf_addu64(&sp->out, i);
+    lj_wbuf_addu64(&sp->out, p->pt);
     lj_wbuf_addu64(&sp->out, (uint64_t)p->line);
-    lj_wbuf_addu64(&sp->out, p->mcode);
+    lj_wbuf_addu64(&sp->out, p->start);
     lj_wbuf_addu64(&sp->out, (uint64_t)p->size);
     lj_wbuf_addu64(&sp->out, (uint64_t)p->niv);
     for (k = 0; k < p->niv; k++) {
@@ -1167,15 +1131,8 @@ static void sysprof_flush_pending(struct sysprof *sp)
       lj_wbuf_addu64(&sp->out, (uint64_t)p->iv[k].line);
     }
   }
-  /* Keep the records that were queued while the flush was running. */
-  if (sp->npending > n) {
-    memmove(&sp->pending[0], &sp->pending[n],
-	    (sp->npending - n) * sizeof(sp->pending[0]));
-    sp->npending -= n;
-  } else {
-    sp->npending = 0;
-  }
 }
+#endif
 
 /* -- Internal ------------------------------------------------------------ */
 
@@ -1229,8 +1186,10 @@ static int sysprof_init(struct sysprof *sp, lua_State *L,
     */
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
                          GetCurrentProcess(), &sp->thread_handle, 0, FALSE,
-                         DUPLICATE_SAME_ACCESS))
+                         DUPLICATE_SAME_ACCESS)) {
+      sp->g = NULL;
       return PROFILE_ERRIO;
+    }
     tib = (PNT_TIB)NtCurrentTeb();
     sp->stack_low = (uintptr_t)tib->StackLimit;
     sp->stack_high = (uintptr_t)tib->StackBase;
@@ -1287,14 +1246,13 @@ int lj_sysprof_set_backtracer(luam_Sysprof_backtracer backtracer) {
   if (backtracer == NULL) {
     sp->backtracer = default_backtrace_host;
 #if !LJ_TARGET_WINDOWS
-    /*
-    ** XXX: `backtrace` is not signal-safe, according to man,
-    ** because it is lazy loaded on the first call, which triggers
-    ** allocations. We need to call `backtrace` before starting profiling
-    ** to avoid lazy loading.
-    */
+    /* Resolve the unwind entry points before entering a signal handler. */
+#if LJ_TARGET_ARM
     void *dummy = NULL;
     backtrace(&dummy, 1);
+#else
+    default_backtrace_host(NULL);
+#endif
 #endif
   }
   else {
@@ -1330,10 +1288,11 @@ int lj_sysprof_start(lua_State *L, const struct luam_Sysprof_Options *opt)
     if (LJ_UNLIKELY(lj_wbuf_test_flag(&sp->out, STREAM_ERRIO|STREAM_STOP))) {
       /* on_stop call may change errno value. */
       const int saved_errno = lj_wbuf_errno(&sp->out);
-      /* Ignore possible errors. mp->out.buf may be NULL here. */
+      /* The writer may have cleared out.buf. */
       sp->on_stop(opt->ctx, sp->out.buf);
       lj_wbuf_terminate(&sp->out);
       sp->state = SPS_IDLE;
+      sp->g = NULL;
 #if LJ_TARGET_WINDOWS
       if (sp->thread_handle != NULL) {
 	CloseHandle(sp->thread_handle);
@@ -1368,11 +1327,9 @@ int lj_sysprof_start(lua_State *L, const struct luam_Sysprof_Options *opt)
   sp->nvm_func = lj_symtab_vm_functions(sp->vm_func,
 					(int)(sizeof(sp->vm_func) /
 					      sizeof(sp->vm_func[0])));
-#if LJ_HASJIT
+#endif
   if (stream_is_needed(sp))
     sysprof_collect_mcode(sp);
-#endif
-#endif
 
   sp->timer.opt.interval_msec = (int)opt->interval;
   sp->timer.opt.handler = sysprof_signal_handler;
@@ -1380,7 +1337,13 @@ int lj_sysprof_start(lua_State *L, const struct luam_Sysprof_Options *opt)
   sp->timer.opt.startup = sysprof_startup;
 #endif
   lj_profile_timer_start(&sp->timer);
-
+#if LJ_TARGET_WINDOWS
+  if (!sp->timer.thread) {
+    sp->saved_errno = EAGAIN;
+    sp->state = SPS_HALT;
+    return lj_sysprof_stop(L);
+  }
+#endif
   return PROFILE_SUCCESS;
 }
 
@@ -1405,14 +1368,21 @@ int lj_sysprof_stop(lua_State *L)
   /* The timer thread is joined, so no sample can be in flight. */
   sysprof_drain_stream(sp);
 #endif
+  sysprof_free_mcode(sp);
 
+  sp->g = NULL;
   if (SPS_HALT == sp->state) {
-    errno = sp->saved_errno;
+    /* Release the caller's resources even if the writer stopped early. */
+    int saved_errno = sp->saved_errno;
+    if (stream_is_needed(sp)) {
+      sp->on_stop(sp->opt.ctx, out->buf);
+      lj_wbuf_terminate(out);
+    }
     sp->state = SPS_IDLE;
-    /* wbuf was terminated when error occurred. */
 #if LJ_TARGET_WINDOWS
     sysprof_release_stream(sp);
 #endif
+    errno = saved_errno;
     return PROFILE_ERRIO;
   }
 
@@ -1441,9 +1411,6 @@ int lj_sysprof_stop(lua_State *L)
 #if LJ_TARGET_WINDOWS
   sysprof_release_stream(sp);
 #endif
-#if LJ_HASJIT
-  sysprof_free_mcode(sp);
-#endif
   return PROFILE_SUCCESS;
 }
 
@@ -1456,11 +1423,11 @@ int lj_sysprof_report(struct luam_Sysprof_Counters *counters)
   return PROFILE_SUCCESS;
 }
 
-void lj_sysprof_add_proto(const struct GCproto *pt)
+void lj_sysprof_add_proto(global_State *g, const struct GCproto *pt)
 {
   struct sysprof *sp = &sysprof;
 
-  if (sp->state != SPS_PROFILE || sp->opt.mode == LUAM_SYSPROF_DEFAULT)
+  if (sp->state != SPS_PROFILE || sp->g != g || !stream_is_needed(sp))
     return;
 #if LJ_TARGET_WINDOWS
   /* The profiler thread still owns the stream while it dumps the C symbols. */
@@ -1480,73 +1447,56 @@ void lj_sysprof_add_proto(const struct GCproto *pt)
 }
 
 #if LJ_HASJIT
-void lj_sysprof_add_trace(const struct GCtrace *tr)
+void lj_sysprof_add_trace(global_State *g, const struct GCtrace *tr)
 {
   struct sysprof *sp = &sysprof;
   lj_symtab_trace_iv *iv = NULL;
-  int niv;
+  int indexed, niv;
 
-  if (sp->state != SPS_PROFILE || sp->opt.mode == LUAM_SYSPROF_DEFAULT)
+  if (sp->state != SPS_PROFILE || sp->g != g || !stream_is_needed(sp))
     return;
 
-  /*
-  ** Map the trace machine code to Lua positions once, here: the snapshots are
-  ** complete now and never change, so the sampler only has to binary search
-  ** the prepared table, and the profile carries the mapping for later use.
-  */
   niv = lj_symtab_trace_intervals(tr, &iv);
-
 #if LJ_TARGET_WINDOWS
-  /*
-  ** The machine code snapshot must be complete for every trace created while
-  ** profiling, including those created before the timer thread finished the C
-  ** symbol dump: the sampler reads the snapshot to recognise JIT frames, and
-  ** a missing range silently truncates every host chain that runs through it.
-  ** Appending is safe here, it does not touch the stream that the timer
-  ** thread may still own.
-  */
-  sysprof_add_mcode(sp, (uintptr_t)tr->mcode, tr->szmcode, tr->traceno, iv,
-		    (uint32_t)niv);
   if (sp->prologue_c_pending) {
-    /* The timer thread owns the stream: it writes the record when done. */
-    sysprof_queue_trace(sp, tr, iv, (uint32_t)niv);
-    return;
+    profile_lock(sp);
+    if (sp->prologue_c_pending) {
+      if (sysprof_add_mcode(sp, tr, iv, (uint32_t)niv))
+        sp->mcode[tr->traceno].pending = 1;
+      else
+        free(iv);
+      profile_unlock(sp);
+      return;
+    }
+    profile_unlock(sp);
+    if (sp->state != SPS_PROFILE) { free(iv); return; }
   }
-#else
-  free(iv);
-  iv = NULL;
-  niv = 0;
 #endif
-
-  /* See the comment about the sysprof state above. */
+  /* The sampler checks this state after suspending the VM. The table and
+  ** its intervals may be moved or freed only while it cannot read them. */
   sp->state = SPS_IDLE;
+  indexed = sysprof_add_mcode(sp, tr, iv, (uint32_t)niv);
   lj_wbuf_addbyte(&sp->out, LJP_SYMTAB_TRACE_EVENT);
   lj_symtab_dump_trace(&sp->out, tr, iv, niv);
+  if (!indexed) free(iv);
   sp->state = SPS_PROFILE;
 }
-#endif /* LJ_HASJIT */
 
-#if LJ_HASJIT
-/*
-** The trace is being flushed or freed. Forget its machine code range while
-** the sampler may still be scanning the snapshot: the size is cleared first,
-** so a racing lookup can no longer match the entry.
-*/
-void lj_sysprof_del_trace(const struct GCtrace *tr)
+void lj_sysprof_del_trace(global_State *g, const struct GCtrace *tr)
 {
   struct sysprof *sp = &sysprof;
-  uint32_t i;
-
-  if (sp->mcode == NULL)
-    return;
-  for (i = 0; i < sp->nmcode; i++) {
-    if (sp->mcode[i].traceno == (uint32_t)tr->traceno &&
-	sp->mcode[i].start == (uintptr_t)tr->mcode) {
-      sp->mcode[i].size = 0;
-      sp->mcode[i].traceno = 0;
-      sp->mcode[i].niv = 0;
-      break;
+  uint32_t id = tr->traceno;
+  if (sp->state == SPS_PROFILE && sp->g == g && id < sp->mcode_cap) {
+    struct sysprof_mcode *mc = &sp->mcode[id];
+    /* Serialize retirement with the one-time Windows prologue handoff. */
+    profile_lock(sp);
+    if (sp->state == SPS_PROFILE && mc->start == (uintptr_t)tr->mcode) {
+      sp->state = SPS_IDLE;
+      free(mc->iv);
+      memset(mc, 0, sizeof(*mc));
+      sp->state = SPS_PROFILE;
     }
+    profile_unlock(sp);
   }
 }
 #endif /* LJ_HASJIT */
@@ -1586,19 +1536,22 @@ int lj_sysprof_report(struct luam_Sysprof_Counters *counters)
   return PROFILE_ERRUSE;
 }
 
-void lj_sysprof_add_proto(const struct GCproto *pt)
+void lj_sysprof_add_proto(global_State *g, const struct GCproto *pt)
 {
+  UNUSED(g);
   UNUSED(pt);
 }
 
 #if LJ_HASJIT
-void lj_sysprof_add_trace(const struct GCtrace *tr)
+void lj_sysprof_add_trace(global_State *g, const struct GCtrace *tr)
 {
+  UNUSED(g);
   UNUSED(tr);
 }
 
-void lj_sysprof_del_trace(const struct GCtrace *tr)
+void lj_sysprof_del_trace(global_State *g, const struct GCtrace *tr)
 {
+  UNUSED(g);
   UNUSED(tr);
 }
 #endif /* LJ_HASJIT */

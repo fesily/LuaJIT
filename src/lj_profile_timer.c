@@ -20,11 +20,11 @@ void lj_profile_timer_start(lj_profile_timer *timer)
   struct sigaction sa;
   tm.it_value.tv_sec = tm.it_interval.tv_sec = interval / 1000;
   tm.it_value.tv_usec = tm.it_interval.tv_usec = (interval % 1000) * 1000;
-  setitimer(ITIMER_PROF, &tm, NULL);
   sa.sa_flags = SA_RESTART | SA_SIGINFO;
   sa.sa_sigaction = timer->opt.handler;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGPROF, &sa, &timer->oldsa);
+  setitimer(ITIMER_PROF, &tm, NULL);
 }
 
 /* Stop profiling timer. */
@@ -92,7 +92,7 @@ static DWORD WINAPI timer_thread(void *timerx)
   ** the same as the sampling interval: without the finest resolution the
   ** Sleep() below overshoots the requested interval several times over.
   */
-  timer->wmm_tbp(1);
+  if (timer->wmm) timer->wmm_tbp(1);
 #endif
   if (timer->opt.startup != NULL)
     timer->opt.startup();
@@ -102,7 +102,7 @@ static DWORD WINAPI timer_thread(void *timerx)
     timer->opt.handler();
   }
 #if LJ_TARGET_WINDOWS && !LJ_TARGET_UWP
-  timer->wmm_tep(1);
+  if (timer->wmm) timer->wmm_tep(1);
 #endif
   return 0;
 }
@@ -118,8 +118,8 @@ void lj_profile_timer_start(lj_profile_timer *timer)
 	(WMM_TPFUNC)GetProcAddress(timer->wmm, "timeBeginPeriod");
       timer->wmm_tep = (WMM_TPFUNC)GetProcAddress(timer->wmm, "timeEndPeriod");
       if (!timer->wmm_tbp || !timer->wmm_tep) {
+	FreeLibrary(timer->wmm);
 	timer->wmm = NULL;
-	return;
       }
     }
   }
@@ -133,7 +133,11 @@ void lj_profile_timer_start(lj_profile_timer *timer)
 void lj_profile_timer_stop(lj_profile_timer *timer)
 {
   timer->abort = 1;
-  WaitForSingleObject(timer->thread, INFINITE);
+  if (timer->thread) {
+    WaitForSingleObject(timer->thread, INFINITE);
+    CloseHandle(timer->thread);
+    timer->thread = NULL;
+  }
   DeleteCriticalSection(&timer->lock);
 }
 

@@ -55,24 +55,23 @@ local function rotate_right(node)
     return l_subtree;
 end
 
-local function rebalance(node, key)
+-- A deletion may shrink either subtree. Pick the rotation from the
+-- children's balance factors, which also works for insertions.
+local function rebalance(node)
+  update_height(node)
   local balance = get_balance(node)
-
-  if -1 <= balance and balance <=1 then
-    return node
-  end
-
-  if balance > 1 and key < node.left.key then
+  if balance > 1 then
+    if get_balance(node.left) < 0 then
+      node.left = rotate_left(node.left)
+    end
     return rotate_right(node)
-  elseif balance < -1 and key > node.right.key then
-    return rotate_left(node)
-  elseif balance > 1 and key > node.left.key then
-    node.left = rotate_left(node.left)
-    return rotate_right(node)
-  elseif balance < -1 and key < node.right.key then
-    node.right = rotate_right(node.right)
+  elseif balance < -1 then
+    if get_balance(node.right) > 0 then
+      node.right = rotate_right(node.right)
+    end
     return rotate_left(node)
   end
+  return node
 end
 
 function M.insert(node, key, value)
@@ -89,8 +88,26 @@ function M.insert(node, key, value)
     node.value = value
   end
 
-  update_height(node)
-  return rebalance(node, key)
+  return rebalance(node)
+end
+
+function M.remove(node, key)
+  if node == nil then return nil end
+  if key < node.key then
+    node.left = M.remove(node.left, key)
+  elseif key > node.key then
+    node.right = M.remove(node.right, key)
+  elseif not node.left then
+    return node.right
+  elseif not node.right then
+    return node.left
+  else
+    local successor = node.right
+    while successor.left do successor = successor.left end
+    node.key, node.value = successor.key, successor.value
+    node.right = M.remove(node.right, successor.key)
+  end
+  return rebalance(node)
 end
 
 function M.floor(node, key)

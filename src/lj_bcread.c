@@ -391,7 +391,7 @@ GCproto *lj_bcread_proto(LexState *ls)
 
   /* Add a new prototype to the profiler. */
 #if LJ_HASSYSPROF
-  lj_sysprof_add_proto(pt);
+  lj_sysprof_add_proto(G(ls->L), pt);
 #endif
 
   return pt;

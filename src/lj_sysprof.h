@@ -115,13 +115,13 @@ int lj_sysprof_stop(lua_State *L);
 
 int lj_sysprof_report(struct luam_Sysprof_Counters *counters);
 
-void lj_sysprof_add_proto(const struct GCproto *pt);
+void lj_sysprof_add_proto(struct global_State *g, const struct GCproto *pt);
 
 #if LJ_HASJIT
-void lj_sysprof_add_trace(const struct GCtrace *tr);
+void lj_sysprof_add_trace(struct global_State *g, const struct GCtrace *tr);
 
 /* The trace is being flushed or freed: forget its machine code range. */
-void lj_sysprof_del_trace(const struct GCtrace *tr);
+void lj_sysprof_del_trace(struct global_State *g, const struct GCtrace *tr);
 #endif /* LJ_HASJIT */
 
 #endif

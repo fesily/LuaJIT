@@ -55,6 +55,29 @@ function M.parse_sym_lfunc(reader, symtab)
   }
 end
 
+-- The stream has no trace retirement event. A reused number or any
+-- overlap with a new code range proves that the whole old trace is gone.
+-- Keep disjoint ranges keyed by start address, retiring overlaps from
+-- right to left. Frames already decoded by sysprof retain their locations.
+local function replace_range(symtab, traceno, start, size)
+  local ranges = symtab.ranges
+  local old = symtab.trace[traceno]
+  if old and old.size > 0 then
+    ranges = avl.remove(ranges, old.mcode)
+  end
+  if size > 0 then
+    local last = start + size - 1
+    while true do
+      local base, id = avl.floor(ranges, last)
+      if not base or base + symtab.trace[id].size <= start then break end
+      ranges = avl.remove(ranges, base)
+      symtab.trace[id] = nil
+    end
+    ranges = avl.insert(ranges, start, traceno)
+  end
+  symtab.ranges = ranges
+end
+
 function M.parse_sym_trace(reader, symtab, version)
   local traceno = reader:read_uleb128()
   local sym_addr = reader:read_uleb128()
@@ -65,12 +88,7 @@ function M.parse_sym_trace(reader, symtab, version)
     -- Machine code range: lets a host frame inside JIT code name its trace.
     mcode = reader:read_uleb128()
     mcode_size = reader:read_uleb128()
-    symtab.tracelist[#symtab.tracelist + 1] = {
-      start = mcode,
-      stop = mcode + mcode_size,
-      traceno = traceno,
-    }
-    symtab.tracelist_dirty = true
+    replace_range(symtab, traceno, mcode, mcode_size)
   end
 
   symtab.trace[traceno] = {
@@ -94,8 +112,6 @@ function M.parse_sym_trace(reader, symtab, version)
   end
 end
 
--- Trace whose machine code contains addr, or nil. The list is sorted lazily:
--- trace records arrive both in the prologue and as stream events.
 -- File name of a module path, used to qualify a symbol: lua51.dll, not the
 -- full path.
 function M.module_name(path)
@@ -149,25 +165,11 @@ function M.trace_iv_at(symtab, addr)
   return traceno, found
 end
 
+-- Trace whose machine code contains addr, or nil.
 function M.trace_at(symtab, addr)
-  local list = symtab.tracelist
-  if not list or #list == 0 then return nil end
-  if symtab.tracelist_dirty then
-    table.sort(list, function(a, b) return a.start < b.start end)
-    symtab.tracelist_dirty = false
-  end
-  local lo, hi, found = 1, #list, nil
-  while lo <= hi do
-    local mid = math.floor((lo + hi) / 2)
-    if list[mid].start <= addr then
-      found = list[mid]
-      lo = mid + 1
-    else
-      hi = mid - 1
-    end
-  end
-  if found and addr < found.stop then
-    return found.traceno
+  local base, id = avl.floor(symtab.ranges, addr)
+  if base and addr < base + symtab.trace[id].size then
+    return id
   end
   return nil
 end
@@ -215,8 +217,7 @@ function M.parse(reader)
     cfunc = nil,
     modules = {},
     vm = {},
-    tracelist = {},
-    tracelist_dirty = false,
+    ranges = nil,
   }
   local magic = reader:read_octets(3)
   local version = reader:read_octets(1)

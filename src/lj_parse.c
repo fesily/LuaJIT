@@ -1748,7 +1748,7 @@ static GCproto *fs_finish(LexState *ls)
 
   /* Add a new prototype to the profiler. */
 #if LJ_HASSYSPROF
-  lj_sysprof_add_proto(pt);
+  lj_sysprof_add_proto(G(L), pt);
 #endif
 
   L->top--;  /* Pop table of constants. */

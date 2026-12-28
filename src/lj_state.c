@@ -23,6 +23,7 @@
 #include "lj_ctype.h"
 #endif
 #include "lj_trace.h"
+#include "lj_sysprof.h"
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_prng.h"
@@ -333,6 +334,9 @@ LUA_API void lua_close(lua_State *L)
   global_State *g = G(L);
   int i;
   L = mainthread(g);  /* Only the main thread can be closed. */
+#if LJ_HASSYSPROF
+  lj_sysprof_stop(L);
+#endif
 #if LJ_HASPROFILE
   luaJIT_profile_stop(L);
 #endif

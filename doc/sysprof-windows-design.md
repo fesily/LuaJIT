@@ -6,9 +6,12 @@ and the host-callchain support added to the low-overhead profiler
 as the porting checklist for moving the work onto a branch based on LuaJIT
 v2.1.
 
-Status: implemented and verified on Windows x64 against the tarantool
-`master` tree (MinGW build, GC64). The POSIX backend of sysprof is
-untouched; the ELF parts of the symbol table are unchanged.
+The original Windows port was verified against Tarantool's GC64 build.
+This v2.1 branch also supports Linux. On Linux x64, leaf mode records the
+interrupted PC directly. Callgraph mode walks the native frames up to and
+including the first JIT PC. The JIT's exception registration lacks the CFA
+rules needed to unwind through that frame. Outer native callers beyond this
+boundary are omitted. See [the regression tests](../test/sysprof/README.md).
 
 ## 1. Sampling architecture
 
@@ -120,7 +123,7 @@ defence is needed for the first case and harmless for the second.
 
 ### 3.3 `lj_bcread.c`, `lj_parse.c` — new prototypes
 
-`lj_sysprof_add_proto(pt)` is called right after a prototype is created, so
+`lj_sysprof_add_proto(g, pt)` is called right after a prototype is created, so
 the symbol table can be extended while profiling (the stream carries
 `SYMTAB_LFUNC` events). Both call sites are part of the port.
 
@@ -130,9 +133,9 @@ Three hooks, all on the profiled thread:
 
 | hook | site | purpose |
 |---|---|---|
-| `lj_sysprof_add_trace(T)` | `trace_save()` | dump the trace record and extend the mcode snapshot |
-| `lj_sysprof_del_trace(T)` | `lj_trace_free()` | forget the range of a freed trace |
-| `lj_sysprof_del_trace(T)` | `lj_trace_flushall()` | **separate path**: flushall calls `lj_gdbjit_deltrace()` directly, it does not go through `lj_trace_free()` |
+| `lj_sysprof_add_trace(g, T)` | `trace_save()` | dump the trace record and extend the mcode snapshot |
+| `lj_sysprof_del_trace(g, T)` | `lj_trace_free()` | forget the range of a freed trace |
+| `lj_sysprof_del_trace(g, T)` | `lj_trace_flushall()` | **separate path**: flushall calls `lj_gdbjit_deltrace()` directly, it does not go through `lj_trace_free()` |
 
 Hooking only the free path leaves flushed traces in the snapshot, which
 mis-attributes later samples to a dead trace number.
@@ -162,20 +165,22 @@ Windows parts (`#if LJ_TARGET_WINDOWS`):
 
 #### 3.5.1 Trace machine code snapshot
 
-The sampler must be able to answer "which trace contains this PC" without
-touching the JIT state (the thread may be suspended in the middle of a
-reallocation of `J->trace`). It keeps a flat array:
+Only the profiled VM publishes records. The VM thread indexes them by
+TraceNo and grows the array to `J->sizetrace` as needed. Each slot owns its
+snapshot intervals, address range and source location. A sample looks up
+the running trace directly, without dereferencing the VM's trace array.
+Windows can also search for the code range of a native caller.
 
-```c
-struct sysprof_mcode { uintptr_t start; uint32_t size; uint32_t traceno; };
-```
+The VM thread retires a slot on trace GC or global flush. It checks both the
+ID and the machine address before releasing the interval table. Removing
+one root from dispatch alone does not free its code. Stopping a session or
+closing its VM releases the entire index. Counters-only mode needs no index.
 
-* capacity is `J->param[JIT_P_maxtrace] + 1`, the exact bound of
-  `J->sizetrace` (`lj_trace.c`), allocated once when profiling starts;
-* filled at start (existing traces) and from `lj_sysprof_add_trace()`;
-* `lj_sysprof_del_trace()` clears `size` first and `traceno` second, so a
-  racing lookup stops matching before the number disappears;
-* the sampler only reads it; no allocation happens while sampling.
+With `LJ_HASMCREUSE`, the active area can be an older area. Linux checks
+the full list starting at `mchead` when deciding where to stop a native
+walk. The offline parser retires an old range on ID reuse or any overlap
+with a new range. Earlier samples keep their original locations. The
+stream format is unchanged and has no explicit retirement event.
 
 #### 3.5.2 Unwinding past JIT code
 
@@ -208,10 +213,8 @@ trace is saved):
   the same trick `jit.util.traceinfo(tr, sn, true)` uses), the prototype is
   `(GCproto *)((char *)startpc - sizeof(GCproto))`, the line is
   `lj_debug_line(pt, pc - startpc)`;
-* the table is stored next to the mcode range (`struct sysprof_mcode`) and
-  freed when profiling stops; `lj_sysprof_del_trace()` clears the count so a
-  flushed trace stops matching, but the memory stays (the sampler may be in
-  the middle of a lookup);
+* the index owns the intervals until the trace is retired or replaced,
+  or until the session ends (see §3.5.1);
 * the sampler only binary searches the table (last interval with `off <= pc`)
   — no JIT state, no IR decoding, no GC pointers while the thread is frozen;
 * the same records go into the profile (`SYMTAB_TRACE`, §4.2) so the tools
@@ -219,8 +222,9 @@ trace is saved):
 
 Traces that existed when profiling started are handled the same way in
 `sysprof_collect_mcode()`, and the ones created while the prologue dumps C
-symbols are queued as plain data and written by the timer thread right after
-the `ljp` header (they are events of the sample stream).
+symbols are flagged in the live index. The timer thread holds the timer lock
+while it writes surviving queued entries after the `ljp` header and hands
+the stream back to the VM thread. Retirement also removes a queued entry.
 
 Exit *stubs* live in a separate allocation, shared by all traces: one group
 per `EXITSTUBS_PER_GROUP` exit numbers, each stub only pushing its exit number
@@ -400,7 +404,7 @@ addresses for the module before them.
 | `ljp` stream | timer thread (prologue-C, samples), profiled thread (proto/trace events) | – | the profiled thread sets `SPS_IDLE` around a symbol event; the sampler re-checks the state *after* `SuspendThread` and skips the sample if it is not `SPS_PROFILE` |
 | `lj_wbuf` buffer | sampler | – | flush swapped out while frozen, written after `ResumeThread` |
 | `lj_symtab` | timer thread (C part) | – | `malloc` only, no Lua allocator |
-| mcode snapshot | profiled thread | sampler | append + clear-range; the sampler never allocates or walks JIT state |
+| mcode snapshot | profiled thread | sampler | slot updates with sampling paused, plus the timer lock during prologue handoff |
 | `host_frames` (jit.profile) | profiled thread | profiled thread (callback) | no lock needed |
 
 ## 6. Where the profiled-thread side must stay single-writer
@@ -644,8 +648,8 @@ practice the first traces of a profile — was then unknown to the sampler:
 `RtlPcToFileHeader()` failed, `sysprof_trace_at()` failed, and the walk
 stopped at the JIT frame, so all callers below a trace were missing and the
 chain degraded into the leaf/VM fallback (the "repeated frames" symptoms).
-The snapshot is now updated before the early return; it is plain data, so
-appending it does not touch the stream that the timer thread may own.
+The VM now updates the index before returning and leaves the stream with
+the timer thread until the prologue completes.
 
 **b. A resolver answer dropped by multi-value truncation.** The parser asked
 the resolver with `local _, name = resolver and resolver:resolve(addr, entry)`.

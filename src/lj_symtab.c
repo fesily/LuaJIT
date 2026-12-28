@@ -830,7 +830,9 @@ static void dump_lua_objects(struct lj_wbuf *out, const struct global_State *g)
     case (~LJ_TTRACE): {
       const GCtrace *tr = gco2trace(o);
       lj_symtab_trace_iv *iv = NULL;
-      int niv = lj_symtab_trace_intervals(tr, &iv);
+      int niv;
+      if (!tr->traceno) break;  /* Already invalidated by a full flush. */
+      niv = lj_symtab_trace_intervals(tr, &iv);
       lj_wbuf_addbyte(out, SYMTAB_TRACE);
       lj_symtab_dump_trace(out, tr, iv, niv);
       free(iv);
