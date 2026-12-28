@@ -618,6 +618,12 @@
 #define LJ_HASJIT		1
 #endif
 
+/* Reuse collected trace bodies under machine-code pressure (x64 GC64). */
+#ifndef LJ_OPT_MCODE_REUSE
+#define LJ_OPT_MCODE_REUSE	0
+#endif
+#define LJ_HASMCREUSE	(LJ_OPT_MCODE_REUSE && LJ_HASJIT && LJ_TARGET_X64 && LJ_GC64)
+
 /* Windows ETW JIT symbol provider. Off by default: define LUAJIT_ENABLE_ETW
 ** (CMake: -DLUAJIT_ENABLE_ETW=ON) to compile it in.
 */

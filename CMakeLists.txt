@@ -41,6 +41,7 @@ INCLUDE(CheckTypeSize)
 option(LUAJIT_DISABLE_FFI "Disable FFI." OFF)
 option(LUAJIT_ENABLE_LUA52COMPAT "Enable Lua 5.2 compatibility." OFF)
 option(LUAJIT_DISABLE_JIT "Disable JIT." OFF)
+option(LJ_OPT_MCODE_REUSE "Reuse collected trace machine code on x64 GC64." OFF)
 option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." OFF)
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
@@ -51,6 +52,10 @@ option(LUAJIT_NUMMODE "num mode" 2)
 MARK_AS_ADVANCED(LUAJIT_DISABLE_FFI LUAJIT_ENABLE_LUA52COMPAT
   LUAJIT_DISABLE_GC64
   LUAJIT_DISABLE_JIT LUAJIT_CPU_SSE2 LUAJIT_CPU_NOCMOV)
+
+if(LJ_OPT_MCODE_REUSE)
+  add_definitions(-DLJ_OPT_MCODE_REUSE=1)
+endif()
 
 # By default lj_arch.h follows LJ_DS. Accept an explicit CMake override.
 if(DEFINED LJ_OPT_TABLE_REMOVE)
@@ -284,7 +289,9 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_OPT_STRING_PATTERNS_ON)
-# jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; the IR test needs it.
+unset(LJ_HASMCREUSE_1 CACHE)
+LJ_TEST_ARCH_VALUE(LJ_HASMCREUSE 1)
+# The IR and mcode tests require jit.util.
 unset(LJ_HAS_JITUTIL CACHE)
 check_c_source_compiles([=[
 #ifdef LUAJIT_DISABLE_JITUTIL
@@ -839,6 +846,10 @@ function(add_luajit_variant)
   if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${pattern_test}")
+    if(LJ_HASMCREUSE_1 AND LJ_HAS_JITUTIL)
+      add_test(NAME ${LJVAR_EXE_TARGET}_mcode_reuse
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/jit/mcode_reuse.lua")
+    endif()
     if(LJ_OPT_STRING_PATTERNS_ON AND LJ_HAS_JITUTIL)
       add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_patterns.lua"

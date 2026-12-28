@@ -181,6 +181,9 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
   if (T->traceno) {
     lj_gdbjit_deltrace(J, T);
     lj_etw_deltrace(J, T);
+#if LJ_HASMCREUSE
+    lj_mcode_release(T);
+#endif
     if (T->traceno < J->freetrace)
       J->freetrace = T->traceno;
     setgcrefnull(J->trace[T->traceno]);

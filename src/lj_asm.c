@@ -2529,6 +2529,10 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   as->mcp = as->mctop;
   as->mclim = as->mcbot + MCLIM_REDZONE;
   asm_setup_target(as);
+#if LJ_HASMCREUSE
+  /* A recycled interval may end immediately above a live trace. */
+  if (LJ_UNLIKELY(as->mcp < as->mclim)) asm_mclimit(as);
+#endif
 
   /*
   ** This is a loop, because the MCode may have to be (re-)assembled
@@ -2622,6 +2626,11 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
     emit_branch_track(as);
 #endif
     asm_phi_fixup(as);
+#if LJ_HASMCREUSE
+    /* Reserve the complete first cell before publishing any trace links. */
+    if (LJ_UNLIKELY(((uintptr_t)as->mcp & ~(uintptr_t)7) < (uintptr_t)as->mcbot))
+      asm_mclimit(as);
+#endif
 
     if (J->curfinal->nins >= T->nins) {  /* IR didn't grow? */
       lj_assertA(J->curfinal->nk == T->nk, "unexpected IR constant growth");
