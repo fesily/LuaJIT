@@ -155,6 +155,9 @@ typedef struct FuncState {
   BCLine minline, maxline;	/* Min/max line number. */
   MSize vbase;			/* Base of variable stack for this function. */
   uint8_t flags;		/* Prototype flags. */
+#if LJ_OPT_JMPX
+  uint8_t haswide;		/* Unresolved wide branches. */
+#endif
   uint8_t numparams;		/* Number of parameters. */
   uint8_t framesize;		/* Fixed frame size. */
   uint8_t nuv;			/* Number of upvalues */
@@ -288,10 +291,32 @@ void lj_parse_keepcdata(LexState *ls, TValue *tv, GCcdata *cd)
 
 /* -- Jump list handling -------------------------------------------------- */
 
+#if LJ_OPT_JMPX
+/* Keep overflow targets on the lexer stack so nested functions and syntax
+** errors use the same storage lifetime as the bytecode. PC 0 is the header. */
+static BCPos *jmp_targets(FuncState *fs)
+{
+  LexState *ls = fs->ls;
+  if (ls->sizewide < ls->sizebcstack) {
+    lj_mem_reallocvec(fs->L, ls->wide, ls->sizewide, ls->sizebcstack, BCPos);
+    memset(ls->wide + ls->sizewide, 0,
+	   (ls->sizebcstack - ls->sizewide) * sizeof(BCPos));
+    ls->sizewide = ls->sizebcstack;
+  }
+  return ls->wide + (fs->bcbase - ls->bcstack);
+}
+#endif
+
 /* Get next element in jump list. */
 static BCPos jmp_next(FuncState *fs, BCPos pc)
 {
   ptrdiff_t delta = bc_j(fs->bcbase[pc].ins);
+#if LJ_OPT_JMPX
+  if (LJ_UNLIKELY(fs->haswide)) {
+    BCPos dest = jmp_targets(fs)[pc];
+    if (dest) return dest;
+  }
+#endif
   if ((BCPos)delta == NO_JMP)
     return NO_JMP;
   else
@@ -348,8 +373,18 @@ static void jmp_patchins(FuncState *fs, BCPos pc, BCPos dest)
   BCIns *jmp = &fs->bcbase[pc].ins;
   BCPos offset = dest-(pc+1)+BCBIAS_J;
   lj_assertFS(dest != NO_JMP, "uninitialized jump target");
+#if LJ_OPT_JMPX
+  if (LJ_UNLIKELY(offset > BCMAX_D)) {
+    fs->haswide = 1;
+    jmp_targets(fs)[pc] = dest;
+    return;
+  }
+  if (LJ_UNLIKELY(fs->haswide))
+    jmp_targets(fs)[pc] = 0;
+#else
   if (offset > BCMAX_D)
     err_syntax(fs->ls, LJ_ERR_XJUMP);
+#endif
   setbc_d(jmp, offset);
 }
 
@@ -734,6 +769,9 @@ static BCPos bcemit_jmp(FuncState *fs)
   BCIns *ip = &fs->bcbase[j].ins;
   fs->jpc = NO_JMP;
   if ((int32_t)j >= (int32_t)fs->lasttarget && bc_op(*ip) == BC_UCLO) {
+#if LJ_OPT_JMPX
+    if (LJ_UNLIKELY(fs->haswide)) jmp_targets(fs)[j] = 0;
+#endif
     setbc_j(ip, NO_JMP);
     fs->lasttarget = j+1;
   } else {
@@ -1346,6 +1384,9 @@ static void gola_close(LexState *ls, VarInfo *vg)
     BCPos next = jmp_next(fs, pc);
     if (next != NO_JMP) jmp_patch(fs, next, pc);  /* Jump to UCLO. */
     setbc_op(ip, BC_UCLO);  /* Turn into UCLO. */
+#if LJ_OPT_JMPX
+    if (LJ_UNLIKELY(fs->haswide)) jmp_targets(fs)[pc] = 0;
+#endif
     setbc_j(ip, NO_JMP);
   }
 }
@@ -1709,11 +1750,17 @@ static void fs_fixup_ret(FuncState *fs)
       case BC_RETM: case BC_RET: case BC_RET0: case BC_RET1:
 	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
 	fs->bcbase[offset].line = fs->bcbase[pc].line;
+#if LJ_OPT_JMPX
+	/* Route long returns through the same fixup as gotos. */
+	fs->bcbase[pc].ins = BCINS_AD(BC_UCLO, 0, 0);
+	jmp_patchins(fs, pc, offset);
+#else
 	offset = offset-(pc+1)+BCBIAS_J;
 	if (offset > BCMAX_D)
 	  err_syntax(fs->ls, LJ_ERR_XFIXUP);
 	/* Replace with UCLO plus branch. */
 	fs->bcbase[pc].ins = BCINS_AD(BC_UCLO, 0, offset);
+#endif
 	break;
       case BC_FNEW:
 	return;  /* We're done. */
@@ -1724,6 +1771,65 @@ static void fs_fixup_ret(FuncState *fs)
   }
 }
 
+#if LJ_OPT_JMPX
+/* Finalize only after jump lists, UCLO fixups and child prototypes.
+** All instructions stay at their original PCs, including paired tests.
+** Large iterator loops use ITERC: ISNEXT assumes its target is ITERN.
+*/
+static LJ_NOINLINE MSize fs_finish_jmpx(FuncState *fs)
+{
+  BCPos *target = jmp_targets(fs);
+  BCInsLine *bc = fs->bcbase;
+  BCPos i, n = 0, first = 0;
+  for (i = 1; i < fs->pc; i++) {
+    BCPos dst = target[i];
+    if (!(i & BCMAX_D)) first = n;
+    if (dst) {
+      BCIns ins = bc[i].ins;
+      BCOp op;
+      switch (bc_op(ins)) {
+      case BC_JMP: op = BC_JMPX; break;
+      case BC_UCLO: op = BC_UCLOX; break;
+      case BC_FORI: op = BC_FORIX; break;
+      case BC_FORL: op = BC_FORLX; break;
+      case BC_LOOP: op = BC_LOOPX; break;
+      case BC_ISNEXT:
+        setbc_op(&bc[dst].ins, BC_ITERC);
+        op = BC_JMPX;
+        break;
+      case BC_ITERL:
+        /* The backedge can exceed the limit before the forward edge. */
+        if (bc_op(bc[dst-1].ins) == BC_ISNEXT) {
+          setbc_op(&bc[dst-1].ins, BC_JMP);
+          setbc_op(&bc[i-1].ins, BC_ITERC);
+        }
+        op = BC_ITERLX;
+        break;
+      default: err_syntax(fs->ls, LJ_ERR_XJUMP); return 0;
+      }
+      bc[i].ins = BCINS_AD(op, bc_a(ins), n - first);
+      n++;
+    }
+  }
+  return n ? n + ((fs->pc + BCMAX_D) >> 16) : 0;
+}
+
+static LJ_NOINLINE void fs_copy_jmpx(FuncState *fs, GCproto *pt)
+{
+  BCPos *target = jmp_targets(fs);
+  int32_t *tab = proto_jtab(pt);
+  BCPos i, n = (fs->pc + BCMAX_D) >> 16;
+  for (i = 0; i < fs->pc; i++) {
+    if (!(i & BCMAX_D)) tab[i >> 16] = (int32_t)n;
+    if (target[i]) {
+      tab[n++] = (int32_t)target[i] - (int32_t)i - 1;
+      target[i] = 0;  /* The next child can reuse this part of the lexer stack. */
+    }
+  }
+  lj_assertFS(n == proto_njumpwords(pt), "bad wide jump count");
+}
+#endif
+
 /* Finish a FuncState and return the new prototype. */
 static GCproto *fs_finish(LexState *ls)
 {
@@ -1731,6 +1837,9 @@ static GCproto *fs_finish(LexState *ls)
   FuncState *fs = ls->fs;
   BCLine numline = fs->maxline - fs->minline;
   size_t sizept, ofsk, ofsuv, ofsli, ofsdbg, ofsvar;
+#if LJ_OPT_JMPX
+  MSize nj = 0;
+#endif
   GCproto *pt;
 
   /* Apply final fixups. */
@@ -1749,10 +1858,17 @@ static GCproto *fs_finish(LexState *ls)
   }
 #endif
 
+#if LJ_OPT_JMPX
+  if (LJ_UNLIKELY(fs->haswide)) nj = fs_finish_jmpx(fs);
+#endif
+
   /* Calculate total size of prototype including all colocated arrays. */
   sizept = sizeof(GCproto) + fs->pc*sizeof(BCIns) + fs->nkgc*sizeof(GCRef);
   sizept = (sizept + sizeof(TValue)-1) & ~(sizeof(TValue)-1);
   ofsk = sizept; sizept += fs->nkn*sizeof(TValue);
+#if LJ_OPT_JMPX
+  sizept += nj*sizeof(int32_t);
+#endif
   ofsuv = sizept; sizept += ((fs->nuv+1)&~1)*2;
   ofsli = sizept; sizept += fs_prep_line(fs, numline);
   ofsdbg = sizept; sizept += fs_prep_var(ls, fs, &ofsvar);
@@ -1780,6 +1896,12 @@ static GCproto *fs_finish(LexState *ls)
   fs_fixup_bc(fs, pt, (BCIns *)((char *)pt + sizeof(GCproto)), fs->pc);
   fs_fixup_k(fs, pt, (void *)((char *)pt + ofsk));
   fs_fixup_uv1(fs, pt, (uint16_t *)((char *)pt + ofsuv));
+#if LJ_OPT_JMPX
+  if (LJ_UNLIKELY(nj)) {
+    fs_copy_jmpx(fs, pt);
+    pt->flags |= PROTO_NOJIT;  /* Only this prototype needs wide jumps. */
+  }
+#endif
   fs_fixup_line(fs, pt, (void *)((char *)pt + ofsli), numline);
   fs_fixup_var(ls, pt, (uint8_t *)((char *)pt + ofsdbg), ofsvar);
 
@@ -1811,6 +1933,9 @@ static void fs_init(LexState *ls, FuncState *fs)
   fs->nuv = 0;
   fs->bl = NULL;
   fs->flags = 0;
+#if LJ_OPT_JMPX
+  fs->haswide = 0;
+#endif
   fs->framesize = 1;  /* Minimum frame size. */
   fs->kt = lj_tab_new(L, 0, 0);
 #if LJ_DS_PUC51_DUMP

@@ -875,6 +875,14 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Interpreter-only long jumps for oversized source functions. */
+#ifndef LJ_OPT_JMPX
+#define LJ_OPT_JMPX 0
+#endif
+#if LJ_OPT_JMPX && !(LJ_TARGET_X64 && LJ_GC64)
+#error "LJ_OPT_JMPX requires the x64 GC64 interpreter"
+#endif
+
 /* Keep the first operand on ties and unordered min/max comparisons. */
 #ifndef LUA_COMPAT_MINMAX
 #define LUA_COMPAT_MINMAX (LJ_TARGET_X86ORX64 && LUAJIT_ENABLE_LUA51COMPAT)

@@ -456,6 +456,17 @@ typedef struct GCproto {
 #define proto_bc(pt)		((BCIns *)((char *)(pt) + sizeof(GCproto)))
 #define proto_bcpos(pt, pc)	((BCPos)((pc) - proto_bc(pt)))
 #define proto_uv(pt)		(mref((pt)->uv, uint16_t))
+#if LJ_OPT_JMPX
+
+/* Wide prototypes only. A page directory followed by signed deltas is
+** colocated between the number constants and the upvalues. Each page spans
+** 2^16 instruction PCs, so its local index always fits the D operand. */
+#define proto_jtab(pt) ((int32_t *)(mref((pt)->k, TValue) + (pt)->sizekn))
+#define proto_njumpwords(pt) ((MSize)(((char *)proto_uv(pt) - \
+                               (char *)proto_jtab(pt)) / sizeof(int32_t)))
+#define proto_jdelta(pt, pc, d) \
+  (proto_jtab(pt)[proto_jtab(pt)[proto_bcpos((pt), (pc)) >> 16] + (d)])
+#endif
 
 #define proto_chunkname(pt)	(strref((pt)->chunkname))
 #define proto_chunknamestr(pt)	(strdata(proto_chunkname((pt))))

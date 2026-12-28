@@ -45,6 +45,7 @@ option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." 
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
+option(LJ_OPT_JMPX "Enable interpreter-only long jumps on x64 GC64." OFF)
 option(LUA_COMPAT_VARARG_N "Enable legacy Lua 5.1 arg.n population." OFF)
 option(LUAJIT_ENABLE_FSANITIZE "Enable fsanitize" OFF)
 option(LUAJIT_NUMMODE "num mode" 2)
@@ -90,6 +91,10 @@ ENDIF()
 
 IF(LUAJIT_CPU_NOCMOV)
   ADD_DEFINITIONS(-DLUAJIT_CPU_NOCMOV)
+ENDIF()
+
+IF(LJ_OPT_JMPX)
+  ADD_DEFINITIONS(-DLJ_OPT_JMPX=1)
 ENDIF()
 
 IF(LUA_COMPAT_VARARG_N)
@@ -318,6 +323,21 @@ int main() { return 0; }
 IF(LJ_OPT_TABLE_REMOVE_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
 ENDIF()
+unset(LJ_OPT_JMPX_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_OPT_JMPX
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LJ_OPT_JMPX_ON)
+IF(LJ_OPT_JMPX_ON)
+  SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_JMPX)
+  set(_lj_jmpx_mode on)
+ELSE()
+  set(_lj_jmpx_mode off)
+ENDIF()
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_TAILCALL_CFRAME
@@ -538,6 +558,9 @@ int main(void)
 #endif
 #if LJ_OPT_TABLE_REMOVE
   printf(\" -D LJ_OPT_TABLE_REMOVE\");
+#endif
+#if LJ_OPT_JMPX
+  printf(\" -D LJ_OPT_JMPX\");
 #endif
 #if LJ_TARGET_MIPSR6
   printf(\" -D MIPSR6\");
@@ -833,6 +856,17 @@ function(add_luajit_variant)
     set_target_properties(${LJVAR_EXE_TARGET} PROPERTIES ENABLE_EXPORTS ON)
   endif()
 
+  if(LJ_HAS_JITUTIL AND TARGET_LJARCH STREQUAL "x64")
+    set(jmpx_test "${LUAJIT_DIR}/test/compat51/jmpx.lua"
+        "${variant_vmdef_lua}" "${LUAJIT_DIR}/src/jit/bc.lua" ${_lj_jmpx_mode})
+    add_test(NAME ${LJVAR_EXE_TARGET}_jmpx
+      COMMAND ${LJVAR_EXE_TARGET} ${jmpx_test})
+    if(LJ_HASJIT_1)
+      add_test(NAME ${LJVAR_EXE_TARGET}_jmpx_jit_off
+        COMMAND ${LJVAR_EXE_TARGET} -joff ${jmpx_test})
+    endif()
+  endif()
+
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns
     COMMAND ${LJVAR_EXE_TARGET} "${pattern_test}")
@@ -960,7 +994,7 @@ foreach(_lj_upvalue_vm luajit luajit-arenagc)
   endif()
   add_test(NAME ${_lj_upvalue_vm}_compat51_tailcall_upvalue
     COMMAND ${_lj_upvalue_vm} ${LUAJIT_DIR}/test/compat51/tailcall_upvalue.lua
-      ${_lj_upvalue_mode})
+      ${_lj_upvalue_mode} ${_lj_jmpx_mode})
   set_tests_properties(${_lj_upvalue_vm}_compat51_tailcall_upvalue PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR} LABELS luajit_compat51 TIMEOUT 30)
 endforeach()

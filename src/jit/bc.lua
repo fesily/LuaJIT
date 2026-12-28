@@ -62,7 +62,7 @@ end
 
 -- Return one bytecode line.
 local function bcline(func, pc, prefix)
-  local ins, m = funcbc(func, pc)
+  local ins, m, delta = funcbc(func, pc)
   if not ins then return end
   local ma, mb, mc = m & 7, (m >> 3) & 15, (m >> 7) & 15
   local a = (ins >> 8) & 0xff
@@ -72,7 +72,7 @@ local function bcline(func, pc, prefix)
     pc, prefix or "  ", op, ma == 0 ? "" : a)
   local d = ins >> 16
   if mc == 13 then -- BCMjump
-    return format("%s=> %04d\n", s, pc+d-0x7fff)
+    return format("%s=> %04d\n", s, pc+1+(delta or (d-0x8000)))
   end
   if mb != 0 then
     d &= 0xff
@@ -114,9 +114,9 @@ end
 local function bctargets(func)
   local target = {}
   for pc=1,1000000000 do
-    local ins, m = funcbc(func, pc)
+    local ins, m, delta = funcbc(func, pc)
     if not ins then break end
-    if m & (15 << 7) == (13 << 7) then target[pc+(ins >> 16)-0x7fff] = true end
+    if m & (15 << 7) == (13 << 7) then target[pc+1+(delta or ((ins >> 16)-0x8000))] = true end
   end
   return target
 end

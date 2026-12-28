@@ -259,6 +259,15 @@
 #error "DynASM -D LUA_COMPAT_TAILCALL_COUNT does not match lj_arch.h"
 #endif
 |
+|.if LJ_OPT_JMPX
+||#define LJ_VM_JMPX	1
+|.else
+||#define LJ_VM_JMPX	0
+|.endif
+#if LJ_VM_JMPX != LJ_OPT_JMPX
+#error "DynASM -D LJ_OPT_JMPX does not match lj_arch.h"
+#endif
+|
 |.macro ins_call
 |  // BASE = new base, RB = LFUNC, RD = nargs+1
 |  mov [BASE-8], PC
@@ -342,6 +351,31 @@
 |
 |.macro branchPC, reg
 |  lea PC, [PC+reg*4-BCBIAS_J*4]
+|.endmacro
+|
+|// Paired comparisons consume the JMP directly, bypassing dispatch.
+|.macro branch_test
+|  movzx RDd, PC_RD
+|.if LJ_OPT_JMPX
+|  cmp PC_OP, BC_JMPX
+|  je =>BC_JMPX
+|.endif
+|  branchPC RD
+|.endmacro
+|
+|// Lookup the per-page delta using the current instruction's PC.
+|// PC points one instruction past it. Keep RA intact for FORI/L, ITERL and UCLO.
+|.macro jmpx_delta
+|  mov RB, [BASE-16]
+|  cleartp RB
+|  mov RB, LFUNC:RB->pc
+|  lea TMPR, [PC-4]
+|  sub TMPR, RB
+|  shr TMPR, 18                 // 65536 instructions per page.
+|  mov RBd, [RB+PC2PROTO(sizekn)]
+|  lea RB, [KBASE+RB*8]
+|  add RDd, [RB+TMPR*4]
+|  movsxd RD, dword [RB+RD*4]
 |.endmacro
 |
 |// Assumes DISPATCH is relative to GL.
@@ -993,8 +1027,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  lea PC, [PC+4]
   |  jb >6
   |5:
-  |  movzx RDd, PC_RD
-  |  branchPC RD
+  |  branch_test
   |6:
   |  ins_next
   |
@@ -3086,8 +3119,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp RAd, RDd
     |  jmp_comp jge, jl, jg, jle, >9
     |6:
-    |  movzx RDd, PC_RD
-    |  branchPC RD
+    |  branch_test
     |9:
     |  ins_next
     |
@@ -3123,8 +3155,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp <6
     |.else
     |  jmp_comp jbe, ja, jb, jae, >1
-    |  movzx RDd, PC_RD
-    |  branchPC RD
+    |  branch_test
     |1:
     |  ins_next
     |.endif
@@ -3149,8 +3180,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  je >9
     }
-    |  movzx RDd, PC_RD
-    |  branchPC RD
+    |  branch_test
     |9:
     |  ins_next
     |
@@ -3190,8 +3220,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   iseqne_end:
     if (vk) {
       |1:				// EQ: Branch to the target.
-      |  movzx RDd, PC_RD
-      |  branchPC RD
+      |  branch_test
       |2:				// NE: Fallthrough to next instruction.
       |.if not FFI
       |3:
@@ -3201,8 +3230,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |3:
       |.endif
       |2:				// NE: Branch to the target.
-      |  movzx RDd, PC_RD
-      |  branchPC RD
+      |  branch_test
       |1:				// EQ: Fallthrough to next instruction.
     }
     if (LJ_DUALNUM && (op == BC_ISEQV || op == BC_ISNEV ||
@@ -3281,8 +3309,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  je >9
     }
-    |  movzx RDd, PC_RD
-    |  branchPC RD
+    |  branch_test
     |9:
     |  ins_next
     |
@@ -3321,8 +3348,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     if (!LJ_HASFFI) goto iseqne_test;
     if (vk) {
       |  jne >3
-      |  movzx RDd, PC_RD
-      |  branchPC RD
+      |  branch_test
       |2:
       |  ins_next
       |3:
@@ -3331,8 +3357,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  je >2
       |  cmp RBd, LJ_TCDATA; je ->vmeta_equal_cd
-      |  movzx RDd, PC_RD
-      |  branchPC RD
+      |  branch_test
       |2:
       |  ins_next
     }
@@ -3357,8 +3382,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     if (op == BC_ISTC || op == BC_ISFC) {
       |  mov [BASE+RA*8], RB
     }
-    |  movzx RDd, PC_RD
-    |  branchPC RD
+    |  branch_test
     |1:					// Fallthrough to the next instruction.
     |  ins_next
     break;
@@ -4997,6 +5021,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     | // Fall through. Assumes BC_ILOOP follows and ins_A is a no-op.
     break;
 
+#if LJ_OPT_JMPX
+  case BC_LOOPX:  /* Loop extent is only used by the recorder. */
+#endif
   case BC_ILOOP:
     |  ins_A	// RA = base, RD = target (loop extent)
     |  ins_next
@@ -5037,6 +5064,32 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp RD
     |.endif
     break;
+
+#if LJ_OPT_JMPX
+  case BC_JMPX:
+    |  jmpx_delta
+    |  lea PC, [PC+RD*4]
+    |  ins_next
+    break;
+
+  case BC_UCLOX:
+  case BC_FORIX:
+  case BC_FORLX:
+  case BC_ITERLX:
+    |  jmpx_delta
+    |  add RD, BCBIAS_J
+    /* Reuse the regular handlers without their hot counters. */
+    if (op == BC_UCLOX) {
+      |  jmp =>BC_UCLO
+    } else if (op == BC_FORIX) {
+      |  jmp =>BC_FORI
+    } else if (op == BC_FORLX) {
+      |  jmp =>BC_IFORL
+    } else {
+      |  jmp =>BC_IITERL
+    }
+    break;
+#endif
 
   case BC_JMP:
     |  ins_AJ	// RA = unused, RD = target
