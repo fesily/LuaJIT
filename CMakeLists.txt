@@ -266,6 +266,8 @@ endforeach()
 if(CMAKE_REQUIRED_DEFINITIONS)
   list(REMOVE_DUPLICATES CMAKE_REQUIRED_DEFINITIONS)
 endif()
+unset(LJ_HASPROFILE_1 CACHE)
+LJ_TEST_ARCH_VALUE(LJ_HASPROFILE 1)
 # Leave the default to lj_arch.h unless explicitly overridden by CMake.
 if(DEFINED LJ_OPT_STRING_PATTERNS)
   if(LJ_OPT_STRING_PATTERNS)
@@ -842,6 +844,11 @@ function(add_luajit_variant)
     if(LJ_OPT_STRING_PATTERNS_ON AND LJ_HAS_JITUTIL)
       add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_patterns.lua"
+                "${variant_vmdef_lua}")
+    endif()
+    if(LJ_HASPROFILE_1 AND LJ_HAS_JITUTIL)
+      add_test(NAME ${LJVAR_EXE_TARGET}_profile_session
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/jit/profile_session.lua"
                 "${variant_vmdef_lua}")
     endif()
   endif()

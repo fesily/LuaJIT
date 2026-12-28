@@ -315,12 +315,40 @@ static void profile_timer_stop(ProfileState *ps)
 
 /* -- Public profiling API ------------------------------------------------ */
 
+/* Stop the sampler before changing the instrumentation for the next session. */
+static void profile_stop(ProfileState *ps)
+{
+  global_State *g = ps->g;
+  profile_timer_stop(ps);
+  ps->g = NULL;
+  g->hookmask &= ~HOOK_PROFILE;
+  lj_dispatch_update(g, 0);
+  lj_buf_free(g, &ps->sb);
+  ps->sb.b = ps->sb.w = ps->sb.e = NULL;
+}
+
+#if LJ_HASJIT
+/* Only function and line sampling affect the recorder's IR_PROF checks. */
+static void profile_setmode(lua_State *L, int mode)
+{
+  jit_State *J = L2J(L);
+  if (J->prof_mode != mode) {
+    J->prof_mode = mode;
+    lj_trace_flushall(L);
+  }
+}
+#endif
+
 /* Start profiling. */
 LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 				  luaJIT_profile_callback cb, void *data)
 {
   ProfileState *ps = &profile_state;
   int interval = LJ_PROFILE_INTERVAL_DEFAULT;
+#if LJ_HASJIT
+  int prof_mode = 0;
+#endif
+  if (ps->g && ps->g != G(L)) return;  /* In use by another VM. */
   while (*mode) {
     int m = *mode++;
     switch (m) {
@@ -332,18 +360,17 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
       break;
 #if LJ_HASJIT
     case 'l': case 'f':
-      L2J(L)->prof_mode = m;
-      lj_trace_flushall(L);
+      prof_mode = m;
       break;
 #endif
     default:  /* Ignore unknown mode chars. */
       break;
     }
   }
-  if (ps->g) {
-    luaJIT_profile_stop(L);
-    if (ps->g) return;  /* Profiler in use by another VM. */
-  }
+  if (ps->g) profile_stop(ps);
+#if LJ_HASJIT
+  profile_setmode(L, prof_mode);
+#endif
   ps->g = G(L);
   ps->interval = interval;
   ps->cb = cb;
@@ -357,18 +384,11 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 LUA_API void luaJIT_profile_stop(lua_State *L)
 {
   ProfileState *ps = &profile_state;
-  global_State *g = ps->g;
-  if (G(L) == g) {  /* Only stop profiler if started by this VM. */
-    ps->g = NULL;
-    profile_timer_stop(ps);
-    g->hookmask &= ~HOOK_PROFILE;
-    lj_dispatch_update(g, 0);
+  if (G(L) == ps->g) {  /* Only stop profiler if started by this VM. */
+    profile_stop(ps);
 #if LJ_HASJIT
-    G2J(g)->prof_mode = 0;
-    lj_trace_flushall(L);
+    profile_setmode(L, 0);
 #endif
-    lj_buf_free(g, &ps->sb);
-    ps->sb.w = ps->sb.e = NULL;
   }
 }
 
