@@ -366,18 +366,153 @@ static void *mcode_alloc(jit_State *J, size_t sz)
 
 /* -- MCode area management ----------------------------------------------- */
 
+#if LJ_HASMCREUSE
+
+/* One bit per aligned 8-byte cell. Set bits belong to free intervals.
+** The map starts empty: only fully retired code and unused window tails
+** are returned, so exit stubs, constants and unwind info stay reserved.
+*/
+typedef struct MCMap {
+  uint32_t start, len;  /* Longest free run in cells, ~0u if stale. */
+  uint64_t bits[1];
+} MCMap;
+
+#define mcmap_size(sz)  (offsetof(MCMap, bits) + ((sz) >> 6))
+#define mcarea_head(J)  ((J)->mchead)
+
+/* Optional allocator metadata, kept outside the RX mapping. An allocation
+** failure just leaves this area on the original bump-allocation path.
+*/
+static MCMap *mcmap_new(global_State *g, size_t sz)
+{
+  size_t n = mcmap_size(sz);
+  MCMap *map = (MCMap *)g->allocf(g->allocd, NULL, 0, n);
+  if (map) memset(map, 0, n);
+  return map;
+}
+
+/* Return or claim the half-open cell interval [lo, hi). */
+static void mcmap_set(MCMap *map, uint32_t lo, uint32_t hi, int avail)
+{
+  while (lo < hi) {
+    uint64_t *p = &map->bits[lo >> 6];
+    uint32_t next = (lo | 63u) + 1;
+    uint64_t mask = ~(uint64_t)0 << (lo & 63);
+    if (next > hi) mask &= ~(uint64_t)0 >> (next - hi);
+    lj_assertX((*p & mask) == (avail ? 0 : mask), "bad mcode ownership");
+    if (avail) *p |= mask; else *p &= ~mask;
+    lo = next;
+  }
+  map->len = ~0u;
+}
+
+/* A full flush clears traceno before releasing all areas. Only a
+** still-registered trace can return its code during GC. */
+void lj_mcode_release(const GCtrace *T)
+{
+  MCLink *area = (MCLink *)(T->mcode - T->mcareaofs);
+  if (area->map) {
+    uint32_t end = T->mcareaofs + T->szmcode + T->mctail;
+    lj_assertX(end <= area->size && !(end & 7), "bad mcode extent");
+    mcmap_set(area->map, T->mcareaofs >> 3, end >> 3, 1);
+  }
+}
+
+/* Find the next set bit (or clear bit, with invert = ~0). Areas consist
+** of whole pages, hence the map always ends on a word boundary.
+*/
+static LJ_AINLINE uint32_t mcmap_next(const MCMap *map, uint32_t pos,
+                                      uint32_t end, uint64_t invert)
+{
+  while (pos < end) {
+    uint64_t x = (map->bits[pos >> 6] ^ invert) & (~(uint64_t)0 << (pos & 63));
+    if (x) return (pos & ~63u) + lj_ffs64(x);
+    pos = (pos | 63u) + 1;
+  }
+  return end;
+}
+
+static void mcmap_scan(MCMap *map, uint32_t end)
+{
+  uint32_t pos = 0;
+  map->len = 0;
+  while ((pos = mcmap_next(map, pos, end, 0)) < end) {
+    uint32_t stop = mcmap_next(map, pos, end, ~(uint64_t)0);
+    if (stop - pos > map->len) {
+      map->start = pos;
+      map->len = stop - pos;
+    }
+    pos = stop;
+  }
+}
+
+/* Only whole unused cells may be returned. The bottom can end halfway
+** through a cell after emitting a shared exit stub. */
+static void mcmap_tail(jit_State *J, int avail)
+{
+  MCMap *map = ((MCLink *)J->mcarea)->map;
+  uint32_t lo = ((uint32_t)(J->mcbot - J->mcarea) + 7) >> 3;
+  uint32_t hi = (uint32_t)(J->mctop - J->mcarea) >> 3;
+  if (map && lo < hi) mcmap_set(map, lo, hi, avail);
+}
+
+/* Under pressure, lend one contiguous interval to the normal backwards
+** assembler. It may need another retry since need is only a lower bound.
+*/
+static int mcode_reuse(jit_State *J, size_t need)
+{
+  MCLink *best = NULL, *a;
+  uint32_t lo, hi;
+  size_t left = (size_t)(J->mctop - J->mcbot);
+  /* Never retry in the same or a smaller interval. */
+  if (need <= left) need = left + 1;
+  mcmap_tail(J, 1);
+  for (a = (MCLink *)J->mchead; a; a = (MCLink *)a->next) {
+    MCMap *map = a->map;
+    if (!map) continue;
+    if (map->len == ~0u) mcmap_scan(map, (uint32_t)(a->size >> 3));
+    if ((size_t)map->len * 8 >= need && (!best || map->len > best->map->len))
+      best = a;
+  }
+  if (!best) {
+    mcmap_tail(J, 0);
+    return 0;
+  }
+  lo = best->map->start;
+  hi = lo + best->map->len;
+  mcmap_set(best->map, lo, hi, 0);
+  /* lj_mcode_abort() restored RX. The next reserve switches to RW. */
+  J->mcarea = (MCode *)best;
+  J->szmcarea = best->size;
+  J->mcbot = J->mcarea + lo*8;
+  J->mctop = J->mcarea + hi*8;
+  return 1;
+}
+#else
+#define mcarea_head(J)  ((J)->mcarea)
+#endif
+
 /* Allocate a new MCode area. */
 static void mcode_allocarea(jit_State *J)
 {
-  MCode *oldarea = J->mcarea;
+  MCode *oldarea = mcarea_head(J);
   size_t sz = (size_t)J->param[JIT_P_sizemcode] << 10;
-  J->mcarea = (MCode *)mcode_alloc(J, sz);
+  MCode *area = (MCode *)mcode_alloc(J, sz);
+#if LJ_HASMCREUSE
+  /* Release the old tail only after the new mapping has succeeded. */
+  if (oldarea) mcmap_tail(J, 1);
+#endif
+  J->mcarea = area;
   J->szmcarea = sz;
   J->mcprot = MCPROT_GEN;
   J->mctop = (MCode *)((char *)J->mcarea + J->szmcarea);
   J->mcbot = (MCode *)((char *)J->mcarea + sizeof(MCLink));
   ((MCLink *)J->mcarea)->next = oldarea;
   ((MCLink *)J->mcarea)->size = sz;
+#if LJ_HASMCREUSE
+  J->mchead = J->mcarea;
+  ((MCLink *)J->mcarea)->map = mcmap_new(J2G(J), sz);
+#endif
   J->szallmcarea += sz;
   J->mcbot = (MCode *)lj_err_register_mcode(J->mcarea, sz, (uint8_t *)J->mcbot);
 }
@@ -385,12 +520,22 @@ static void mcode_allocarea(jit_State *J)
 /* Free all MCode areas. */
 void lj_mcode_free(jit_State *J)
 {
-  MCode *mc = J->mcarea;
+  MCode *mc = mcarea_head(J);
+#if LJ_HASMCREUSE
+  J->mchead = NULL;
+#endif
   J->mcarea = NULL;
   J->szallmcarea = 0;
   while (mc) {
     MCode *next = ((MCLink *)mc)->next;
     size_t sz = ((MCLink *)mc)->size;
+#if LJ_HASMCREUSE
+    MCMap *map = ((MCLink *)mc)->map;
+    if (map) {
+      global_State *g = J2G(J);
+      g->allocf(g->allocd, map, mcmap_size(sz), 0);
+    }
+#endif
     lj_err_deregister_mcode(mc, sz, (uint8_t *)mc + sizeof(MCLink));
     mcode_free(mc, sz);
     mc = next;
@@ -413,6 +558,15 @@ MCode *lj_mcode_reserve(jit_State *J, MCode **lim)
 /* Commit the top part of the current MCode area. */
 void lj_mcode_commit(jit_State *J, MCode *top)
 {
+#if LJ_HASMCREUSE
+  /* Tail fixups and loop alignment can shorten the visible body. Keep
+  ** the exact end of this allocation and leave the entry PC unchanged. */
+  size_t tail = (size_t)(J->mctop - top) - J->cur.szmcode;
+  lj_assertJ(tail <= 255, "unexpected mcode padding");
+  J->cur.mcareaofs = (uint32_t)(top - J->mcarea);
+  J->cur.mctail = (uint8_t)tail;
+  top = (MCode *)((uintptr_t)top & ~(uintptr_t)7);
+#endif
   J->mctop = top;
   mcode_protect(J, MCPROT_RUN);
 }
@@ -441,8 +595,13 @@ MCode *lj_mcode_patch(jit_State *J, MCode *ptr, int finish)
       return (MCode *)base;
     }
     /* Otherwise search through the list of MCode areas. */
+#if LJ_HASMCREUSE
+    for (base = (uintptr_t)J->mchead; ;
+         base = (uintptr_t)(((MCLink *)base)->next)) {
+#else
     for (;;) {
       base = (uintptr_t)(((MCLink *)base)->next);
+#endif
       lj_assertJ(base != 0, "broken MCode area chain");
       if (addr >= base && addr < base + ((MCLink *)base)->size) {
 	mcode_setprot(J, (MCode *)base, ((MCLink *)base)->size, MCPROT_GEN);
@@ -461,8 +620,12 @@ void lj_mcode_limiterr(jit_State *J, size_t need)
   maxmcode = (size_t)J->param[JIT_P_maxmcode] << 10;
   if (need * sizeof(MCode) > sizemcode)
     lj_trace_err(J, LJ_TRERR_MCODEOV);  /* Too long for any area. */
-  if (J->szallmcarea + sizemcode > maxmcode)
+  if (J->szallmcarea + sizemcode > maxmcode) {
+#if LJ_HASMCREUSE
+    if (mcode_reuse(J, need)) lj_trace_err(J, LJ_TRERR_MCODELM);
+#endif
     lj_trace_err(J, LJ_TRERR_MCODEAL);
+  }
   mcode_allocarea(J);
   lj_trace_err(J, LJ_TRERR_MCODELM);  /* Retry with new area. */
 }

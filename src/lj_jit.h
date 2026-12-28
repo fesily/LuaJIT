@@ -174,6 +174,9 @@ typedef uint32_t MCode;
 typedef struct MCLink {
   MCode *next;		/* Next area. */
   size_t size;		/* Size of current area. */
+#if LJ_HASMCREUSE
+  struct MCMap *map;	/* Writable even when this area is executable. */
+#endif
 } MCLink;
 
 /* Stack snapshot header. */
@@ -251,7 +254,9 @@ typedef struct GCtrace {
   GCHeader;
   uint16_t nsnap;	/* Number of snapshots. */
   IRRef nins;		/* Next IR instruction. Biased with REF_BIAS. */
-#if LJ_GC64
+#if LJ_HASMCREUSE
+  uint32_t mcareaofs;	/* Entry offset from owning area. */
+#elif LJ_GC64
   uint32_t unused_gc64;
 #endif
 #if !LJ_HASGCMARK
@@ -281,7 +286,11 @@ typedef struct GCtrace {
   uint8_t sinktags;	/* Trace has SINK tags. */
   uint8_t topslot;	/* Top stack slot already checked to be allocated. */
   uint8_t linktype;	/* Type of link. */
+#if LJ_HASMCREUSE
+  uint8_t mctail;	/* Padding after the visible machine code. */
+#else
   uint8_t unused1;
+#endif
 #ifdef LUAJIT_USE_GDBJIT
   void *gdbjit_entry;	/* GDB JIT entry. */
 #endif
@@ -509,6 +518,9 @@ typedef struct jit_State {
   BCIns patchins;	/* Instruction for pending re-patch. */
 
   int mcprot;		/* Protection of current mcode area. */
+#if LJ_HASMCREUSE
+  MCode *mchead;		/* Newest area. The active area may be older. */
+#endif
   MCode *mcarea;	/* Base of current mcode area. */
   MCode *mctop;		/* Top of current mcode area. */
   MCode *mcbot;		/* Bottom of current mcode area. */
