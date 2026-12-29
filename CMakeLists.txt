@@ -864,9 +864,12 @@ function(add_luajit_variant)
   if(LUA_COMPAT_ARG51_ON)
     foreach(_case arg_replace arg_template)
       set(_script "${LUAJIT_DIR}/test/compat51/${_case}.lua")
-      add_test(NAME ${LJVAR_EXE_TARGET}_${_case}
-        COMMAND ${LJVAR_EXE_TARGET} "${_script}" "${variant_vmdef_lua}")
-      if(NOT LUAJIT_DISABLE_JIT)
+      # These scripts inspect bytecode and traces only when the JIT is on.
+      if(NOT LJ_HASJIT_1 OR LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_${_case}
+          COMMAND ${LJVAR_EXE_TARGET} "${_script}" "${variant_vmdef_lua}")
+      endif()
+      if(LJ_HASJIT_1)
         add_test(NAME ${LJVAR_EXE_TARGET}_${_case}_jit_off
           COMMAND ${LJVAR_EXE_TARGET} -joff "${_script}" "${variant_vmdef_lua}")
       endif()
@@ -949,7 +952,7 @@ function(add_luajit_variant)
       target_link_options(${prng_test} PRIVATE -fsanitize=address)
     endif()
     add_test(NAME ${prng_test}-interp COMMAND ${prng_test} 0)
-    if(LJ_HASJIT_1)
+    if(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
       add_test(NAME ${prng_test}-jit COMMAND ${prng_test} 1)
     endif()
   endif()
@@ -1006,10 +1009,12 @@ function(add_luajit_variant)
     if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
-      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
-        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+          COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      endif()
     endif()
-  elseif(LJ_HASJIT_1)
+  elseif(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
@@ -1301,9 +1306,11 @@ if(LUA_COMPAT_TABLE_ITERATION AND LJ_TARGET_X64 AND NOT LUAJIT_DISABLE_JIT)
       set(_vm luajit-arenagc)
     endif()
     foreach(_mode off on)
-      add_test(NAME iteration_${_variant}_${_mode}
-        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/regression.lua
-          ${CMAKE_CURRENT_BINARY_DIR}/variants/${_variant}/vmdef.lua)
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME iteration_${_variant}_${_mode}
+          COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/regression.lua
+            ${CMAKE_CURRENT_BINARY_DIR}/variants/${_variant}/vmdef.lua)
+      endif()
       add_test(NAME constructors_${_variant}_${_mode}
         COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/constructors.lua)
       add_test(NAME deadkey_${_variant}_${_mode}
