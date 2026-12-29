@@ -35,6 +35,18 @@ for _,mode in ipairs{"","k","v","kv"} do
   assert(order(a)==expected and a.q==33)
 end
 
+-- In a table with both weak keys and weak values, a slot that was
+-- already empty before GC remains reusable, unlike the weak value above.
+do
+  local a=setmetatable(collide(),{__mode="kv"})
+  a.q=nil
+  collectgarbage("collect")
+  collectgarbage("stop")
+  assert(rawget(a,"q")==nil and next(a,"q")=="a")
+  a.q=33
+  assert(order(a)=="i,y,q,a" and a.q==33 and next(a,"q")=="a")
+end
+
 -- next must accept the deleted key even if the key object is still live.
 -- Numeric and boolean keys remain usable without a GC identity.
 for _,key in ipairs{{},function() end,coroutine.create(function() end),
@@ -65,16 +77,18 @@ end
 delete_all()
 
 -- A dead key must not retain its referent.
-local function dropped()
+local function dropped(mode)
   local key={}
-  local a={[key]=true}
+  local a=setmetatable({[key]=true},{__mode=mode})
   local witness=setmetatable({key},{__mode="v"})
   a[key]=nil
   return a,witness
 end
-local a,witness=dropped()
-collectgarbage("collect")
-assert(witness[1]==nil and next(a)==nil)
+for _,mode in ipairs{"","kv"} do
+  local a,witness=dropped(mode)
+  collectgarbage("collect")
+  assert(witness[1]==nil and next(a)==nil)
+end
 collectgarbage("restart")
 
 -- Exercise constant and dynamic references with allocations in a hot loop.

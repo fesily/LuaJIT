@@ -540,6 +540,12 @@ static void gc_clearweak_tab(global_State *g, GCtab *t)
     MSize i, hmask = t->hmask;
     for (i = 0; i <= hmask; i++) {
       Node *n = &node[i];
+#if LUA_COMPAT_DEADKEY
+      /* Lua 5.1 skips already empty slots in all-weak tables. Only a
+      ** value cleared by this pass should turn its key into a dead key. */
+      if (tvisnil(&n->val) && (t->marked & LJ_GC_WEAK) == LJ_GC_WEAK)
+	continue;
+#endif
       /* Clear hash slot when key or value is about to be collected. */
       if (!tvisnil(&n->val) && (gc_mayclear(g, &n->key, 0) ||
 				gc_mayclear(g, &n->val, 1))) {
