@@ -734,7 +734,13 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
-  tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+  /* Embed only the stable address. Already compiled traces see hook changes. */
+  tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)),
+		  lj_ir_kptr(J, &J2G(J)->mathprng));
+#if LJ_HASFFI
+  /* The host random hook may read or modify FFI-accessible memory. */
+  emitir(IRT(IR_XBAR, IRT_NIL), 0, 0);
+#endif
   one = lj_ir_knum_one(J);
   tr = emitir(IRTN(IR_SUB), tr, one);
   if (J->base[0]) {
@@ -999,8 +1005,24 @@ static void LJ_FASTCALL recff_string_rep(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_string_op(jit_State *J, RecordFFData *rd)
 {
   TRef str = lj_ir_tostr(J, J->base[0]);
-  TRef hdr = recff_bufhdr(J);
-  TRef tr = lj_ir_call(J, rd->data, hdr, str);
+  TRef hdr, tr;
+#if LJ_OPT_STRING_CASE
+  if (rd->data == IRCALL_lj_buf_putstr_lower ||
+      rd->data == IRCALL_lj_buf_putstr_upper) {
+    int lower = rd->data == IRCALL_lj_buf_putstr_lower;
+    if (tref_isk(str)) {
+      GCstr *s = ir_kstr(IR(tref_ref(str)));
+      J->base[0] = lj_ir_kstr(J, lower ? lj_str_lower_fast(J->L, s) :
+                                         lj_str_upper_fast(J->L, s));
+    } else {
+      J->base[0] = lj_ir_call(J, lower ? IRCALL_lj_str_lower_fast :
+                                         IRCALL_lj_str_upper_fast, str);
+    }
+    return;
+  }
+#endif
+  hdr = recff_bufhdr(J);
+  tr = lj_ir_call(J, rd->data, hdr, str);
   J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
 }
 

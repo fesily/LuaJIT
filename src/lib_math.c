@@ -135,7 +135,7 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   U64double u;
   double d;
-  u.u64 = lj_prng_u64d(rs);
+  u.u64 = lj_prng_u64d(rs, &G(L)->mathprng);
   d = u.d - 1.0;
   if (n > 0) {
 #if LJ_DUALNUM
@@ -184,7 +184,21 @@ LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
-  if (L->base != L->top)
+  const lua_PRNG *hook = &G(L)->mathprng;
+  if (hook->seed) {
+    uint32_t seed;
+    if (L->base != L->top) {
+      double d = fmod(lj_lib_checknum(L, 1), 4294967296.0);
+      if (!(d > -4294967296.0 && d < 4294967296.0))
+	lj_err_arg(L, 1, LJ_ERR_BADVAL);
+      seed = (uint32_t)(int64_t)d;
+    } else {
+      PRNGState tmp;
+      if (!lj_prng_seed_secure(&tmp)) lj_err_caller(L, LJ_ERR_PRNGSD);
+      seed = (uint32_t)lj_prng_u64(&tmp);
+    }
+    hook->seed(hook->ud, seed);
+  } else if (L->base != L->top)
     random_seed(rs, lj_lib_checknum(L, 1));
   else if (!lj_prng_seed_secure(rs))
     lj_err_caller(L, LJ_ERR_PRNGSD);
