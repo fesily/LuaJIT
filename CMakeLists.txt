@@ -88,6 +88,16 @@ ENDIF()
 IF(LUAJIT_NUMMODE)
   add_definitions(-DLUAJIT_NUMMODE=${LUAJIT_NUMMODE})
 ENDIF()
+
+# Largest hash part colocated by LJ_OPT_HASH_COLO. Leave the default in
+# lj_arch.h unless overridden with -DLJ_OPT_HASH_COLO_MAX=4, 8 or 16.
+if(DEFINED LJ_OPT_HASH_COLO_MAX)
+  if(NOT "${LJ_OPT_HASH_COLO_MAX}" MATCHES "^(4|8|16)$")
+    message(FATAL_ERROR "LJ_OPT_HASH_COLO_MAX must be 4, 8 or 16")
+  endif()
+  add_definitions(-DLJ_OPT_HASH_COLO_MAX=${LJ_OPT_HASH_COLO_MAX})
+  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_HASH_COLO_MAX=${LJ_OPT_HASH_COLO_MAX})
+endif()
 ######
 
 if (LUAJIT_ENABLE_FSANITIZE)

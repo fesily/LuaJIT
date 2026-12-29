@@ -40,3 +40,27 @@ for _, n in ipairs{0, 1, 15, 16, 64} do
   end
 end
 collectgarbage()
+
+-- Constructors with up to 16 hash keys: covers every LJ_OPT_HASH_COLO_MAX
+-- (4, 8 or 16). Templates must survive collection of the parser tables.
+local wide = {}
+for nk = 1, 20 do
+  local fields = {}
+  for k = 1, nk do fields[k] = ("w%d="):format(k)..k end
+  wide[nk] = assert(loadstring("local x = ... return {"..
+    table.concat(fields, ", ")..", wx=x, 1, 2}"))
+end
+collectgarbage()
+collectgarbage()
+for pass = 1, 20 do
+  for nk = 1, #wide do
+    local t = wide[nk](pass)
+    for k = 1, nk do assert(t["w"..k] == k) end
+    assert(t.wx == pass and t[1] == 1 and t[2] == 2)
+    for k = 1, 64 do t[k] = k end
+    for k = 1, 64 do t["extra"..k] = k end
+    for k = 1, nk do assert(t["w"..k] == k) end
+    assert(t.extra64 == 64 and t[64] == 64)
+  end
+  collectgarbage()
+end

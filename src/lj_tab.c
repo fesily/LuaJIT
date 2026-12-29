@@ -82,7 +82,8 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 {
   GCtab *t;
 #if LJ_OPT_HASH_COLO
-  uint32_t hc = hbits == 1 || hbits == 2 ? 1u << hbits : 0;
+  uint32_t hc = hbits >= 1 && (1u << hbits) <= LJ_OPT_HASH_COLO_MAX ?
+		1u << hbits : 0;
 #endif
   /* First try to colocate the array part. */
   if (LJ_MAX_COLOSIZE != 0 && asize > 0 && asize <= LJ_MAX_COLOSIZE) {
@@ -413,7 +414,7 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
   uint32_t oldhmask = t->hmask;
 #if LJ_OPT_HASH_COLO
   /* The parser transfers this hash to the template. Build it out of line
-  ** so it outlives tmp, even for two- and four-node constructors. */
+  ** so it outlives tmp, even for small constructors with colocated nodes. */
   GCtab *tmp = lj_tab_new(L, t->asize, 0);
   newhpart(L, tmp, lj_fls(t->hmask)+1);
   clearhpart(tmp);

@@ -1,5 +1,6 @@
 /* Build from the repository root against a matching static library:
 ** cc -Isrc -DLJ_OPT_HASH_COLO=1 test/gc/hash_colo.c src/libluajit.a -lm -ldl
+** Pass the same -DLJ_OPT_HASH_COLO_MAX=4/8/16 as the library, if overridden.
 */
 #include <assert.h>
 #include "lj_obj.h"
@@ -13,11 +14,11 @@ int main(void)
   assert(L);
   lua_gc(L, LUA_GCSTOP, 0);
   for (a = 0; a <= LJ_MAX_COLOSIZE+1; a++) {
-    for (h = 0; h <= 3; h++) {
+    for (h = 0; h <= 6; h++) {
       GCSize before = G(L)->gc.total;
       GCtab *t = lj_tab_new(L, a, h);
       unsigned nodes = h ? 1u << h : 0;
-      unsigned hc = nodes <= 4 ? nodes : 0;
+      unsigned hc = nodes >= 2 && nodes <= LJ_OPT_HASH_COLO_MAX ? nodes : 0;
       assert(G(L)->gc.total - before ==
              sizetabcolo(a) + nodes*sizeof(Node));
       assert(t->hcolo == hc);
