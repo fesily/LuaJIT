@@ -394,6 +394,7 @@ int main() { return 0; }
 IF(LJ_OPT_TABLE_REMOVE_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
 ENDIF()
+unset(LUA_COMPAT_TAILCALL_CFRAME_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_TAILCALL_CFRAME
@@ -402,6 +403,7 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_TAILCALL_CFRAME_ON)
+unset(LUA_COMPAT_MINMAX_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_MINMAX
@@ -410,9 +412,19 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_MINMAX_ON)
-# math.mod registration and table.setn errors (PR #7). math.mod needs
-# LJ_DS && LUA_COMPAT_MATH, table.setn needs LUA_COMPAT_SETN; the tests below
-# check both, so gate them on all three.
+# math.mod registration and table.setn errors (PR #7). open_math.c only needs
+# math.mod, which requires LJ_DS && LUA_COMPAT_MATH. stdlib51.lua also checks
+# table.setn, which requires LUA_COMPAT_SETN, so it needs all three.
+unset(LUA_COMPAT_OPEN_MATH_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LJ_DS && LUA_COMPAT_MATH
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LUA_COMPAT_OPEN_MATH_ON)
+unset(LUA_COMPAT_STDLIB51_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LJ_DS && LUA_COMPAT_MATH && LUA_COMPAT_SETN
@@ -1073,7 +1085,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
 endforeach()
 
 # open_math.c checks that luaopen_math alone registers math.mod (PR #7).
-if(LUA_COMPAT_STDLIB51_ON)
+if(LUA_COMPAT_OPEN_MATH_ON)
   add_executable(compat51-open-math test/compat51/open_math.c)
   target_include_directories(compat51-open-math PRIVATE "${LUAJIT_DIR}/src")
   target_link_libraries(compat51-open-math PRIVATE luajit-5.1)
