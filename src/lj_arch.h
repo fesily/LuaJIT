@@ -737,6 +737,25 @@
 #undef LUAJIT_STRTAB_OPENADDR
 #endif
 
+/* Colocate small hash parts (two nodes up to LJ_OPT_HASH_COLO_MAX nodes)
+** with the table header. */
+#ifndef LJ_OPT_HASH_COLO
+#define LJ_OPT_HASH_COLO 0
+#endif
+/* Largest hash part (in nodes) colocated by LJ_OPT_HASH_COLO: 4, 8 or 16. */
+#ifndef LJ_OPT_HASH_COLO_MAX
+#define LJ_OPT_HASH_COLO_MAX 4
+#endif
+#if LJ_OPT_HASH_COLO_MAX != 4 && LJ_OPT_HASH_COLO_MAX != 8 && LJ_OPT_HASH_COLO_MAX != 16
+#error "LJ_OPT_HASH_COLO_MAX must be 4, 8 or 16"
+#endif
+#if LJ_OPT_HASH_COLO && LJ_HASGCARENA
+#error "LJ_OPT_HASH_COLO requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+#if LJ_OPT_HASH_COLO && !LJ_GC64
+#error "LJ_OPT_HASH_COLO needs GC64 table padding"
+#endif
+
 /* 0=strict (mt must already have __gc); 1=5.1 compat + late-bound __gc backfill.
 ** Default 1: LuaJIT is 5.1-based (newproxy; mt.__gc after setmetatable). */
 #ifndef LUAJIT_ENABLE_FIN_UDATA_COMPAT
