@@ -248,18 +248,46 @@ do
   assert(fn(false) == 0 and fn(true) == 165536)
 end
 
--- More than 65536 separate UCLOX sites. Sample widely separated
--- targets and the final path with a closure.
+-- Return fixups append one RET per UCLOX in source order. Vary the
+-- arity so landing on a neighboring RET changes the result count.
 do
+  local count = 100000
   local source = {"return function(at) local x=0 "}
-  for i=1,100000 do
-    source[#source+1] = "x=x+1 if at==x then return x," .. (i%7) .. " end "
+  for i=1,count do
+    source[#source+1] = "x=x+1 if at==x then return x," .. (i%7) ..
+                        string.rep(",x", i%5) .. " end "
   end
   source[#source+1] = "local function read() return x end return read(),-1 end"
   local fn = assert(loadstring(table.concat(source), "@many-returns"))()
-  for _,at in ipairs({1,2,32767,32768,65535,65536,65537,99999,100000,100001}) do
-    local x,tag = fn(at)
-    assert(x == math.min(at,100000) and tag == (at > 100000 and -1 or at%7))
-  end
+  check(fn, function(f)
+    local function verify(at, ...)
+      local x,tag = ...
+      assert(x == at and tag == at%7 and select("#", ...) == 2 + at%5)
+    end
+    local first = length(f) - count
+    local seen, page = 0, -1
+    for pc=1,first-1 do
+      local _,_,delta = util.funcbc(f, pc)
+      if delta then
+        if pc+1+delta ~= first+seen then
+          error("wrong return target at PC " .. pc)
+        end
+        seen = seen+1
+        -- Execute both sides of each jump-table page boundary.
+        local current = math.floor(pc/65536)
+        if current ~= page then
+          page = current
+          if seen > 1 then verify(seen-1, f(seen-1)) end
+          verify(seen, f(seen))
+        end
+      end
+    end
+    assert(seen == count)
+    for _,at in ipairs({1,2,32767,32768,65535,65536,65537,count-1,count}) do
+      verify(at, f(at))
+    end
+    local x,tag = f(count+1)
+    assert(x == count and tag == -1)
+  end)
 end
 print("JMPX on tests passed")
