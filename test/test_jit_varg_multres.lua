@@ -46,3 +46,24 @@ verify(enabled, 2)
 jit.flush()
 assert(pack(n, 1, 2, 3) == 6*n)
 verify(false) -- Leave array growth to the VM's bulk TSETM.
+
+-- A root trace can return more slots than its starting frame holds.
+-- Exercise the assembler's stack check without adding a callee frame.
+if enabled then
+  local function relay(...)
+    repeat return ... until true
+  end
+  jit.flush()
+  for i = 1, 100 do
+    local a, b, c, d, e, f = relay(i, false, "test", nil, i+1, true)
+    assert(a == i and b == false and c == "test" and d == nil and e == i+1 and f == true)
+  end
+  local trace = assert(util.traceinfo(1))
+  assert(trace.linktype == "return", trace.linktype)
+  local snap = util.tracesnap(1, trace.nexit-1)
+  -- Allow for both frame header slots on FR2 builds.
+  assert(snap[1] > util.funcinfo(relay).stackslots + 2)
+  local ok, a, b, c, d, e, f = coroutine.resume(coroutine.create(relay),
+                                                11, false, "co", nil, 12, true)
+  assert(ok and a == 11 and b == false and c == "co" and d == nil and e == 12 and f == true)
+end
