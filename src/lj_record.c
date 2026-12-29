@@ -1815,7 +1815,13 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
       return tr;
   }
 noconstify:
-  /* Note: this effectively limits LJ_MAX_UPVAL to 127. */
+  /* UREF literals pack a zero-based index and an 8-bit hash below REF_BIAS. */
+#if LJ_DS_BIG_UPVAL_PATCH
+  if (LJ_UNLIKELY(uv >= (REF_BIAS >> 8))) {
+    setintV(&J->errinfo, (int32_t)bc_op(*J->pc));
+    lj_trace_err_info(J, LJ_TRERR_NYIBC);
+  }
+#endif
   uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
   if (!uvp->closed) {
     /* In current stack? */

@@ -875,8 +875,33 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Keep the first operand on ties and unordered min/max comparisons. */
+#ifndef LUA_COMPAT_MINMAX
+#define LUA_COMPAT_MINMAX (LJ_TARGET_X86ORX64 && LUAJIT_ENABLE_LUA51COMPAT)
+#endif
+#if LUA_COMPAT_MINMAX && !LJ_TARGET_X86ORX64
+#error "LUA_COMPAT_MINMAX is only supported on x86/x64"
+#endif
+
+/* Use the native table.remove and its trace recorder in DS builds. */
+#ifndef LJ_OPT_TABLE_REMOVE
+#if LJ_DS && !LJ_52
+#define LJ_OPT_TABLE_REMOVE 1
+#else
+#define LJ_OPT_TABLE_REMOVE 0
+#endif
+#endif
+#if LJ_OPT_TABLE_REMOVE && LJ_52
+#error "LJ_OPT_TABLE_REMOVE is incompatible with LUAJIT_ENABLE_LUA52COMPAT"
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* ASCII case conversion and fused buffer writes. */
+#ifndef LJ_OPT_STRING_CASE
+#define LJ_OPT_STRING_CASE LJ_DS
 #endif
 
 #ifndef LUA_COMPAT_GFIND
@@ -905,8 +930,18 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_LEX_XESC LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Lua 5.1 treats %g and %G as literals in string patterns. */
+#ifndef LUA_COMPAT_PATTERN_G
+#define LUA_COMPAT_PATTERN_G (LUAJIT_ENABLE_LUA51COMPAT && !LJ_52)
+#endif
+
 #ifndef LUA_COMPAT_STRFMT
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* Specialized suffix searches and single-byte substitutions. */
+#ifndef LJ_OPT_STRING_PATTERNS
+#define LJ_OPT_STRING_PATTERNS LJ_DS
 #endif
 
 /* Record VARG with multiple results entering the trace from the caller. */
