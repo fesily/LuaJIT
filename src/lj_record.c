@@ -2086,6 +2086,37 @@ static void rec_varg(jit_State *J, BCReg dst, ptrdiff_t nresults)
       J->base[dst-2-LJ_FR2] = tr;
       J->maxslot = dst-1-LJ_FR2;
       J->bcskip = 2;  /* Skip CALLM + select. */
+#if LJ_OPT_VARG_MULTRES
+    } else if (nresults == -1) {  /* Expand all off-trace varargs. */
+      ptrdiff_t i;
+      if (nvararg <= 0) {
+	emitir(IRTGI(IR_LE), fr, lj_ir_kint(J, frofs));
+	nvararg = 0;
+      } else {
+	BCIns next = J->pc[1];
+	TRef vbase;
+	/* Keep the VM's bulk resize/copy when TSETM would grow the array.
+	** Recording individual stores here can emit NEWREF in every iteration.
+	*/
+	if (bc_op(next) == BC_TSETM) {
+	  MSize start = proto_knumtv(J->pt, bc_d(next))->u32.lo;
+	  cTValue *tv = &J->L->base[bc_a(next)-1];
+	  if ((uint64_t)start + nvararg > tabV(tv)->asize) goto nyivarg;
+	}
+	if (J->baseslot + dst + (BCReg)nvararg >= LJ_MAX_JSLOTS)
+	  lj_trace_err(J, LJ_TRERR_STACKOV);
+	emitir(IRTGI(IR_EQ), fr,
+	       lj_ir_kint(J, (int32_t)frame_ftsz(J->L->base-1)));
+	vbase = emitir(IRT(IR_SUB, IRT_IGC), REF_BASE, fr);
+	vbase = emitir(IRT(IR_ADD, IRT_PGC), vbase,
+		       lj_ir_kintpgc(J, frofs-8*(1+LJ_FR2)));
+	for (i = 0; i < nvararg; i++) {
+	  IRType t = itype2irt(&J->L->base[i-1-LJ_FR2-nvararg]);
+	  J->base[dst+i] = lj_record_vload(J, vbase, (MSize)i, t);
+	}
+      }
+      J->maxslot = dst + (BCReg)nvararg;
+#endif
     } else {
     nyivarg:
       setintV(&J->errinfo, BC_VARG);

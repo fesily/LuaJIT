@@ -2194,9 +2194,16 @@ static void asm_tail_link(ASMState *as)
   /* Sync the interpreter state with the on-trace state. */
   asm_stack_restore(as, snap);
 
-  /* Root traces that add frames need to check the stack at the end. */
-  if (!as->parent && gotframe)
-    asm_stack_check(as, as->topslot, NULL, as->freeset & RSET_GPR, snapno);
+  /* A MULTRES return can outgrow the starting frame without adding one.
+  ** Emit backwards so the check runs before the snapshot stores. */
+  if (!as->parent) {
+    BCReg framesize = gcref(as->T->startpt)->pt.framesize;
+    if (gotframe || (LJ_OPT_VARG_MULTRES && as->topslot > framesize))
+      asm_stack_check(as, as->topslot, NULL, as->freeset & RSET_GPR, snapno);
+    else
+      lj_assertA(!LJ_OPT_VARG_MULTRES || snap->nslots <= framesize + 1 + LJ_FR2,
+                 "unchecked root snapshot exceeds starting frame");
+  }
 }
 
 /* -- Trace setup --------------------------------------------------------- */

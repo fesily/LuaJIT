@@ -75,15 +75,16 @@ IF(LUAJIT_DISABLE_GC64)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_GC64)
 ENDIF()
 
-# Follow lj_arch.h unless the caller overrides the case optimization.
-if(DEFINED LJ_OPT_STRING_CASE)
-  if(LJ_OPT_STRING_CASE)
-    set(_lj_case 1)
-  else()
-    set(_lj_case 0)
+# Follow lj_arch.h unless the caller overrides an optimization.
+foreach(_opt IN ITEMS LJ_OPT_STRING_CASE LJ_OPT_VARG_MULTRES)
+  if(DEFINED ${_opt})
+    if(${_opt})
+      add_definitions(-D${_opt}=1)
+    else()
+      add_definitions(-D${_opt}=0)
+    endif()
   endif()
-  add_definitions(-DLJ_OPT_STRING_CASE=${_lj_case})
-endif()
+endforeach()
 
 IF(LUAJIT_DISABLE_JIT)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_JIT)
@@ -256,14 +257,16 @@ function(luajit_check_jit_features)
 #endif
 int main(void) { return 0; }
 ]=] LJ_HAS_JITUTIL)
-  unset(LJ_OPT_STRING_CASE_ON CACHE)
-  check_c_source_compiles([=[
-#include "lj_arch.h"
-#if !LJ_OPT_STRING_CASE
-#error "disabled"
+  foreach(_opt IN ITEMS LJ_OPT_STRING_CASE LJ_OPT_VARG_MULTRES)
+    unset(${_opt}_ON CACHE)
+    check_c_source_compiles("
+#include \"lj_arch.h\"
+#if !${_opt}
+#error \"disabled\"
 #endif
 int main(void) { return 0; }
-]=] LJ_OPT_STRING_CASE_ON)
+" ${_opt}_ON)
+  endforeach()
 endfunction()
 luajit_check_jit_features()
 IF(LJ_HASJIT_1)
@@ -330,14 +333,6 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_OPT_STRING_PATTERNS_ON)
-# jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; the IR test needs it.
-unset(LJ_HAS_JITUTIL CACHE)
-check_c_source_compiles([=[
-#ifdef LUAJIT_DISABLE_JITUTIL
-#error "disabled"
-#endif
-int main(void) { return 0; }
-]=] LJ_HAS_JITUTIL)
 
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
@@ -790,15 +785,23 @@ function(add_luajit_variant)
 
   set(variant_vmdef_lua "${variant_binary_dir}/vmdef.lua")
   set(case_test "${LUAJIT_DIR}/test/compat51/string_case.lua")
+  set(varg_test "${LUAJIT_DIR}/test/compat51/varg_multres.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_string_case
     COMMAND ${LJVAR_EXE_TARGET} "${case_test}")
+  add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres
+    COMMAND ${LJVAR_EXE_TARGET} "${varg_test}")
   if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_case_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${case_test}")
+    add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${varg_test}")
     if(LJ_HAS_JITUTIL)
       add_test(NAME ${LJVAR_EXE_TARGET}_string_case_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_case.lua"
                 "${variant_vmdef_lua}" "$<IF:$<BOOL:${LJ_OPT_STRING_CASE_ON}>,on,off>")
+      add_test(NAME ${LJVAR_EXE_TARGET}_varg_multres_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_varg_multres.lua"
+                "${variant_vmdef_lua}" "$<IF:$<BOOL:${LJ_OPT_VARG_MULTRES_ON}>,on,off>")
     endif()
   endif()
 
@@ -908,10 +911,12 @@ function(add_luajit_variant)
     if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
-      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
-        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+          COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      endif()
     endif()
-  elseif(LJ_HASJIT_1)
+  elseif(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
@@ -958,7 +963,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
         getlocal_tail_frame load_eof_retry minmax str_escapes str_order51
         str_intern_collide tailcall_debug)
-  if(LUAJIT_DISABLE_JIT AND
+  if(NOT LJ_HASJIT_1 AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
     continue() # These unrelated scripts explicitly enable the JIT engine.
   endif()
@@ -976,7 +981,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
     LABELS luajit_compat51)
 endforeach()
 
-if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
+if(LUA_COMPAT_MINMAX_ON AND LJ_HASJIT_1)
   add_test(NAME luajit_compat51_minmax_joff
     COMMAND luajit -joff ${LUAJIT_DIR}/test/compat51/minmax.lua)
   set_tests_properties(luajit_compat51_minmax_joff PROPERTIES

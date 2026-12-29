@@ -169,6 +169,10 @@ static void snapshot_stack(jit_State *J, SnapShot *snap, MSize nsnapmap)
   nent = snapshot_slots(J, p, nslots);
   snap->nent = (uint8_t)nent;
   nent += snapshot_framelinks(J, p + nent, &snap->topslot);
+#if LJ_OPT_VARG_MULTRES
+  if (nslots > (BCReg)(snap->topslot + 1 + LJ_FR2))
+    snap->topslot = (uint8_t)(nslots - 1 - LJ_FR2);
+#endif
   snap->mapofs = (uint32_t)nsnapmap;
   snap->ref = (IRRef1)J->cur.nins;
   snap->mcofs = 0;
