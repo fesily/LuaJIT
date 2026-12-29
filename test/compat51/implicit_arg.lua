@@ -59,6 +59,21 @@ else
     check(value, 1)
 end
 
+-- The implicit arg local counts towards the 200-local limit, even if unused.
+do
+    local names = {}
+    for i = 1, 200 do names[i] = "p"..i end
+    local params = table.concat(names, ",")
+    assert(loadstring("return function("..params..") end"))
+    local fixed = table.concat(names, ",", 1, 199)
+    local f = assert(loadstring("return function("..fixed..",...) return arg end"))()
+    check(f(unpack({}, 1, 201)), 2)
+    for _, extra in ipairs({"p201", "..."}) do
+        local fn, err = loadstring("return function("..params..","..extra..") end")
+        assert(not fn and err:find("more than 200 local variables", 1, true))
+    end
+end
+
 -- Exercise the recorded count with different call frames on the same trace.
 if puc then
     local function count(x, y, ...) return arg.n end
