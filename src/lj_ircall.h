@@ -131,6 +131,14 @@ typedef struct CCallInfo {
 #define IRCALLCOND_BUFFFI(x)		NULL
 #endif
 
+#if LJ_OPT_STRING_CASE && LJ_HASJIT
+#define IRCALL_STRING_CASE(_) \
+  _(ANY, lj_str_lower_fast, 2, FA, STR, CCI_L|CCI_T) \
+  _(ANY, lj_str_upper_fast, 2, FA, STR, CCI_L|CCI_T)
+#else
+#define IRCALL_STRING_CASE(_)
+#endif
+
 #if LJ_SOFTFP
 #define XA_FP		CCI_XA
 #define XA2_FP		(CCI_XA+CCI_XA)
@@ -155,10 +163,31 @@ typedef struct CCallInfo {
 #define XA2_64		0
 #endif
 
+#if LJ_OPT_STRING_PATTERNS
+#define IRCALL_SUFFIX(_) \
+  _(ANY, lj_str_find_notchar_end, 3, N, INT, 0)
+#else
+#define IRCALL_SUFFIX(_)
+#endif
+
 /* Function definitions for CALL* instructions. */
+#if LJ_OPT_TABLE_REMOVE
+#if LJ_TARGET_X64 && LJ_GC64
+#define IRCALLCOND_X64GC(x) x
+#else
+#define IRCALLCOND_X64GC(x) NULL
+#endif
+#define IRCALL_REMOVE(_) \
+  _(X64GC, lj_vm_tab_remove_shift, 3, S, NIL, CCI_NOFPRCLOBBER) \
+  _(ANY, lj_tab_remove_shift, 3, S, NIL, 0)
+#else
+#define IRCALL_REMOVE(_)
+#endif
+
 #define IRCALLDEF(_) \
   _(ANY,	lj_str_cmp,		2,  FN, INT, CCI_NOFPRCLOBBER) \
   _(ANY,	lj_str_find,		4,   N, PGC, 0) \
+  IRCALL_SUFFIX(_) \
   _(ANY,	lj_str_new,		3,   S, STR, CCI_L|CCI_T) \
   _(ANY,	lj_strscan_num,		2,  FN, INT, 0) \
   _(ANY,	lj_strfmt_int,		2,  FN, STR, CCI_L|CCI_T) \
@@ -176,6 +205,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_buf_putmem,		3,   S, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr,		2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putchar,		2,  FL, PGC, CCI_T) \
+  IRCALL_STRING_CASE(_) \
   _(ANY,	lj_buf_putstr_reverse,	2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr_lower,	2,  FL, PGC, CCI_T) \
   _(ANY,	lj_buf_putstr_upper,	2,  FL, PGC, CCI_T) \
@@ -191,6 +221,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_tab_new_ah,		3,   A, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
+  IRCALL_REMOVE(_) \
   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \

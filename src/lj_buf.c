@@ -178,6 +178,86 @@ SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
   return sb;
 }
 
+#if LJ_OPT_STRING_CASE
+/* Scan for the first block that needs conversion. The two additions
+** set each byte's high bit at 'first' and 'first'+26 respectively.
+** Masking off the high bits prevents carries between adjacent bytes. */
+static LJ_AINLINE MSize buf_case_prefix(GCstr *s, uint32_t first)
+{
+  const uint64_t ones = 0x0101010101010101ULL;
+  const char *p = strdata(s);
+  MSize i = 0, len = s->len;
+  while (i + 8 <= len) {
+    uint64_t w, m;
+    memcpy(&w, p + i, 8);
+    m = w & (ones * 0x7f);
+    if (((m + ones * (128 - first)) & ~(m + ones * (128 - first - 26)) &
+         ~w & (ones * 0x80)) != 0)
+      return i;
+    i += 8;
+  }
+  for (; i < len; i++)
+    if ((uint8_t)p[i] - first < 26u)
+      return i;
+  return len;
+}
+
+/* Copy unchanged blocks and convert the remaining ASCII letters. */
+static LJ_AINLINE void buf_case_copy(char *dst, GCstr *s, MSize i, uint32_t first)
+{
+  const char *p = strdata(s);
+  MSize len = s->len;
+  if (i) memcpy(dst, p, i);
+  for (; i < len; i++) {
+    uint32_t c = (uint8_t)p[i];
+    if (c - first < 26u) c ^= 0x20;
+    dst[i] = (char)c;
+  }
+}
+
+static LJ_AINLINE SBuf *buf_putcase(SBuf *sb, GCstr *s, uint32_t first)
+{
+  MSize len = s->len;
+  char *w = lj_buf_more(sb, len);
+  /* For short appends just convert while copying. */
+  MSize i = len >= 16 ? buf_case_prefix(s, first) : 0;
+  buf_case_copy(w, s, i, first);
+  sb->w = w + len;
+  return sb;
+}
+
+SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
+{
+  return buf_putcase(sb, s, 'A');
+}
+
+SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
+{
+  return buf_putcase(sb, s, 'a');
+}
+
+#if LJ_HASJIT
+static LJ_AINLINE GCstr *buf_case(lua_State *L, GCstr *s, uint32_t first)
+{
+  MSize len = s->len, i = buf_case_prefix(s, first);
+  char buf[128], *dst;
+  if (i == len) return s;
+  dst = len <= sizeof(buf) ? buf : lj_buf_tmp(L, len);
+  buf_case_copy(dst, s, i, first);
+  return lj_str_new(L, dst, len);
+}
+
+GCstr * LJ_FASTCALL lj_str_lower_fast(lua_State *L, GCstr *s)
+{
+  return buf_case(L, s, 'A');
+}
+
+GCstr * LJ_FASTCALL lj_str_upper_fast(lua_State *L, GCstr *s)
+{
+  return buf_case(L, s, 'a');
+}
+#endif
+#else
 SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
@@ -213,6 +293,7 @@ SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
   sb->w = w;
   return sb;
 }
+#endif
 
 SBuf *lj_buf_putstr_rep(SBuf *sb, GCstr *s, int32_t rep)
 {
