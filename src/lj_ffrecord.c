@@ -999,8 +999,24 @@ static void LJ_FASTCALL recff_string_rep(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_string_op(jit_State *J, RecordFFData *rd)
 {
   TRef str = lj_ir_tostr(J, J->base[0]);
-  TRef hdr = recff_bufhdr(J);
-  TRef tr = lj_ir_call(J, rd->data, hdr, str);
+  TRef hdr, tr;
+#if LJ_OPT_STRING_CASE
+  if (rd->data == IRCALL_lj_buf_putstr_lower ||
+      rd->data == IRCALL_lj_buf_putstr_upper) {
+    int lower = rd->data == IRCALL_lj_buf_putstr_lower;
+    if (tref_isk(str)) {
+      GCstr *s = ir_kstr(IR(tref_ref(str)));
+      J->base[0] = lj_ir_kstr(J, lower ? lj_str_lower_fast(J->L, s) :
+                                         lj_str_upper_fast(J->L, s));
+    } else {
+      J->base[0] = lj_ir_call(J, lower ? IRCALL_lj_str_lower_fast :
+                                         IRCALL_lj_str_upper_fast, str);
+    }
+    return;
+  }
+#endif
+  hdr = recff_bufhdr(J);
+  tr = lj_ir_call(J, rd->data, hdr, str);
   J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
 }
 
