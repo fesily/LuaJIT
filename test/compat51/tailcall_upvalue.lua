@@ -1,6 +1,9 @@
 -- A retained C-tail caller keeps its locals aliased until its actual return.
 local jit = jit
 local stock = arg and arg[1] == "stock"
+local mode = arg and arg[stock and 2 or 1] or "off"
+assert(mode == "on" or mode == "off", "expected JMPX on or off")
+local jmpx = mode == "on"
 local escaped, calls = nil, 0
 local force_off = false
 
@@ -305,6 +308,19 @@ local function block_case()
   assert(x == 99 and read() == 1, "ordinary scope UCLO remains immediate")
 end
 
+local function check_version(blob)
+  local expected = stock and (jmpx and 0x86 or 2) or (jmpx and 0x87 or 0x81)
+  assert(blob:byte(4) == expected, "unexpected tail-call/JMPX dump version")
+  for _, version in ipairs({2, 0x80, 0x81, 0x86, 0x87}) do
+    if version ~= expected then
+      local other = blob:sub(1, 3) .. string.char(version) .. blob:sub(5)
+      local rejected, message = loadstring(other)
+      assert(rejected == nil and message:find("incompatible bytecode", 1, true),
+        "incompatible tail-call/JMPX layouts must be rejected")
+    end
+  end
+end
+
 local function dump_case()
   local source = [[
     return function(callback, value)
@@ -316,15 +332,7 @@ local function dump_case()
   local wrapper = assert(loadstring(source))()
   if force_off then jit.off(wrapper, true) end
   local blob = string.dump(wrapper)
-  if jit then
-    assert(blob:byte(4) == 0x81, "retained C-tail dump version")
-    for _, version in ipairs({2, 0x80}) do
-      local old = blob:sub(1, 3) .. string.char(version) .. blob:sub(5)
-      local rejected, message = loadstring(old)
-      assert(rejected == nil and message:find("incompatible bytecode", 1, true),
-        "older tail-close layouts must be rejected")
-    end
-  end
+  if jit then check_version(blob) end
   wrapper = assert(loadstring(blob))
   if force_off then jit.off(wrapper, true) end
   local function callback(read, value)
@@ -354,6 +362,7 @@ local function suite(tag)
   calls = 0
   lua_case()
   block_case()
+  if stock and jit then check_version(string.dump(block_case)) end
   if not stock then
     pcall_case(false, false)
     pcall_case(true, false)

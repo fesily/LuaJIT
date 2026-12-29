@@ -45,9 +45,17 @@ LJ_FUNC void lj_bc_patcharg(GCproto *pt);
 ** callee is followed by BC_RETM, with BC_UCLO after the call when needed.
 ** Version 0x80 closed before CALLT and lost retained local/upvalue aliases;
 ** stock dumps have no trailing return at all. Reject both older layouts.
-** With the switch off the bytecode format and the version stay stock.
+** JMPX adds a per-prototype word count after numbc and a jump table after
+** the bytecode when BCDUMP_P_JMPX is set. Keep its versions private.
 */
+#if LJ_OPT_JMPX
+#define BCDUMP_P_JMPX		0x20  /* Dump-only flag. */
 #if LUA_COMPAT_TAILCALL_CFRAME
+#define BCDUMP_VERSION		0x87
+#else
+#define BCDUMP_VERSION		0x86
+#endif
+#elif LUA_COMPAT_TAILCALL_CFRAME
 #define BCDUMP_VERSION		0x81
 #else
 #define BCDUMP_VERSION		2

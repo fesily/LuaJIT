@@ -231,7 +231,7 @@ LJLIB_CF(jit_util_funcinfo)
   return 1;
 }
 
-/* local ins, m = jit.util.funcbc(func, pc) */
+/* local ins, m [, delta] = jit.util.funcbc(func, pc) */
 LJLIB_CF(jit_util_funcbc)
 {
   GCproto *pt = lj_lib_checkLproto(L, 1, 0);
@@ -242,6 +242,13 @@ LJLIB_CF(jit_util_funcbc)
     lj_assertL(op < BC__MAX, "bad bytecode op %d", op);
     setintV(L->top, ins);
     setintV(L->top+1, lj_bc_mode[op]);
+#if LJ_OPT_JMPX
+    if (bc_isjumpx(op)) {
+      setintV(L->top+2, proto_jdelta(pt, proto_bc(pt)+pc, bc_d(ins)));
+      L->top += 3;
+      return 3;
+    }
+#endif
     L->top += 2;
     return 2;
   }
