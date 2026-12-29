@@ -68,6 +68,12 @@
 ** B = unsigned byte literal
 ** M = multiple args/results
 */
+/* Runtime only. Function headers are not serialized. */
+#if LUA_COMPAT_ARG51
+#define ARG51_BC(_) _(ARG, dst, ___, lit, ___)
+#else
+#define ARG51_BC(_)
+#endif
 #define BCDEF(_) \
   /* Comparison ops. ORDER OPR. */ \
   _(ISLT,	var,	___,	var,	lt) \
@@ -195,6 +201,7 @@
   _(BSHR,	dst,	var,	var,	___) \
   _(BSAR,	dst,	var,	var,	___) \
   \
+  ARG51_BC(_) \
   /* Function headers. I/J = interp/JIT, F/V/C = fixarg/vararg/C func. */ \
   _(FUNCF,	rbase,	___,	___,	___) \
   _(IFUNCF,	rbase,	___,	___,	___) \

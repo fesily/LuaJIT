@@ -734,7 +734,13 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
-  tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)));
+  /* Embed only the stable address. Already compiled traces see hook changes. */
+  tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)),
+		  lj_ir_kptr(J, &J2G(J)->mathprng));
+#if LJ_HASFFI
+  /* The host random hook may read or modify FFI-accessible memory. */
+  emitir(IRT(IR_XBAR, IRT_NIL), 0, 0);
+#endif
   one = lj_ir_knum_one(J);
   tr = emitir(IRTN(IR_SUB), tr, one);
   if (J->base[0]) {
@@ -999,8 +1005,24 @@ static void LJ_FASTCALL recff_string_rep(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_string_op(jit_State *J, RecordFFData *rd)
 {
   TRef str = lj_ir_tostr(J, J->base[0]);
-  TRef hdr = recff_bufhdr(J);
-  TRef tr = lj_ir_call(J, rd->data, hdr, str);
+  TRef hdr, tr;
+#if LJ_OPT_STRING_CASE
+  if (rd->data == IRCALL_lj_buf_putstr_lower ||
+      rd->data == IRCALL_lj_buf_putstr_upper) {
+    int lower = rd->data == IRCALL_lj_buf_putstr_lower;
+    if (tref_isk(str)) {
+      GCstr *s = ir_kstr(IR(tref_ref(str)));
+      J->base[0] = lj_ir_kstr(J, lower ? lj_str_lower_fast(J->L, s) :
+                                         lj_str_upper_fast(J->L, s));
+    } else {
+      J->base[0] = lj_ir_call(J, lower ? IRCALL_lj_str_lower_fast :
+                                         IRCALL_lj_str_upper_fast, str);
+    }
+    return;
+  }
+#endif
+  hdr = recff_bufhdr(J);
+  tr = lj_ir_call(J, rd->data, hdr, str);
   J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
 }
 
@@ -1058,6 +1080,29 @@ static void LJ_FASTCALL recff_string_find(jit_State *J, RecordFFData *rd)
       emitir(IRTG(IR_EQ, IRT_PGC), tr, trp0);
       J->base[0] = TREF_NIL;
     }
+#if LJ_OPT_STRING_PATTERNS
+  } else if (lj_str_issuffixpat(pat)) {
+    /* The pattern equality guard above specializes the byte and quantifier. */
+    int32_t ch = (uint8_t)strdata(pat)[2];
+    TRef ptr = emitir(IRT(IR_STRREF, IRT_PGC), trstr, trstart);
+    TRef len = emitir(IRTI(IR_SUB), trlen, trstart);
+    TRef ofs = lj_ir_call(J, IRCALL_lj_str_find_notchar_end,
+                          ptr, len, lj_ir_kint(J, ch));
+    TRef pos;
+    if (strdata(pat)[4] == '+') {
+      MSize n = str->len - (MSize)start;
+      if ((MSize)lj_str_find_notchar_end(strdata(str) + start, n, ch) >= n) {
+        emitir(IRTGI(IR_UGE), ofs, len);
+        J->base[0] = TREF_NIL;
+        return;
+      }
+      emitir(IRTGI(IR_ULT), ofs, len);
+    }
+    pos = emitir(IRTI(IR_ADD), trstart, ofs);
+    J->base[0] = emitir(IRTI(IR_ADD), pos, lj_ir_kint(J, 1));
+    J->base[1] = trlen;
+    rd->nres = 2;
+#endif
   } else {  /* Search for pattern. */
     recff_nyiu(J, rd);
     return;
@@ -1517,6 +1562,101 @@ static void LJ_FASTCALL recff_table_insert(jit_State *J, RecordFFData *rd)
     }
   }  /* else: Interpreter will throw. */
 }
+
+#if LJ_OPT_TABLE_REMOVE
+/* Guard the slot type even for primitives, which have constant TRefs. */
+static TRef recff_remove_load(jit_State *J, TRef ref, cTValue *slot)
+{
+  IRType type = itype2irt(slot);
+  TRef val = emitir(IRTG(IR_ALOAD, type), ref, 0);
+  return irtype_ispri(type) ? TREF_PRI(type) : val;
+}
+
+/* Convert pos to int32 without stripping overflow checks or backpropagating
+** truncation across arithmetic. */
+static TRef recff_remove_pos(jit_State *J, TRef tr)
+{
+  if (tref_isstr(tr))
+    tr = emitir(IRTG(IR_STRTO, IRT_NUM), tr, 0);
+  if (tref_isnum(tr)) {
+    if (tref_isk(tr))
+      return lj_ir_kint(J, lj_num2int(ir_knum(IR(tref_ref(tr)))->n));
+    lj_ir_set(J, IRTI(IR_CONV), tr, IRCONV_INT_NUM|IRCONV_ANY);
+    return lj_ir_emit(J);
+  }
+  if (!tref_isinteger(tr))
+    lj_trace_err(J, LJ_TRERR_BADTYPE);
+  return tr;
+}
+
+static void LJ_FASTCALL recff_table_remove(jit_State *J, RecordFFData *rd)
+{
+  TRef tab = J->base[0], len, pos, asize, array, dst;
+  GCtab *t;
+  int32_t n, i;
+  int want = results_wanted(J) != 0;
+  int explicit_pos = J->base[1] && !tref_isnil(J->base[1]);
+  if (!tref_istab(tab)) return;  /* Interpreter reports the argument error. */
+  t = tabV(&rd->argv[0]);
+  n = (int32_t)lj_tab_len(t);
+  len = emitir(IRTI(IR_ALEN), tab, TREF_NIL);
+  /* Truncate once, before both the bounds check and the array access. */
+  i = explicit_pos ? argv2int(J, &rd->argv[1]) : n;
+  pos = explicit_pos ? recff_remove_pos(J, J->base[1]) : len;
+  if (i < 1 || i > n) {
+    if (i < 1)
+      emitir(IRTGI(IR_LT), pos, lj_ir_kint(J, 1));
+    else
+      emitir(IRTGI(IR_GT), pos, len);
+    rd->nres = 0;
+    return;
+  }
+  if ((uint32_t)n >= t->asize) {
+    recff_nyiu(J, rd);  /* Hash slots may require a rehash. */
+    return;
+  }
+  emitir(IRTGI(IR_GE), pos, lj_ir_kint(J, 1));
+  if (explicit_pos) {
+    if (i == n)
+      emitir(IRTGI(IR_EQ), pos, len);
+    else if (i == n-1)
+      emitir(IRTGI(IR_EQ), pos, emitir(IRTI(IR_ADD), len, lj_ir_kint(J, -1)));
+    else
+      emitir(IRTGI(IR_LT), pos, len);
+  }
+  asize = emitir(IRTI(IR_FLOAD), tab, IRFL_TAB_ASIZE);
+  emitir(IRTGI(IR_ABC), asize, len);
+  rd->nres = want;
+  if (want || i >= n-1) {
+    array = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
+    dst = emitir(IRT(IR_AREF, IRT_PGC), array, pos);
+    if (want)
+      J->base[0] = recff_remove_load(J, dst, arrayslot(t, i));
+    if (i >= n-1) {
+      /* Load and guard everything before the first store. */
+      if (i != n) {
+        TRef last = emitir(IRT(IR_AREF, IRT_PGC), array, len);
+        TRef v = recff_remove_load(J, last, arrayslot(t, n));
+        emitir(IRT(IR_ASTORE, tref_type(v)), dst, v);
+        dst = last;
+      }
+      emitir(IRT(IR_ASTORE, IRT_NIL), dst, TREF_NIL);
+      J->needsnap = 1;
+      return;
+    }
+  }
+#if LJ_TARGET_X64 && LJ_GC64
+  /* Keep a trace recorded on a short array from using a scalar copy
+  ** when the array grows. Longer spans use libc memmove. */
+  if (n-i <= 8) {
+    emitir(IRTGI(IR_GE), pos, emitir(IRTI(IR_ADD), len, lj_ir_kint(J, -8)));
+    lj_ir_call(J, IRCALL_lj_vm_tab_remove_shift, tab, pos, len);
+    return;
+  }
+#endif
+  lj_ir_call(J, IRCALL_lj_tab_remove_shift, tab, pos, len);
+}
+#endif
 
 static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
 {

@@ -1,5 +1,8 @@
 local has_ffi, ffi = pcall(require, "ffi")
 local compat_vararg_n = has_ffi and ffi.abi("compat_vararg_n")
+    or arg[1] == "puc51" or arg[1] == "legacy_n"
+
+local puc51 = has_ffi and ffi.abi("compat_arg51") or arg[1] == "puc51"
 
 local function assert_compat_argn(value, expected)
     if compat_vararg_n then
@@ -43,21 +46,25 @@ end
 
 local function inspect_locals(...)
     local packed = { ... }
-    local first = arg[1]  -- Naming 'arg' makes the function build the table.
+    local first = arg and arg[1]
     local function probe()
         local compat_arg = get_local(3, "arg")
         local packed_local = get_local(3, "packed")
-        assert(type(compat_arg) == "table")
-        assert(compat_arg[1] == "alpha")
-        assert(compat_arg[2] == nil)
-        assert_compat_argn(rawget(compat_arg, "n"), 3)
+        if puc51 then
+            assert(compat_arg == nil)
+        else
+            assert(type(compat_arg) == "table")
+            assert(compat_arg[1] == "alpha")
+            assert(compat_arg[2] == nil)
+            assert_compat_argn(rawget(compat_arg, "n"), 3)
+        end
         assert(type(packed_local) == "table")
         assert(packed_local[1] == "alpha")
         assert(packed_local[2] == nil)
         assert(select("#", unpack(packed_local, 1, 3)) == 3)
     end
     probe()
-    assert(first == "alpha")
+    if puc51 then assert(first == nil) else assert(first == "alpha") end
 end
 
 inspect_locals("alpha", nil, "omega")

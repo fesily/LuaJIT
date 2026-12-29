@@ -171,6 +171,60 @@ local raw = assert(loadstring(body))
 for i=1,1000 do assert(raw(proxy,0,i)==i and rawget(proxy,0)==i) end
 assert(n==1000 and keys(proxy)=="1,2,0")
 
+-- Old string.buffer payloads can encode key 0 in the array part.
+do
+  local ok, buffer = pcall(require, "string.buffer")
+  if ok then
+    local t = buffer.decode(string.char(10, 1, 2))
+    local k, v = next(t)
+    assert(t[0] == true and k == 0 and v == true and next(t, k) == nil)
+    -- Repeat slot 0 as an integer hash key (tag 6 and four zero bytes).
+    local dup = string.char(11, 1, 1, 2, 6, 0, 0, 0, 0, 2)
+    local decoded, err = pcall(buffer.decode, dup)
+    assert(not decoded and err:find("duplicate table key", 1, true))
+  end
+end
+
+-- Three locals, 245 return values and the table use all 249 available
+-- slots. Exercise both mixed and dense prefixes without exceeding 200 locals.
+local function wide(fields, expected)
+  local f = assert(loadstring("local k,x,y=...; return "..string.rep("nil,",245)..
+    "{"..fields..",[k]=y}"))
+  assert(util.funcinfo(f).stackslots == 249)
+  local function get(k) return select(246, f(k,7,99)) end
+  assert(get(1)[1] == 10 and get(2)[2] == expected)
+  assert(get(3)[3] == 99 and get("1")["1"] == 99)
+end
+wide("10,x", 7)
+wide("10,20", 20)
+
+-- The implicit arg table also starts with one hash entry for arg.n.
+local function implicit(...) return arg end
+if opcode(implicit,1) == "ARG" then
+  local t = implicit(nil,2)
+  t[0] = 3
+  assert(keys(t) == "0,2,n")
+end
+
+-- Inserting index 1 into a singleton hash must rehash on and off trace.
+do
+  local tnew = require("table.new")
+  local function fill()
+    local out = {}
+    for i=1,200 do
+      local t = tnew(0, 1)
+      t.a = 1
+      t[1] = i
+      out[i] = t
+    end
+    return out
+  end
+  jit.flush()
+  local out = fill()
+  if jit.status() then assert(util.traceinfo(1)) end
+  assert(keys(out[1]) == "1,a" and keys(out[200]) == "1,a")
+end
+
 if not jit.status() then return end
 local function linear(t)
   local s=0
@@ -249,67 +303,3 @@ for i=1,assert(util.traceinfo(1)).nins do
   assert(op~="NEWREF")
 end
 assert(sized)
-
--- string.buffer decoding of a zero-based array payload ({[0]=true}).
-do
-  local ok, buffer = pcall(require, "string.buffer")
-  if ok then
-    local t = buffer.decode(string.char(10, 1, 2))
-    assert(t[0] == true)
-    local k, v = next(t)
-    assert(k == 0 and v == true)
-    assert(next(t, k) == nil)
-    -- Duplicate key 0 across array slot 0 and hash part must still fail.
-    local bad_ok = pcall(buffer.decode, string.char(11, 1, 1, 2, 13, 0, 2))
-    assert(not bad_ok)
-  end
-end
-
--- table.new(0, 1) must preserve singleton hash marker in JIT-compiled traces.
-do
-  local tnew = require("table.new")
-  local function order(t)
-    local out = {}
-    for k in pairs(t) do out[#out+1] = tostring(k) end
-    return table.concat(out, ",")
-  end
-  local function make_and_fill()
-    local t = tnew(0, 1)
-    t.a = 1
-    t.b = 2
-    t.c = 3
-    return order(t)
-  end
-  jit.off(make_and_fill)
-  local interp_order = make_and_fill()
-  jit.on(make_and_fill)
-  jit.flush()
-  local jit_order
-  for i = 1, 200 do jit_order = make_and_fill() end
-  assert(jit_order == interp_order,
-    "table.new(0,1) order mismatch: jit=" .. jit_order .. " interp=" .. interp_order)
-end
-
--- Constructor probes near LJ_MAX_SLOTS (246 locals + k, x params) must compile
--- and preserve list precedence over dynamic keyed stores.
-do
-  local decls = {}
-  for i = 1, 246 do decls[i] = "local l" .. i .. " = " .. i end
-  local body_dyn = "return function(k, x)\n" .. table.concat(decls, "\n") ..
-    "\nreturn {x, [k] = l1}\nend"
-  local f_dyn = assert(loadstring(body_dyn))()
-  local t1 = f_dyn(1, 7)
-  assert(t1[1] == 7)
-  local t2 = f_dyn(2, 7)
-  assert(t2[1] == 7 and t2[2] == 1)
-  local t3 = f_dyn("1", 7)
-  assert(t3[1] == 7 and t3["1"] == 1)
-
-  local body_dense = "return function(k, x)\n" .. table.concat(decls, "\n") ..
-    "\nreturn {10, 20, 30, [k] = x}\nend"
-  local f_dense = assert(loadstring(body_dense))()
-  local d1 = f_dense(2, 99)
-  assert(d1[1] == 10 and d1[2] == 20 and d1[3] == 30)
-  local d2 = f_dense(4, 99)
-  assert(d2[1] == 10 and d2[2] == 20 and d2[3] == 30 and d2[4] == 99)
-end

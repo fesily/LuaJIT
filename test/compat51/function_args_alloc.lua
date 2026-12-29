@@ -3,6 +3,7 @@
 -- per-call allocation; see FuncState.need_vararg in luajit/src/lj_parse.c.
 local has_ffi, ffi = pcall(require, "ffi")
 local compat_vararg_n = has_ffi and ffi.abi("compat_vararg_n")
+    or arg[1] == "puc51" or arg[1] == "legacy_n"
 
 -- KB allocated by `calls` invocations of fn, with the GC stopped and the JIT
 -- off (a trace could sink the table and hide the allocation).
@@ -35,6 +36,11 @@ end
 local function uses_arg(...)
     return arg[1]
 end
+
+-- No explicit dots in the body. Only the unused-local optimization can
+-- avoid allocation here, even when the PUC compatibility mode is active.
+local function unused(x, ...) return x end
+assert(alloc_kb(unused, CALLS) < 64)
 
 local unref = alloc_kb(class_call, CALLS)
 local unref2 = alloc_kb(count_only, CALLS)

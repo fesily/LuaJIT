@@ -13,6 +13,20 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#include "lj_frame.h"
+
+#if LJ_OPT_TABLE_REMOVE
+/* Move existing references within one array. No new GC edges. */
+void lj_tab_remove_shift(GCtab *t, int32_t pos, int32_t len)
+{
+  TValue *array = tvref(t->array);
+  lj_assertX(pos >= 1 && pos < len && (uint32_t)len < t->asize,
+             "bad lj_tab_remove_shift bounds");
+  memmove(&array[pos], &array[pos + 1],
+          (size_t)(len - pos) * sizeof(TValue));
+  setnilV(&array[len]);
+}
+#endif
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -91,11 +105,20 @@ static LJ_AINLINE void clearapart(GCtab *t)
 static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 {
   GCtab *t;
+#if LJ_OPT_HASH_COLO
+  uint32_t hc = hbits >= 1 && (1u << hbits) <= LJ_OPT_HASH_COLO_MAX ?
+		1u << hbits : 0;
+#endif
   /* First try to colocate the array part. */
   if (LJ_MAX_COLOSIZE != 0 && asize > 0 && asize <= LJ_MAX_COLOSIZE) {
     Node *nilnode;
     lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
+#if LJ_OPT_HASH_COLO
+    t = (GCtab *)lj_mem_newgcot(L, sizetabcolo(asize) + hc*sizeof(Node));
+    t->hcolo = (uint8_t)hc;
+#else
     t = (GCtab *)lj_mem_newgcot(L, sizetabcolo(asize));
+#endif
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
     t->colo = (int8_t)asize;
@@ -110,7 +133,12 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 #endif
   } else {  /* Otherwise separately allocate the array part. */
     Node *nilnode;
+#if LJ_OPT_HASH_COLO
+    t = (GCtab *)lj_mem_newgcot(L, sizeof(GCtab) + hc*sizeof(Node));
+    t->hcolo = (uint8_t)hc;
+#else
     t = lj_mem_newobj(L, GCtab);
+#endif
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
     t->colo = 0;
@@ -130,6 +158,14 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
       t->asize = asize;
     }
   }
+#if LJ_OPT_HASH_COLO
+  if (hc) {
+    Node *node = tab_inlinenodes(t);
+    setmref(t->node, node);
+    setfreetop(t, node, node+hc);
+    t->hmask = hc-1;
+  } else
+#endif
   if (hbits)
     newhpart(L, t, hbits);
   return t;
@@ -233,14 +269,22 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
 /* Free a table. */
 void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
+#if LJ_OPT_HASH_COLO
+  if (t->hmask > 0 && !tab_inlinehash(t, noderef(t->node)))
+#else
   if (t->hmask > 0)
+#endif
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
   if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+#if LJ_OPT_HASH_COLO
+  lj_mem_freegco(g, t, tab_allocsize(t));
+#else
   if (LJ_MAX_COLOSIZE != 0 && t->colo)
     lj_mem_freegco(g, t, sizetabcolo((uint32_t)t->colo & 0x7f));
   else
     lj_mem_freegco(g, t, sizeof(GCtab));
+#endif
 }
 
 /* -- Table resizing ------------------------------------------------------ */
@@ -308,6 +352,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
       if (!tvisnil(&n->val))
 	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
     }
+#if LJ_OPT_HASH_COLO
+    /* Recursive reinsertion can still read the original inline nodes.
+    ** Always allocate replacement hashes separately and never free these. */
+    if (tab_inlinehash(t, oldnode)) return;
+#endif
     g = G(L);
     lj_mem_freevec(g, oldnode, oldhmask+1, Node);
   }
@@ -431,7 +480,15 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
 {
   Node *oldnode = noderef(t->node);
   uint32_t oldhmask = t->hmask;
+#if LJ_OPT_HASH_COLO
+  /* The parser transfers this hash to the template. Build it out of line
+  ** so it outlives tmp, even for small constructors with colocated nodes. */
+  GCtab *tmp = lj_tab_new(L, t->asize, 0);
+  newhpart(L, tmp, lj_fls(t->hmask)+1);
+  clearhpart(tmp);
+#else
   GCtab *tmp = lj_tab_new(L, t->asize, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
+#endif
   for (size_t i = 0; i < kt->asize; i++)
   {
     TValue* k = arrayslot(kt, i);
@@ -443,11 +500,17 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
   }
   global_State *g = G(L);
   Node* nilNode = &g->nilnode;
+#if LJ_OPT_HASH_COLO
+  t->hmask = tmp->hmask;
+#endif
   setmref(t->node, noderef(tmp->node));
   setmref(t->freetop, noderef(tmp->freetop));
   setmref(tmp->node, nilNode);
   setmref(tmp->freetop, nilNode);
   tmp->hmask = 0;
+#if LJ_OPT_HASH_COLO
+  if (tab_inlinehash(t, oldnode)) return;
+#endif
   lj_mem_freevec(g, oldnode, oldhmask+1, Node);
 }
 #endif
@@ -810,3 +873,35 @@ MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
 }
 #endif
 
+#if LUA_COMPAT_ARG51
+/* Only reached for the fully matched implicit arg prologue. */
+GCtab *lj_tab_argtemplate(lua_State *L, GCproto *pt, uint32_t count)
+{
+  /* Lua 5.1 reserves one hash entry for arg.n. */
+  GCtab *t = lj_tab_new_ah(L, count, 1);
+  GCstr *key = gco2str(proto_kgc(pt, ~(ptrdiff_t)2));
+  /* Only key of a fresh hash. Its main position is guaranteed empty. */
+  Node *node = hashstr(t, key);
+  setstrV(L, &node->key, key);
+  setintV(&node->val, (int32_t)count);
+  lj_gc_anybarriert(L, t);
+  return t;
+}
+
+void lj_tab_arg51(lua_State *L)
+{
+  GCproto *pt = curr_proto(L);
+  BCReg a = pt->numparams;
+  GCtab *t;
+  TValue *src;
+  ptrdiff_t n = frame_delta(L->base-1) - a - 1 - LJ_FR2;
+  uint32_t count = n > 0 ? (uint32_t)n : 0;
+  L->top = L->base+a;
+  lj_gc_check(L);
+  t = lj_tab_argtemplate(L, pt, count);
+  settabV(L, L->base+a, t);
+  L->top = L->base+a+1;
+  src = L->base-1-LJ_FR2-count;
+  if (count) memcpy(tvref(t->array)+1, src, count*sizeof(TValue));
+}
+#endif

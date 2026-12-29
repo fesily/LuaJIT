@@ -1463,6 +1463,18 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
   return res;
 }
 
+LUA_API int lua_setprng(lua_State *L, const lua_PRNG *prng)
+{
+  lua_PRNG *dst = &G(L)->mathprng;
+  if (prng) {
+    if (!prng->next || !prng->seed) return 0;
+    *dst = *prng;
+  } else {
+    memset(dst, 0, sizeof(*dst));
+  }
+  return 1;
+}
+
 LUA_API lua_Alloc lua_getallocf(lua_State *L, void **ud)
 {
   global_State *g = G(L);
