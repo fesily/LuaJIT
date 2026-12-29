@@ -25,6 +25,7 @@
 #include "lj_strfmt.h"
 #include "lj_lex.h"
 #include "lj_parse.h"
+#include "lj_bcdump.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
 
@@ -164,6 +165,10 @@ typedef struct FuncState {
 #if LUA_COMPAT_VARARG
   uint8_t need_vararg;		/* Implicit 'arg' is referenced (or captured). */
   uint8_t has_compat_arg;	/* Function has the implicit 5.1 'arg' local. */
+#if LUA_COMPAT_ARG51
+  uint8_t arg_replaced;	/* A dominating store replaced the unread initial value. */
+  uint8_t uses_dots;		/* Explicit ... disables the implicit table. */
+#endif
   VarIndex argvidx;		/* Variable index of the implicit 'arg'. */
   BCPos argpc, argpcend;	/* Bytecode range that builds the 'arg' table. */
 #endif
@@ -1737,10 +1742,11 @@ static GCproto *fs_finish(LexState *ls)
   fs_fixup_ret(fs);
 
 #if LUA_COMPAT_VARARG
+#if LUA_COMPAT_ARG51
+  if (fs->uses_dots || fs->arg_replaced) fs->need_vararg = 0;
+#endif
   if (fs->argpcend != fs->argpc && !fs->need_vararg) {
-    /* Nothing names the implicit 'arg', so don't build its table on every
-    ** call. The local keeps its slot and debug name, but stays nil.
-    */
+    /* Keep the implicit local's slot and debug name, but leave it nil. */
     BCReg argslot = fs->numparams;
     lj_assertFS(fs->argpcend - fs->argpc >= 2, "bad arg prologue");
     fs->bcbase[fs->argpc].ins = BCINS_AD(BC_KPRI, argslot, VKNIL);
@@ -1782,6 +1788,9 @@ static GCproto *fs_finish(LexState *ls)
   fs_fixup_uv1(fs, pt, (uint16_t *)((char *)pt + ofsuv));
   fs_fixup_line(fs, pt, (void *)((char *)pt + ofsli), numline);
   fs_fixup_var(ls, pt, (uint8_t *)((char *)pt + ofsdbg), ofsvar);
+#if LUA_COMPAT_ARG51
+  if (fs->need_vararg) lj_bc_patcharg(pt);
+#endif
 
   lj_vmevent_send(G(L), BC,
     setprotoV(V, V->top++, pt);
@@ -1823,6 +1832,9 @@ static void fs_init(LexState *ls, FuncState *fs)
 #endif
 #if LUA_COMPAT_VARARG
   fs->need_vararg = 0;
+#if LUA_COMPAT_ARG51
+  fs->uses_dots = fs->arg_replaced = 0;
+#endif
   fs->has_compat_arg = 0;
   fs->argvidx = 0;
   fs->argpc = fs->argpcend = 0;
@@ -2347,6 +2359,9 @@ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
     FuncState *fs = ls->fs;
     BCReg base;
     checkcond(ls, fs->flags & PROTO_VARARG, LJ_ERR_XDOTS);
+#if LUA_COMPAT_ARG51
+    fs->uses_dots = 1;  /* PUC clears VARARG_NEEDSARG even in dead code. */
+#endif
     bcreg_reserve(fs, 1);
     base = fs->freereg-1;
     expr_init(v, VCALL, bcemit_ABC(fs, BC_VARG, base, 2, fs->numparams));
@@ -2668,6 +2683,9 @@ static void parse_call_assign(LexState *ls)
 {
   FuncState *fs = ls->fs;
   LHSVarList vl;
+#if LUA_COMPAT_ARG51
+  int unread = fs->has_compat_arg && !fs->need_vararg;
+#endif
   BCReg xpc = expr_primary_nav(ls, &vl.v, EXPR_F_NORES);
   if (vl.v.k == VCALL) {  /* Function call statement. */
     setbc_b(bcptr(fs, &vl.v), 1);  /* No results. */
@@ -2676,8 +2694,20 @@ static void parse_call_assign(LexState *ls)
     /* Safe navigation is incompatible with parallel assignment. */
     checkcond(ls, xpc == NO_JMP || ls->tok != ',', LJ_ERR_XSYNTAX);
     if (!parse_compound(ls, &vl.v)) {
+#if LUA_COMPAT_ARG51
+      /* Undo only the lookup of a plain, unconditional assignment target.
+      ** RHS reads and upvalue captures can set need_vararg again. Keep
+      ** parallel stores, branches, loops and possible jumps conservative.
+      */
+      int replace = unread && vl.v.k == VLOCAL && vl.v.u.s.aux == fs->argvidx &&
+                    ls->tok == '=' && !fs->bl->prev && !(fs->bl->flags & FSCOPE_GOLA);
+      if (replace) fs->need_vararg = 0;
+#endif
       vl.prev = NULL;
       parse_assignment(ls, &vl, 1);
+#if LUA_COMPAT_ARG51
+      if (replace && !fs->need_vararg) fs->arg_replaced = 1;
+#endif
     }
   }
   if (xpc != NO_JMP) jmp_tohere(fs, xpc);
@@ -3207,16 +3237,16 @@ static int parse_stmt(LexState *ls)
 static void add_argstmt(LexState* ls)
 {
   ExpDesc argtab, key, val, en;
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
   ExpDesc selectfn, hasharg, nfield;
 #endif
   FuncState *fs = ls->fs;
-  BCLine line = ls->linenumber;
   BCInsLine *ilp;
   BCIns *ip;
   BCReg argslot;
   BCReg base;
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
+  BCLine line = ls->linenumber;
   BCReg callbase, hashslot, vargslot;
   BCPos pc, pcvarg;
   GCstr *select_name = lj_parse_keepstr(ls, "select", sizeof("select")-1);
@@ -3257,7 +3287,7 @@ static void add_argstmt(LexState* ls)
   ip = &fs->bcbase[pc].ins;
   setbc_d(ip, 3|(hsize2hbits(1)<<11));
 
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51 || LUA_COMPAT_VARARG_N
   expr_init(&selectfn, VGLOBAL, 0);
   selectfn.u.sval = select_name;
   expr_init(&hasharg, VKSTR, 0);
@@ -3270,6 +3300,12 @@ static void add_argstmt(LexState* ls)
   vargslot = hashslot + 1;
   bcreg_reserve(fs, (BCReg)(vargslot - fs->freereg + 1));
 
+#if LUA_COMPAT_ARG51
+  /* A stock VM ignores this marker and executes select("#", ...).
+  ** Native prototypes are specialized once all constants are finalized.
+  */
+  bcemit_AD(fs, BC_MOV, 0, 0);
+#endif
   bcemit_AD(fs, BC_GGET, callbase, const_str(fs, &selectfn));
   bcemit_AD(fs, BC_KSTR, hashslot, const_str(fs, &hasharg));
   pcvarg = bcemit_ABC(fs, BC_VARG, vargslot, 2, fs->numparams);

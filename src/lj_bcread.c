@@ -279,6 +279,43 @@ static void bcread_knum(LexState *ls, GCproto *pt, MSize sizekn)
   }
 }
 
+#if LUA_COMPAT_ARG51
+static int bcread_argkey(GCproto *pt, BCReg k, const char *key)
+{
+  GCobj *o = proto_kgc(pt, ~(ptrdiff_t)k);
+  return o->gch.gct == ~LJ_TSTR && o->str.len == strlen(key) &&
+	 !memcmp(strdata(&o->str), key, o->str.len);
+}
+
+/* Match only the compiler's complete implicit-arg prologue. Neither a
+** user-written select nor the unmarked legacy prologue is an intrinsic.
+** Preserve all PCs for branches, upvalues, debug info and snapshots.
+*/
+void lj_bc_patcharg(GCproto *pt)
+{
+  BCIns *bc = proto_bc(pt);
+  BCReg a = pt->numparams, b = a+1;
+  if (!(pt->flags & PROTO_VARARG) || pt->sizebc < 11 ||
+      bc_op(bc[0]) != BC_FUNCV || bc[ARG51_MARKER_PC] != BCINS_AD(BC_MOV, 0, 0) ||
+      pt->framesize <= b+3 || pt->sizekgc < 3 || !pt->sizekn)
+    return;
+  if (bc[1] == BCINS_AD(BC_TNEW, a, 3|(1<<11)) &&
+      bc[2] == BCINS_ABC(BC_VARG, b, 0, a) &&
+      bc[3] == BCINS_AD(BC_TSETM, b, 0) &&
+      proto_knumtv(pt, 0)->u32.lo == 1 &&
+      proto_knumtv(pt, 0)->u32.hi == 0x43300000 &&
+      bc[5] == BCINS_AD(BC_GGET, b, 0) &&
+      bc[6] == BCINS_AD(BC_KSTR, b+2, 1) &&
+      bc[7] == BCINS_ABC(BC_VARG, b+3, 0, a) &&
+      bc[8] == BCINS_ABC(BC_CALLM, b, 2, 1) &&
+      bc[9] == BCINS_ABC(BC_TSETS, b, a, 2) &&
+      bcread_argkey(pt, 0, "select") && bcread_argkey(pt, 1, "#") &&
+      bcread_argkey(pt, 2, "n")) {
+    bc[1] = BCINS_AD(BC_ARG, a, 2);  /* KGC[2] is "n". */
+  }
+}
+#endif
+
 /* Read bytecode instructions. */
 static void bcread_bytecode(LexState *ls, GCproto *pt, MSize sizebc)
 {
@@ -382,6 +419,9 @@ GCproto *lj_bcread_proto(LexState *ls)
   bcread_kgc(ls, pt, sizekgc);
   pt->sizekgc = sizekgc;
   bcread_knum(ls, pt, sizekn);
+#if LUA_COMPAT_ARG51
+  lj_bc_patcharg(pt);
+#endif
 
   /* Read and initialize debug info. */
   pt->firstline = firstline;

@@ -883,8 +883,25 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #error "LUA_COMPAT_MINMAX is only supported on x86/x64"
 #endif
 
+/* Use the native table.remove and its trace recorder in DS builds. */
+#ifndef LJ_OPT_TABLE_REMOVE
+#if LJ_DS && !LJ_52
+#define LJ_OPT_TABLE_REMOVE 1
+#else
+#define LJ_OPT_TABLE_REMOVE 0
+#endif
+#endif
+#if LJ_OPT_TABLE_REMOVE && LJ_52
+#error "LJ_OPT_TABLE_REMOVE is incompatible with LUAJIT_ENABLE_LUA52COMPAT"
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* ASCII case conversion and fused buffer writes. */
+#ifndef LJ_OPT_STRING_CASE
+#define LJ_OPT_STRING_CASE LJ_DS
 #endif
 
 #ifndef LUA_COMPAT_GFIND
@@ -895,6 +912,15 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_VARARG LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* PUC 5.1 implicit arg semantics. The fused prologue uses vm_x64. */
+#ifndef LUA_COMPAT_ARG51
+#define LUA_COMPAT_ARG51 (LJ_DS && LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#endif
+#if LUA_COMPAT_ARG51 && !(LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#error "LUA_COMPAT_ARG51 requires LUA_COMPAT_VARARG and x64 GC64"
+#endif
+
+/* Legacy select-based arg.n is only used when LUA_COMPAT_ARG51 is off. */
 #ifndef LUA_COMPAT_VARARG_N
 #define LUA_COMPAT_VARARG_N 0
 #endif
@@ -920,6 +946,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 
 #ifndef LUA_COMPAT_STRFMT
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* Specialized suffix searches and single-byte substitutions. */
+#ifndef LJ_OPT_STRING_PATTERNS
+#define LJ_OPT_STRING_PATTERNS LJ_DS
 #endif
 
 #ifndef LJ_UNPACK_PATCH

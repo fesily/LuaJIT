@@ -768,7 +768,10 @@ LJLIB_CF(ffi_abi)	LJLIB_REC(.)
 #if LJ_DUALNUM
     "\007dualnum"
 #endif
-#if LUA_COMPAT_VARARG_N
+#if LUA_COMPAT_ARG51
+    "\014compat_arg51"
+#endif
+#if LUA_COMPAT_VARARG_N || LUA_COMPAT_ARG51
     "\017compat_vararg_n"
 #endif
 #if LJ_UNPACK_PATCH
