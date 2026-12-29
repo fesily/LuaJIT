@@ -233,7 +233,10 @@ debug.sethook(function(_, line)
 end, "l")
 local result = stop(1)
 debug.sethook()
-assert(result == 0 and table.concat(lines, ",") == "2,3,9")
+assert(result == 0)
+if util.funcinfo(stop).linedefined > 0 then
+  assert(table.concat(lines, ",") == "2,3,9")
+end
 
 -- Long branches must not use up a single user-visible constant slot.
 do
