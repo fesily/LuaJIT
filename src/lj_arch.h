@@ -618,6 +618,11 @@
 #define LJ_HASJIT		1
 #endif
 
+/* Optional JIT folding of redundant 32-bit bitmask guards. */
+#ifndef LJ_OPT_BAND_FOLD
+#define LJ_OPT_BAND_FOLD 0
+#endif
+
 /* Windows ETW JIT symbol provider. Off by default: define LUAJIT_ENABLE_ETW
 ** (CMake: -DLUAJIT_ENABLE_ETW=ON) to compile it in.
 */
