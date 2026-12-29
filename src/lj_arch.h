@@ -946,7 +946,14 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 
 /* Record VARG with multiple results entering the trace from the caller. */
 #ifndef LJ_OPT_VARG_MULTRES
+#if LJ_TARGET_ARM
+#define LJ_OPT_VARG_MULTRES 0
+#else
 #define LJ_OPT_VARG_MULTRES LJ_DS
+#endif
+#endif
+#if LJ_OPT_VARG_MULTRES && LJ_TARGET_ARM
+#error "LJ_OPT_VARG_MULTRES is not supported on 32-bit ARM (K12 stack-check immediate and VFP VLDR offset limits)"
 #endif
 
 #ifndef LJ_UNPACK_PATCH

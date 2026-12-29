@@ -59,3 +59,31 @@ do
   local ok, res = coroutine.resume(co, unpack(args, 1, 160))
   assert(ok and res == 201)
 end
+
+-- 129-argument root return and numeric forwarding in a fresh coroutine.
+do
+  local function relay129(...)
+    repeat return ... until true
+  end
+  local params = {}
+  for i = 1, 129 do params[i] = "a" .. i end
+  local pick129 = assert(loadstring("return function(" .. table.concat(params, ",") ..
+                                    ") return a1 + a129 end"))()
+  local function fwd129(n, ...)
+    local s = 0
+    for i = 1, n do
+      s = s + pick129(...)
+    end
+    return s
+  end
+  local args = {}
+  for i = 1, 129 do args[i] = i + 0.5 end
+  for i = 1, 100 do
+    local res = {relay129(unpack(args, 1, 129))}
+    assert(#res == 129 and res[1] == 1.5 and res[129] == 129.5)
+  end
+  local co = coroutine.create(relay129)
+  local out = {coroutine.resume(co, unpack(args, 1, 129))}
+  assert(out[1] == true and out[2] == 1.5 and out[130] == 129.5)
+  assert(fwd129(100, unpack(args, 1, 129)) == 100 * (1.5 + 129.5))
+end
