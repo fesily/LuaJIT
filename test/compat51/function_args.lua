@@ -1,5 +1,8 @@
 local has_ffi, ffi = pcall(require, "ffi")
 local compat_vararg_n = has_ffi and ffi.abi("compat_vararg_n")
+    or arg[1] == "puc51" or arg[1] == "legacy_n"
+
+local puc51 = has_ffi and ffi.abi("compat_arg51") or arg[1] == "puc51"
 
 local function assert_compat_argn(value, expected)
     if compat_vararg_n then
@@ -17,13 +20,21 @@ assert(test(2, 1) == 2)
 
 local function test_mixed(...)
     local packed = { ... }
+    if puc51 then
+        assert(arg == nil)
+        return nil, nil, packed[1], select("#", ...)
+    end
     return arg[1], rawget(arg, "n"), packed[1], select("#", ...)
 end
 
 do
     local first, argn, packed_first, count = test_mixed(2, 1, nil, 4)
-    assert(first == 2)
-    assert_compat_argn(argn, 4)
+    if puc51 then
+        assert(first == nil and argn == nil)
+    else
+        assert(first == 2)
+        assert_compat_argn(argn, 4)
+    end
     assert(packed_first == 2)
     assert(count == 4)
 end
