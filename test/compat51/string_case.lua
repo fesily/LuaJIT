@@ -57,12 +57,14 @@ end
 -- Shared tmpbuf barrier: >128-byte lower/upper between two concats must not
 -- clobber the first concat's bytes even when LUAJIT_DISABLE_BUFFER is set.
 do
-  local big = ("AbCdEfGh"):rep(20) -- 160 bytes > 128
-  local big_lo = ("abcdefgh"):rep(20)
+  -- Vary the input so the conversion stays inside the loop.
+  local big = {("AbCdEfGh"):rep(20), ("XyZ"):rep(55)}
+  local big_lo = {("abcdefgh"):rep(20), ("xyz"):rep(55)}
   for i = 1, 2000 do
+    local k = i%2+1
     local a = "prefix-"..i.."-mid"
-    local b = string.lower(big)
+    local b = string.lower(big[k])
     local c = a.."-tail"
-    assert(b == big_lo and c == "prefix-"..i.."-mid-tail")
+    assert(b == big_lo[k] and c == "prefix-"..i.."-mid-tail")
   end
 end

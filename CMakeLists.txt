@@ -72,16 +72,7 @@ if(DEFINED LJ_OPT_STRING_CASE)
     set(_lj_case 0)
   endif()
   add_definitions(-DLJ_OPT_STRING_CASE=${_lj_case})
-  list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_STRING_CASE=${_lj_case})
 endif()
-unset(LJ_OPT_STRING_CASE_ON CACHE)
-check_c_source_compiles([=[
-#include "lj_arch.h"
-#if !LJ_OPT_STRING_CASE
-#error "disabled"
-#endif
-int main(void) { return 0; }
-]=] LJ_OPT_STRING_CASE_ON)
 
 IF(LUAJIT_DISABLE_JIT)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_JIT)
@@ -227,7 +218,43 @@ LJ_TEST_ARCH_VALUE(LJ_ARCH_BITS 64)
 IF(LJ_ARCH_BITS_64)
   SET(DASM_FLAGS ${DASM_FLAGS} -D P64)
 ENDIF()
-LJ_TEST_ARCH_VALUE(LJ_HASJIT 1)
+
+function(_luajit_dash_d defs_out)
+  set(_out_defs "")
+  foreach(_def IN LISTS ARGN)
+    if(_def MATCHES "^[-/]D")
+      list(APPEND _out_defs "${_def}")
+    else()
+      list(APPEND _out_defs "-D${_def}")
+    endif()
+  endforeach()
+  set(${defs_out} "${_out_defs}" PARENT_SCOPE)
+endfunction()
+
+# Match the directory definitions used by buildvm and the VM, including
+# overrides inherited from a parent project. Recheck on every configure.
+function(luajit_check_jit_features)
+  get_directory_property(_defs COMPILE_DEFINITIONS)
+  _luajit_dash_d(CMAKE_REQUIRED_DEFINITIONS ${_defs} ${CMAKE_REQUIRED_DEFINITIONS})
+  unset(LJ_HASJIT_1 CACHE)
+  LJ_TEST_ARCH_VALUE(LJ_HASJIT 1)
+  unset(LJ_HAS_JITUTIL CACHE)
+  check_c_source_compiles([=[
+#ifdef LUAJIT_DISABLE_JITUTIL
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_HAS_JITUTIL)
+  unset(LJ_OPT_STRING_CASE_ON CACHE)
+  check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LJ_OPT_STRING_CASE
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_OPT_STRING_CASE_ON)
+endfunction()
+luajit_check_jit_features()
 IF(LJ_HASJIT_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D JIT)
 ENDIF()
@@ -516,17 +543,6 @@ int main(void)
   #   lib  : directory defs + variant defs      (see target_compile_definitions)
   #   host : directory defs + TARGET_ARCH + variant defs (buildvm)
   get_directory_property(_probe_dir_defs COMPILE_DEFINITIONS)
-  function(_luajit_dash_d defs_out)
-    set(_out_defs "")
-    foreach(_def IN LISTS ARGN)
-      if(_def MATCHES "^[-/]D")
-        list(APPEND _out_defs "${_def}")
-      else()
-        list(APPEND _out_defs "-D${_def}")
-      endif()
-    endforeach()
-    set(${defs_out} "${_out_defs}" PARENT_SCOPE)
-  endfunction()
   _luajit_dash_d(_lib_defs ${_probe_dir_defs} ${CMAKE_REQUIRED_DEFINITIONS}
                  ${LJVAR_COMPILE_DEFINITIONS})
   _luajit_dash_d(_host_defs ${_probe_dir_defs} ${CMAKE_REQUIRED_DEFINITIONS}
@@ -701,9 +717,11 @@ function(add_luajit_variant)
   if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_case_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${case_test}")
-    add_test(NAME ${LJVAR_EXE_TARGET}_string_case_ir
-      COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_case.lua"
-              "${variant_vmdef_lua}" "$<IF:$<BOOL:${LJ_OPT_STRING_CASE_ON}>,on,off>")
+    if(LJ_HAS_JITUTIL)
+      add_test(NAME ${LJVAR_EXE_TARGET}_string_case_ir
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_case.lua"
+                "${variant_vmdef_lua}" "$<IF:$<BOOL:${LJ_OPT_STRING_CASE_ON}>,on,off>")
+    endif()
   endif()
 
   add_stale_generated_header_guard("clear-stale-headers-${LJVAR_NAME}" "${variant_binary_dir}")

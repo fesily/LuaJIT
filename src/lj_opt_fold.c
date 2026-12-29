@@ -2587,6 +2587,14 @@ retry:
     if (fins->op2 < REF_TRUE)
       fright[1] = IR(fins->op2)[1];
   } else {
+#if LJ_OPT_STRING_CASE
+    /* Case conversions return interned strings. Keep CALLA for GC and
+    ** tmpbuf barriers, but reuse identical results across loop iterations.
+    ** buildvm parses LJFOLD rules even when these call IDs are disabled. */
+    if (fins->o == IR_CALLA && (fins->op2 == IRCALL_lj_str_lower_fast ||
+				fins->op2 == IRCALL_lj_str_upper_fast))
+      return lj_opt_cse(J);
+#endif
     key += (fins->op2 & 0x3ffu);  /* Literal mask. Must include IRCONV_*MASK. */
   }
 
