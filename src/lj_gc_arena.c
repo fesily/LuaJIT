@@ -1636,7 +1636,8 @@ static void gc_finish_deadkeys(global_State *g)
 {
   GCobj **base = mref(g->gc.deadkeys, GCobj *);
   while (g->gc.deadtop) {
-    GCtab *t = gco2tab(base[--g->gc.deadtop]);
+    GCobj *o = base[--g->gc.deadtop];
+    GCtab *t = gco2tab(o);
     MSize i;
     for (i = 0; t->hmask && i <= t->hmask; i++) {
       Node *n = &noderef(t->node)[i];
