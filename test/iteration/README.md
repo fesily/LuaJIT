@@ -48,7 +48,13 @@ locals and constants allows delayed list stores around the first keyed
 write. Keeping one early local store gives the recorder a snapshot
 boundary. Calls, control flow and later keyed writes use a conservative
 save/restore path. Near the frame limit a temporary membership table
-avoids reserving a register per pending slot.
+avoids reserving a register per pending slot. When no spare register
+remains, the compiler compares the key directly with each pending index.
+
+TNEW can preallocate up to 2048 positive array indices. Larger fixed
+lists use TDUP even when the first field is dynamic. This preserves
+Lua 5.1's rounded capacity and avoids an early rehash that can change
+the order of subsequent iteration.
 
 A final open call contributes no fixed fields to either kind of table.
 Array growth preserves the logical singleton hash. When TSETM grows

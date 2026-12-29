@@ -63,6 +63,23 @@ for _,n in ipairs{1,2,48,49,50,51,99,100,101,249,250,255,256,257,300,301} do
   end
 end
 
+-- A dynamic first field avoids a constant template. Above 2048 list
+-- entries Lua 5.1 rounds these arrays up to 2304. The fourth hash slot
+-- must still be available for key 2305 after the constructor runs.
+for n=2048,2050 do
+  local src="return function(x) return {x,a=x,b=x,c=x,"..
+    string.rep("1,",n-1).."} end"
+  local make=assert(loadstring(src))()
+  local t=make(7)
+  assert(t[1]==7 and t[n]==1 and next(t,n)=="a", n)
+  if n>2048 then assert(next(t,2048)==2049) end
+  t[2305]=2
+  assert(next(t,n)=="a" and t[2305]==2, n)
+  -- Only the rounded-up arrays can still accept 2304 without a rehash.
+  t[2304]=3
+  assert(next(t,n)==2304 and next(t,2304)==(n==2048 and 2305 or "a"), n)
+end
+
 -- The final call can grow the array and reinsert hash entries. Run
 -- past hotloop to catch a recorder that places its results in the hash.
 for _,n in ipairs{50,102} do

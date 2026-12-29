@@ -2248,9 +2248,10 @@ static void expr_table(LexState *ls, ExpDesc *e)
     uint32_t fixed = narr-1-vcall;
     uint32_t na = needarr && fixed ? ctor_size(fixed)+1 : 0;
     uint32_t nh = ctor_size(nhash);
-    /* TNEW encodes one and two hash slots identically. An empty TDUP
-    ** preserves the singleton free limit even with a dynamic first field. */
-    if (log || nh == 1) {
+    /* TNEW cannot distinguish one hash slot from two, and its largest
+    ** array code (0x7ff) decodes to 0x801 slots including index 0.
+    ** Use an empty TDUP template for either case without a constant prefix. */
+    if (log || nh == 1 || na > 0x801) {
       ctor_template(fs, pc, freg-1, log, count, na, nh);
     } else {
       if (na > 0x7ff) na = 0x7ff;
