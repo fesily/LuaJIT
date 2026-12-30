@@ -1,9 +1,13 @@
-/* Exercise the private single-step collector. Build from the repo root:
+/* Exercise the linked collector. Build from the repo root:
 ** cc -Isrc -DLJ_OPT_TABLE_SWEEP=1 test/gc/table_sweep.c src/libluajit.a -lm -ldl
 */
+#undef NDEBUG  /* Keep the checks active in Release builds. */
 #include <assert.h>
-#include "lj_gc.c"
+#include "lj_gc.h"
+#include "lj_dispatch.h"
 #include "lauxlib.h"
+
+enum { SWEEP_BATCH = 40 };
 
 static unsigned pending(global_State *g)
 {
@@ -21,28 +25,31 @@ static unsigned pending(global_State *g)
   return n;
 }
 
-int main(void)
+static void run(int stepmul, unsigned batch)
 {
   lua_State *L = luaL_newstate();
   global_State *g;
   unsigned i, left;
   assert(L);
   g = G(L);
-  lj_gc_fullgc(L);
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_gc(L, LUA_GCSETSTEPMUL, 1);
   lua_gc(L, LUA_GCSTOP, 0);
   lua_createtable(L, 128, 0);
   for (i = 0; i < 513; i++) {
     lua_newtable(L);
     lua_pop(L, 1);
   }
-  while (g->gc.state != GCSsweep) gc_onestep(L);
+  /* One string chain per step, so we stop at the start of object sweep. */
+  while (g->gc.state != GCSsweep) lua_gc(L, LUA_GCSTEP, 0);
   assert(G2GG(g)->ts.active == (1u << 17)-1);
   left = pending(g);
   assert(left >= 514);
+  lua_gc(L, LUA_GCSETSTEPMUL, stepmul);
   while (g->gc.state == GCSsweep) {
-    size_t cost = gc_onestep(L);
-    assert(cost == GCSWEEPCOST*GCSWEEPMAX);
-    left = left > GCSWEEPMAX ? left-GCSWEEPMAX : 0;
+    lua_gc(L, LUA_GCSTEP, 0);
+    lua_gc(L, LUA_GCSTOP, 0);  /* No implicit steps during insertion. */
+    left = left > batch ? left-batch : 0;
     assert(pending(g) == left);
     if (left) {
       /* New objects must stay behind the cursor, even on all-dead lanes. */
@@ -56,7 +63,7 @@ int main(void)
     }
   }
   assert(left == 0);
-  lj_gc_fullgc(L);
+  lua_gc(L, LUA_GCCOLLECT, 0);
   for (i = 1; i <= 34; i++) {
     lua_rawgeti(L, -1, i);
     lua_rawgeti(L, -1, 1);
@@ -64,5 +71,14 @@ int main(void)
     lua_pop(L, 2);
   }
   lua_close(L);
+}
+
+int main(void)
+{
+  /* Each stepmul unit buys 10 work units. A 40-object slice costs 400.
+  ** Check both sides of the point where a second slice starts. */
+  run(1, SWEEP_BATCH);
+  run(40, SWEEP_BATCH);
+  run(41, 2 * SWEEP_BATCH);
   return 0;
 }

@@ -7,7 +7,7 @@
 */
 #include <stdio.h>
 #include <stdlib.h>
-#include "lj_gc.c"
+#include "lj_gc.h"
 #include "lauxlib.h"
 
 static int calls;
@@ -40,11 +40,12 @@ static void run(int nud, int mode)
   int k, found = 0;
   unsigned i;
   calls = 0;
-  lj_gc_fullgc(L);
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_gc(L, LUA_GCSETSTEPMUL, 1);  /* Stop after each sweep slice. */
   lua_gc(L, LUA_GCSTOP, 0);
   for (k = 0; k < nud; k++) make_ud(L, k);
   for (i = 0; i < 4000; i++) { lua_newtable(L); lua_pop(L, 1); }
-  while (g->gc.state != GCSsweep) gc_onestep(L);
+  while (g->gc.state != GCSsweep) lua_gc(L, LUA_GCSTEP, 0);
   while (g->gc.state == GCSsweep) {
     GCRef *sw = mref(g->gc.sweep, GCRef);
     if (mode == 0) {
@@ -59,7 +60,7 @@ static void run(int nud, int mode)
       }
       if (found || !gcref(*sw)) break;
     }
-    gc_onestep(L);
+    lua_gc(L, LUA_GCSTEP, 0);
   }
 #if !LJ_OPT_TABLE_SWEEP
   /* Without table chains the sweep phase ends with the main list. */

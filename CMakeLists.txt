@@ -46,6 +46,7 @@ option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
 option(LJ_OPT_JMPX "Enable interpreter-only long jumps on x64 GC64." OFF)
+option(LJ_OPT_TABLE_SWEEP "Sweep tables on separate chains in classic GC only." OFF)
 option(LUA_COMPAT_VARARG_N "Enable legacy Lua 5.1 arg.n population." OFF)
 option(LUAJIT_ENABLE_FSANITIZE "Enable fsanitize" OFF)
 option(LUAJIT_NUMMODE "num mode" 2)
@@ -408,6 +409,21 @@ int main() { return 0; }
 IF(LJ_OPT_TABLE_REMOVE_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LJ_OPT_TABLE_REMOVE)
 ENDIF()
+# A parent project or CMAKE_C_FLAGS can also select the collector and sweep mode.
+unset(LJ_HASGCARENA_0 CACHE)
+LJ_TEST_ARCH_VALUE(LJ_HASGCARENA 0)
+unset(LJ_OPT_TABLE_SWEEP_ON CACHE)
+if(LJ_OPT_TABLE_SWEEP)
+  set(LJ_OPT_TABLE_SWEEP_ON ON)
+else()
+  check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LJ_OPT_TABLE_SWEEP
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_OPT_TABLE_SWEEP_ON)
+endif()
 unset(LJ_OPT_JMPX_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
@@ -965,7 +981,8 @@ function(add_luajit_variant)
   add_dependencies(${LJVAR_LIB_TARGET} clear-stale-headers-${LJVAR_NAME})
   target_compile_definitions(${LJVAR_LIB_TARGET} PRIVATE DO_LUA_INIT ${LJVAR_COMPILE_DEFINITIONS})
   if(variant_undef_opts)
-    target_compile_options(${LJVAR_LIB_TARGET} PRIVATE ${variant_undef_opts})
+    # Consumers such as stack-oom-arenagc also include the VM's internal headers.
+    target_compile_options(${LJVAR_LIB_TARGET} PUBLIC ${variant_undef_opts})
   endif()
   target_include_directories(${LJVAR_LIB_TARGET} PRIVATE
     "${variant_binary_dir}"
@@ -1078,6 +1095,9 @@ endfunction()
 # Classic GC + ASan: SYSMALLOC so the system allocator is visible to ASan.
 # Arena GC deliberately omits SYSMALLOC (see FSANITIZE block above).
 set(LUAJIT_DEFAULT_VARIANT_DEFS)
+if(LJ_OPT_TABLE_SWEEP)
+  list(APPEND LUAJIT_DEFAULT_VARIANT_DEFS LJ_OPT_TABLE_SWEEP=1)
+endif()
 if(LUAJIT_ENABLE_FSANITIZE)
   list(APPEND LUAJIT_DEFAULT_VARIANT_DEFS LUAJIT_USE_SYSMALLOC)
 endif()
@@ -1098,6 +1118,33 @@ add_luajit_variant(
   EXE_TARGET luajit-arenagc
   COMPILE_DEFINITIONS LUAJIT_ENABLE_GCARENA
 )
+
+# Both C tests inspect classic GC state. Only the cursor test needs the 17 chains.
+if(LJ_HASGCARENA_0)
+  set(_sweep_tests table_sweep_close)
+  if(LJ_OPT_TABLE_SWEEP_ON)
+    list(APPEND _sweep_tests table_sweep)
+  endif()
+  foreach(_case IN LISTS _sweep_tests)
+    set(_target luajit_gc_${_case})
+    add_executable(${_target} test/gc/${_case}.c)
+    target_compile_definitions(${_target} PRIVATE ${LUAJIT_DEFAULT_VARIANT_DEFS})
+    target_include_directories(${_target} PRIVATE "${LUAJIT_DIR}/src")
+    target_link_libraries(${_target} PRIVATE luajit-5.1)
+    if(LUAJIT_ENABLE_FSANITIZE AND NOT MSVC)
+      target_link_options(${_target} PRIVATE -fsanitize=address)
+    endif()
+    add_test(NAME ${_target} COMMAND ${_target})
+    set_tests_properties(${_target} PROPERTIES LABELS luajit_gc TIMEOUT 30)
+  endforeach()
+  set(_sweep_script "${LUAJIT_DIR}/test/gc/table_sweep_assert.lua")
+  add_test(NAME luajit_gc_table_sweep_lua COMMAND luajit "${_sweep_script}")
+  set_tests_properties(luajit_gc_table_sweep_lua PROPERTIES LABELS luajit_gc TIMEOUT 30)
+  if(LJ_HASJIT_1)
+    add_test(NAME luajit_gc_table_sweep_lua_jit_off COMMAND luajit -joff "${_sweep_script}")
+    set_tests_properties(luajit_gc_table_sweep_lua_jit_off PROPERTIES LABELS luajit_gc TIMEOUT 30)
+  endif()
+endif()
 
 # Self-checking Lua 5.1 compat scripts (test/compat51): each asserts and exits
 # non-zero on failure. The implicit vararg 'arg' (LUA_COMPAT_VARARG) cases;
