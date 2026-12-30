@@ -1,6 +1,13 @@
 -- A fused memory operand must still read the value from before the write.
+-- The first machine-code allocation can turn the JIT off during a loop.
+local expect_jit = jit.status()
 local ffi = require("ffi")
 local hasutil, util = pcall(require, "jit.util")
+if expect_jit and not hasutil then
+  io.stderr:write("SKIP: jit.util is required to verify compiled loops\n")
+  os.exit(77)
+end
+
 ffi.cdef[[void *memmove(void *, const void *, size_t);]]
 
 local src = ffi.new("double[33]", {1, 3})
@@ -29,15 +36,16 @@ local function xbar()
 end
 
 jit.opt.start("hotloop=5")
-local function run(fn)
+local function run(fn, name)
   jit.flush()
   local sum = fn()
-  if jit.status() and hasutil then
+  if expect_jit then
     local trace = util.traceinfo(1)
-    assert(trace and trace.linktype == "loop", "expected a compiled loop")
+    assert(jit.status() and trace and trace.linktype == "loop",
+           name.." expected a compiled loop")
   end
   return sum
 end
 
-local a, b = run(callxs), run(xbar)
+local a, b = run(callxs, "CALLXS"), run(xbar, "XBAR")
 assert(a == 200 and b == 200, ("expected 200 each, CALLXS=%g XBAR=%g"):format(a, b))

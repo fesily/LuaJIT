@@ -1057,6 +1057,7 @@ function(add_luajit_variant)
     set(xload_test "${LUAJIT_DIR}/test/test_jit_xload_barrier.lua")
     add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier
       COMMAND ${LJVAR_EXE_TARGET} -jon "${xload_test}")
+    set_tests_properties(${LJVAR_EXE_TARGET}_xload_barrier PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${xload_test}")
   endif()
