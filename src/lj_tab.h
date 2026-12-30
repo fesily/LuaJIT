@@ -68,6 +68,10 @@ LJ_FUNC void lj_tab_remove_shift(GCtab *t, int32_t pos, int32_t len);
 #endif
 LJ_FUNC void LJ_FASTCALL lj_tab_clear(GCtab *t);
 LJ_FUNC void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t);
+#if LJ_OPT_FREE_BATCH && !defined(LUAJIT_USE_SYSMALLOC)
+#define LJ_TAB_FREE_BATCH 40
+LJ_FUNC void lj_tab_free_batch(global_State *g, GCtab **dead, unsigned n);
+#endif
 #if LJ_DS_PARSER_TABLE_PATCH
 LJ_FUNC void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt);
 #endif
