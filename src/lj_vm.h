@@ -101,6 +101,9 @@ LJ_ASMF double lj_vm_trunc_sf(double);
 #if LJ_HASFFI
 LJ_ASMF int lj_vm_errno(void);
 #endif
+#if LJ_OPT_TABLE_REMOVE && LJ_TARGET_X64 && LJ_GC64
+LJ_ASMF void lj_vm_tab_remove_shift(GCtab *t, int32_t pos, int32_t len);
+#endif
 LJ_ASMF TValue *lj_vm_next(GCtab *t, uint32_t idx);
 #endif
 

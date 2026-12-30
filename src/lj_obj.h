@@ -456,6 +456,17 @@ typedef struct GCproto {
 #define proto_bc(pt)		((BCIns *)((char *)(pt) + sizeof(GCproto)))
 #define proto_bcpos(pt, pc)	((BCPos)((pc) - proto_bc(pt)))
 #define proto_uv(pt)		(mref((pt)->uv, uint16_t))
+#if LJ_OPT_JMPX
+
+/* Wide prototypes only. A page directory followed by signed deltas is
+** colocated between the number constants and the upvalues. Each page spans
+** 2^16 instruction PCs, so its local index always fits the D operand. */
+#define proto_jtab(pt) ((int32_t *)(mref((pt)->k, TValue) + (pt)->sizekn))
+#define proto_njumpwords(pt) ((MSize)(((char *)proto_uv(pt) - \
+                               (char *)proto_jtab(pt)) / sizeof(int32_t)))
+#define proto_jdelta(pt, pc, d) \
+  (proto_jtab(pt)[proto_jtab(pt)[proto_bcpos((pt), (pc)) >> 16] + (d)])
+#endif
 
 #define proto_chunkname(pt)	(strref((pt)->chunkname))
 #define proto_chunknamestr(pt)	(strdata(proto_chunkname((pt))))
@@ -543,6 +554,9 @@ typedef struct GCtab {
   GCHeader;
   uint8_t nomm;		/* Negative cache for fast metamethods. */
   int8_t colo;		/* Array colocation. */
+#if LJ_OPT_HASH_COLO
+  uint8_t hcolo;	/* Original inline node count in GC64 padding. */
+#endif
   MRef array;		/* Array part. */
   /* 8B before metatable: classic gclist; HASGCMARK dead pad so
   ** offsetof(GCtab, metatable) == offsetof(GCudata, metatable) (vm_x64.dasc). */
@@ -561,6 +575,16 @@ typedef struct GCtab {
 } GCtab;
 
 #define sizetabcolo(n)	((n)*sizeof(TValue) + sizeof(GCtab))
+#if LJ_OPT_HASH_COLO
+LJ_STATIC_ASSERT(sizeof(GCtab) == 64 && offsetof(GCtab, array) == 16);
+/* The sign bit records array separation. Both original capacities remain
+** part of the allocation even after either part has moved. */
+#define tab_inlinenodes(t) \
+  ((Node *)((char *)(t) + sizetabcolo((uint32_t)(t)->colo & 0x7f)))
+#define tab_inlinehash(t, n) ((t)->hcolo && (n) == tab_inlinenodes(t))
+#define tab_allocsize(t) \
+  (sizetabcolo((uint32_t)(t)->colo & 0x7f) + (t)->hcolo*sizeof(Node))
+#endif
 #define tabref(r)	((GCtab *)gcref((r)))
 #define noderef(r)	(mref((r), Node))
 #define nextnode(n)	(mref((n)->next, Node))
@@ -903,6 +927,7 @@ typedef struct global_State {
 #if LJ_DS_REGISTRY2
   TValue registry2tv;	/* Anchor for the private registry. */
 #endif
+  lua_PRNG mathprng;  /* Optional host source, separate from the VM PRNG. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

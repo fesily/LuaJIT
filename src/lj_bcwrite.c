@@ -297,6 +297,13 @@ static char *bcwrite_bytecode(BCWriteCtx *ctx, char *p, GCproto *pt)
 #endif
   p = lj_buf_wmem(p, proto_bc(pt)+1, nbc*(MSize)sizeof(BCIns));
   UNUSED(ctx);
+#if LUA_COMPAT_ARG51
+  if ((pt->flags & PROTO_VARARG) && nbc >= 10 &&
+      bc_op(proto_bc(pt)[1]) == BC_ARG) {
+    BCIns orig = BCINS_AD(BC_TNEW, pt->numparams, 3|(1<<11));
+    memcpy(p-nbc*sizeof(BCIns), &orig, sizeof(orig));
+  }
+#endif
 #if LJ_HASJIT
   /* Unpatch modified bytecode containing ILOOP/JLOOP etc. */
   if ((pt->flags & PROTO_ILOOP) || pt->trace) {
@@ -321,6 +328,11 @@ static char *bcwrite_bytecode(BCWriteCtx *ctx, char *p, GCproto *pt)
 static void bcwrite_proto(BCWriteCtx *ctx, GCproto *pt)
 {
   MSize sizedbg = 0;
+  MSize need;
+  uint8_t flags;
+#if LJ_OPT_JMPX
+  MSize nj = proto_njumpwords(pt);
+#endif
   char *p;
 
   /* Recursively write children of prototype. */
@@ -335,18 +347,28 @@ static void bcwrite_proto(BCWriteCtx *ctx, GCproto *pt)
   }
 
   /* Start writing the prototype info to a buffer. */
-  p = lj_buf_need(&ctx->sb,
-		  5+4+6*5+(pt->sizebc-1)*(MSize)sizeof(BCIns)+pt->sizeuv*2);
+  need = 5+4+6*5+(pt->sizebc-1)*(MSize)sizeof(BCIns)+pt->sizeuv*2;
+#if LJ_OPT_JMPX
+  if (nj) need += 5 + nj*(MSize)sizeof(int32_t);
+#endif
+  p = lj_buf_need(&ctx->sb, need);
   p += 5;  /* Leave room for final size. */
 
   /* Write prototype header. */
-  *p++ = (pt->flags & (PROTO_CHILD|PROTO_VARARG|PROTO_FFI|PROTO_BITOP));
+  flags = pt->flags & (PROTO_CHILD|PROTO_VARARG|PROTO_FFI|PROTO_BITOP);
+#if LJ_OPT_JMPX
+  if (nj) flags |= BCDUMP_P_JMPX;
+#endif
+  *p++ = flags;
   *p++ = pt->numparams;
   *p++ = pt->framesize;
   *p++ = pt->sizeuv;
   p = lj_strfmt_wuleb128(p, pt->sizekgc);
   p = lj_strfmt_wuleb128(p, pt->sizekn);
   p = lj_strfmt_wuleb128(p, pt->sizebc-1);
+#if LJ_OPT_JMPX
+  if (nj) p = lj_strfmt_wuleb128(p, nj);
+#endif
   if (!(ctx->flags & BCDUMP_F_STRIP)) {
     if (proto_lineinfo(pt))
       sizedbg = pt->sizept - (MSize)((char *)proto_lineinfo(pt) - (char *)pt);
@@ -359,6 +381,9 @@ static void bcwrite_proto(BCWriteCtx *ctx, GCproto *pt)
 
   /* Write bytecode instructions and upvalue refs. */
   p = bcwrite_bytecode(ctx, p, pt);
+#if LJ_OPT_JMPX
+  if (nj) p = lj_buf_wmem(p, proto_jtab(pt), nj*(MSize)sizeof(int32_t));
+#endif
   p = lj_buf_wmem(p, proto_uv(pt), pt->sizeuv*2);
   ctx->sb.w = p;
 

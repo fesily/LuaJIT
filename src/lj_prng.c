@@ -52,9 +52,14 @@ LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64(PRNGState *rs)
 }
 
 /* PRNG step function with double in uint64_t result. */
-LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs)
+LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs, const lua_PRNG *hook)
 {
   uint64_t z, r = 0;
+  /* Keep the existing [1, 2) bit representation for interpreter and JIT.
+  ** The 32 random bits occupy the high part of the 52-bit significand.
+  */
+  if (LJ_UNLIKELY(hook->next != NULL))
+    return U64x(3ff00000,00000000) | ((uint64_t)hook->next(hook->ud) << 20);
   TW223_STEP(rs, z, r)
   /* Returns a double bit pattern in the range 1.0 <= d < 2.0. */
   return (r & U64x(000fffff,ffffffff)) | U64x(3ff00000,00000000);

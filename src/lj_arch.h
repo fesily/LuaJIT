@@ -745,6 +745,25 @@
 #undef LUAJIT_STRTAB_OPENADDR
 #endif
 
+/* Colocate small hash parts (two nodes up to LJ_OPT_HASH_COLO_MAX nodes)
+** with the table header. */
+#ifndef LJ_OPT_HASH_COLO
+#define LJ_OPT_HASH_COLO 0
+#endif
+/* Largest hash part (in nodes) colocated by LJ_OPT_HASH_COLO: 4, 8 or 16. */
+#ifndef LJ_OPT_HASH_COLO_MAX
+#define LJ_OPT_HASH_COLO_MAX 4
+#endif
+#if LJ_OPT_HASH_COLO_MAX != 4 && LJ_OPT_HASH_COLO_MAX != 8 && LJ_OPT_HASH_COLO_MAX != 16
+#error "LJ_OPT_HASH_COLO_MAX must be 4, 8 or 16"
+#endif
+#if LJ_OPT_HASH_COLO && LJ_HASGCARENA
+#error "LJ_OPT_HASH_COLO requires classic GC (disable LUAJIT_ENABLE_GCARENA)"
+#endif
+#if LJ_OPT_HASH_COLO && !LJ_GC64
+#error "LJ_OPT_HASH_COLO needs GC64 table padding"
+#endif
+
 /* 0=strict (mt must already have __gc); 1=5.1 compat + late-bound __gc backfill.
 ** Default 1: LuaJIT is 5.1-based (newproxy; mt.__gc after setmetatable). */
 #ifndef LUAJIT_ENABLE_FIN_UDATA_COMPAT
@@ -883,8 +902,41 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Interpreter-only long jumps for oversized source functions. */
+#ifndef LJ_OPT_JMPX
+#define LJ_OPT_JMPX 0
+#endif
+#if LJ_OPT_JMPX && !(LJ_TARGET_X64 && LJ_GC64)
+#error "LJ_OPT_JMPX requires the x64 GC64 interpreter"
+#endif
+
+/* Keep the first operand on ties and unordered min/max comparisons. */
+#ifndef LUA_COMPAT_MINMAX
+#define LUA_COMPAT_MINMAX (LJ_TARGET_X86ORX64 && LUAJIT_ENABLE_LUA51COMPAT)
+#endif
+#if LUA_COMPAT_MINMAX && !LJ_TARGET_X86ORX64
+#error "LUA_COMPAT_MINMAX is only supported on x86/x64"
+#endif
+
+/* Use the native table.remove and its trace recorder in DS builds. */
+#ifndef LJ_OPT_TABLE_REMOVE
+#if LJ_DS && !LJ_52
+#define LJ_OPT_TABLE_REMOVE 1
+#else
+#define LJ_OPT_TABLE_REMOVE 0
+#endif
+#endif
+#if LJ_OPT_TABLE_REMOVE && LJ_52
+#error "LJ_OPT_TABLE_REMOVE is incompatible with LUAJIT_ENABLE_LUA52COMPAT"
+#endif
+
 #ifndef LUA_COMPAT_SETN
 #define LUA_COMPAT_SETN LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* ASCII case conversion and fused buffer writes. */
+#ifndef LJ_OPT_STRING_CASE
+#define LJ_OPT_STRING_CASE LJ_DS
 #endif
 
 #ifndef LUA_COMPAT_GFIND
@@ -895,6 +947,15 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_VARARG LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* PUC 5.1 implicit arg semantics. The fused prologue uses vm_x64. */
+#ifndef LUA_COMPAT_ARG51
+#define LUA_COMPAT_ARG51 (LJ_DS && LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#endif
+#if LUA_COMPAT_ARG51 && !(LUA_COMPAT_VARARG && LJ_TARGET_X64 && LJ_FR2)
+#error "LUA_COMPAT_ARG51 requires LUA_COMPAT_VARARG and x64 GC64"
+#endif
+
+/* Legacy select-based arg.n is only used when LUA_COMPAT_ARG51 is off. */
 #ifndef LUA_COMPAT_VARARG_N
 #define LUA_COMPAT_VARARG_N 0
 #endif
@@ -913,8 +974,18 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_LEX_XESC LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
+/* Lua 5.1 treats %g and %G as literals in string patterns. */
+#ifndef LUA_COMPAT_PATTERN_G
+#define LUA_COMPAT_PATTERN_G (LUAJIT_ENABLE_LUA51COMPAT && !LJ_52)
+#endif
+
 #ifndef LUA_COMPAT_STRFMT
 #define LUA_COMPAT_STRFMT LUAJIT_ENABLE_LUA51COMPAT
+#endif
+
+/* Specialized suffix searches and single-byte substitutions. */
+#ifndef LJ_OPT_STRING_PATTERNS
+#define LJ_OPT_STRING_PATTERNS LJ_DS
 #endif
 
 #ifndef LJ_UNPACK_PATCH

@@ -53,12 +53,19 @@ static LJ_AINLINE Node *hashmask(const GCtab *t, uint32_t hash)
 #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
 #define hsize2hmask(s)  ((s) ? (1u <<hsize2hbits(nhash)) - 1 : 0)
 
+#if LUA_COMPAT_ARG51
+LJ_FUNC GCtab *lj_tab_argtemplate(lua_State *L, GCproto *pt, uint32_t count);
+LJ_FUNCA void lj_tab_arg51(lua_State *L);
+#endif
 LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
 LJ_FUNC GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h);
 #if LJ_HASJIT
 LJ_FUNC GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize);
 #endif
 LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt);
+#if LJ_OPT_TABLE_REMOVE
+LJ_FUNC void lj_tab_remove_shift(GCtab *t, int32_t pos, int32_t len);
+#endif
 LJ_FUNC void LJ_FASTCALL lj_tab_clear(GCtab *t);
 LJ_FUNC void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t);
 #if LJ_DS_PARSER_TABLE_PATCH

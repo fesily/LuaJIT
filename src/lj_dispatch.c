@@ -225,6 +225,10 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
 static void setptmode(global_State *g, GCproto *pt, int mode)
 {
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
+#if LJ_OPT_JMPX
+    /* jit.on() may still enable this function's ordinary children. */
+    if (proto_njumpwords(pt)) return;
+#endif
     pt->flags &= ~PROTO_NOJIT;
     lj_trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
   } else {  /* Flush and/or disable JIT compilation. */
@@ -404,6 +408,10 @@ static BCReg cur_topslot(GCproto *pt, const BCIns *pc, uint32_t nres)
   BCIns ins = pc[-1];
   if (bc_op(ins) == BC_UCLO)
     ins = pc[bc_j(ins)];
+#if LJ_OPT_JMPX
+  else if (bc_op(ins) == BC_UCLOX)
+    ins = pc[proto_jdelta(pt, pc-1, bc_d(ins))];
+#endif
   switch (bc_op(ins)) {
   case BC_CALLM: case BC_CALLMT: return bc_a(ins) + bc_c(ins) + nres-1+1+LJ_FR2;
   case BC_RETM: return bc_a(ins) + bc_d(ins) + nres-1;

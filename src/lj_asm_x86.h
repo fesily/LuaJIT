@@ -2114,8 +2114,10 @@ static int asm_swapops(ASMState *as, IRIns *ir)
 
 static void asm_fparith(ASMState *as, IRIns *ir, x86Op xo)
 {
-  IRRef lref = ir->op1;
-  IRRef rref = ir->op2;
+  /* MINSD/MAXSD select the source on ties or NaN. Keep op1 there. */
+  int reverse = LUA_COMPAT_MINMAX && (xo == XO_MINSD || xo == XO_MAXSD);
+  IRRef lref = reverse ? ir->op2 : ir->op1;
+  IRRef rref = reverse ? ir->op1 : ir->op2;
   RegSet allow = RSET_FPR;
   Reg dest;
   Reg right = IR(rref)->r;
@@ -2127,7 +2129,7 @@ static void asm_fparith(ASMState *as, IRIns *ir, x86Op xo)
   if (lref == rref) {
     right = dest;
   } else if (ra_noreg(right)) {
-    if (asm_swapops(as, ir)) {
+    if (!reverse && asm_swapops(as, ir)) {
       IRRef tmp = lref; lref = rref; rref = tmp;
     }
     right = asm_fuseload(as, rref, rset_clear(allow, dest));

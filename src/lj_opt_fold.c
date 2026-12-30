@@ -596,7 +596,7 @@ LJFOLDF(bufput_bufstr)
 	fleft->prev == hdr &&
 	fleft->op1 == IR(hdr)->op1 &&
 	!(irt_isphi(fright->t) && IR(hdr)->prev) &&
-	(!LJ_HASBUFFER || J->chain[IR_CALLA] < hdr)) {
+	((!LJ_HASBUFFER && !LJ_OPT_STRING_CASE) || J->chain[IR_CALLA] < hdr)) {
       IRRef ref = fins->op1;
       IR(ref)->op2 = IRBUFHDR_APPEND;  /* Modify BUFHDR. */
       IR(ref)->op1 = fright->op1;
@@ -627,6 +627,17 @@ LJFOLDF(bufput_bufstr)
 LJFOLD(BUFPUT any any)
 LJFOLDF(bufput_kgc)
 {
+#if LJ_OPT_STRING_CASE
+  /* Write directly into the destination. DCE removes the standalone
+  ** conversion when no other use needs the intermediate string. */
+  if (fright->o == IR_CALLA && (J->flags & JIT_F_OPT_FWD) &&
+      !irt_isphi(fright->t)) {
+    if (fright->op2 == IRCALL_lj_str_lower_fast)
+      return lj_ir_call(J, IRCALL_lj_buf_putstr_lower, fins->op1, fright->op1);
+    if (fright->op2 == IRCALL_lj_str_upper_fast)
+      return lj_ir_call(J, IRCALL_lj_buf_putstr_upper, fins->op1, fright->op1);
+  }
+#endif
   if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && fright->o == IR_KGC) {
     GCstr *s2 = ir_kstr(fright);
     if (s2->len == 0) {  /* Empty string? */
@@ -2576,6 +2587,14 @@ retry:
     if (fins->op2 < REF_TRUE)
       fright[1] = IR(fins->op2)[1];
   } else {
+#if LJ_OPT_STRING_CASE
+    /* Case conversions return interned strings. Keep CALLA for GC and
+    ** tmpbuf barriers, but reuse identical results across loop iterations.
+    ** buildvm parses LJFOLD rules even when these call IDs are disabled. */
+    if (fins->o == IR_CALLA && (fins->op2 == IRCALL_lj_str_lower_fast ||
+				fins->op2 == IRCALL_lj_str_upper_fast))
+      return lj_opt_cse(J);
+#endif
     key += (fins->op2 & 0x3ffu);  /* Literal mask. Must include IRCONV_*MASK. */
   }
 
