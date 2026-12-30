@@ -1796,10 +1796,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  movsd qword [BASE-8], xmm0
   |.endif
   |  mov TAB:RB, [BASE]
-#if LUA_COMPAT_TABLE_ITERATION
-  |  test RD, RD
-  |  jz >2				// Explicit control -1 advances to hash key 0.
-#endif
   |  cmp RD, TAB:RB->asize;  jae >2	// Not in array part?
   |  shl RD, 3
   |  add RD, TAB:RB->array
@@ -4600,10 +4596,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tgetv		// Generic numeric key? Use fallback.
     |.endif
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tgetv
-#endif
     |  cmp RC, TAB:RB->asize	// Takes care of unordered, too.
     |  jae ->vmeta_tgetv		// Not in array part? Use fallback.
     |  shl RC, 3
@@ -4695,10 +4687,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
     |  checktab RB, ->vmeta_tgetb
     |  mov TAB:RB, [BASE+RB*8]
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tgetb
-#endif
     |  cmp RC, TAB:RB->asize
     |  jae ->vmeta_tgetb
     |  shl RC, 3
@@ -4737,10 +4725,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.else
     |  cvttsd2si RC, qword [BASE+RC*8]
     |.endif
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tgetr
-#endif
     |  cmp RC, TAB:RB->asize
     |  jae ->vmeta_tgetr		// Not in array part? Use fallback.
     |  shl RC, 3
@@ -4778,10 +4762,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ucomisd xmm0, xmm1
     |  jne ->vmeta_tsetv		// Generic numeric key? Use fallback.
     |.endif
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tsetv
-#endif
     |  cmp RC, TAB:RB->asize		// Takes care of unordered, too.
     |  jae ->vmeta_tsetv
     |  shl RC, 3
@@ -4914,10 +4894,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_ABC	// RA = src, RB = table, RC = byte literal
     |  checktab RB, ->vmeta_tsetb
     |  mov TAB:RB, [BASE+RB*8]
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tsetb
-#endif
     |  cmp RC, TAB:RB->asize
     |  jae ->vmeta_tsetb
     |  shl RC, 3
@@ -4964,10 +4940,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
     |  jnz >7
     |2:
-#if LUA_COMPAT_TABLE_ITERATION
-    |  test RC, RC
-    |  jz ->vmeta_tsetr
-#endif
     |  cmp RC, TAB:RB->asize
     |  jae ->vmeta_tsetr
     |  shl RC, 3

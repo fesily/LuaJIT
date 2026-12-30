@@ -902,16 +902,16 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_DS_PARSER_TABLE_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif
 
-/* One-based array access needs matching VM and JIT backends. */
+/* One-based array access and exact TSETM growth require vm_x64.dasc. */
 #ifndef LUA_COMPAT_TABLE_ITERATION
-#if LJ_TARGET_X64
+#if LJ_TARGET_X64 && LJ_GC64
 #define LUA_COMPAT_TABLE_ITERATION LUAJIT_ENABLE_LUA51COMPAT
 #else
 #define LUA_COMPAT_TABLE_ITERATION 0
 #endif
 #endif
-#if LUA_COMPAT_TABLE_ITERATION && !LJ_TARGET_X64
-#error "LUA_COMPAT_TABLE_ITERATION requires the x64 backend"
+#if LUA_COMPAT_TABLE_ITERATION && !(LJ_TARGET_X64 && LJ_GC64)
+#error "LUA_COMPAT_TABLE_ITERATION requires x64 GC64"
 #endif
 
 /* GC timing can affect reinsert order. Keep this opt-in. */

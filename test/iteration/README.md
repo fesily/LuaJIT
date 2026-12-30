@@ -1,9 +1,12 @@
 # Lua 5.1 table iteration
 
-On x64, LUA_COMPAT_TABLE_ITERATION follows LUAJIT_ENABLE_LUA51COMPAT
-(default on). Disable it with CMake -DLUA_COMPAT_TABLE_ITERATION=OFF or
+On x64 GC64, LUA_COMPAT_TABLE_ITERATION follows LUAJIT_ENABLE_LUA51COMPAT
+(default on). Other targets leave it disabled. Explicitly defining the
+macro to 1 requires x64 GC64. Disable it with CMake
+-DLUA_COMPAT_TABLE_ITERATION=OFF or
 Make XCFLAGS=-DLUA_COMPAT_TABLE_ITERATION=0 to use the previous DS paths.
-The order checks assume the DS Lua 5.1 string hash is enabled.
+CTest registers the order checks when the build enables iteration
+compatibility, the DS Lua 5.1 string hash and the JIT.
 
 LUA_COMPAT_DEADKEY defaults to 0. Use -DLUA_COMPAT_DEADKEY=ON in CMake
 or XCFLAGS=-DLUA_COMPAT_DEADKEY=1 with Make. Rebuild the host tools and
@@ -15,8 +18,9 @@ can still produce different orders. Pointer keys, arbitrary dynamic
 constructors and serialized templates are not guaranteed to iterate
 identically across VMs.
 
-CTest runs regression.lua, constructors.lua and deadkey.lua with JIT off and on for both
-collectors. For manual testing from src, run the following for each JIT
+CTest runs constructors.lua and deadkey.lua with JIT off and on for both
+collectors. It also runs regression.lua when jit.util is available.
+For manual testing from src, run the following for each JIT
 mode, passing on to deadkey.lua for the opt-in build.
 
     ./luajit -jon ../test/iteration/regression.lua
@@ -46,10 +50,12 @@ after a dense constant prefix, it can probe the freshly duplicated
 table. In the first unfinished batch, a simple local followed by
 locals and constants allows delayed list stores around the first keyed
 write. Keeping one early local store gives the recorder a snapshot
-boundary. Calls, control flow and later keyed writes use a conservative
-save/restore path. Near the frame limit a temporary membership table
-avoids reserving a register per pending slot. When no spare register
-remains, the compiler compares the key directly with each pending index.
+boundary. For other writes the parser can save and restore pending
+values. When registers are scarce or several writes affect a long batch,
+it probes a temporary table of pending indices. Repeated probes share
+one template per range to limit bytecode growth. Using a table lookup
+keeps cdata keys distinct from numeric indices. A full frame can use
+slot 250 for this lookup while the expression limit stays at 249 slots.
 
 TNEW can preallocate up to 2048 positive array indices. Larger fixed
 lists use TDUP even when the first field is dynamic. This preserves
@@ -57,7 +63,8 @@ Lua 5.1's rounded capacity and avoids an early rehash that can change
 the order of subsequent iteration.
 
 A final open call contributes no fixed fields to either kind of table.
-Array growth preserves the logical singleton hash. When TSETM grows
+Array growth and table.clear preserve the logical singleton hash.
+When TSETM grows
 a fresh list initialized by straight-line array stores, the trace can
 allocate its final size directly. Other resizes fall back to the VM to
 preserve the array boundary and reinsertion order. This can prevent

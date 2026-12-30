@@ -447,11 +447,12 @@ static void jmp_patch(FuncState *fs, BCPos list, BCPos target)
 static void bcreg_bump(FuncState *fs, BCReg n)
 {
   BCReg sz = fs->freereg + n;
-  if (sz > fs->framesize) {
-    if (sz >= LJ_MAX_SLOTS)
-      err_syntax(fs->ls, LJ_ERR_XSLOTS);
+  /* A constructor probe can already have raised the frame high-water
+  ** mark to LJ_MAX_SLOTS. Keep the ordinary register limit independent. */
+  if (sz >= LJ_MAX_SLOTS)
+    err_syntax(fs->ls, LJ_ERR_XSLOTS);
+  if (sz > fs->framesize)
     fs->framesize = (uint8_t)sz;
-  }
 }
 
 /* Reserve registers. */
@@ -2091,35 +2092,26 @@ static void ctor_template(FuncState *fs, BCPos pc, BCReg reg, GCtab *log,
   lj_gc_check(L);
 }
 
-/* A pure, incomplete TDUP list has exactly the pending keys. Probe the
-** copy, not the template. False is a present value. Evaluate the RHS
-** first so a shadowed store still has its usual side effects. */
-/* No-extra-register fallback when the frame is at LJ_MAX_SLOTS: skip the
-** dynamic keyed store if the key equals any pending list index in [first, end). */
-static void ctor_skip_range(FuncState *fs, ExpDesc *tab, ExpDesc *val,
-                            uint32_t first, uint32_t end)
-{
-  BCPos skip = NO_JMP;
-  uint32_t i;
-  for (i = first; i < end; i++) {
-    ExpDesc k;
-    expr_init(&k, VKNUM, 0);
-    setintV(&k.u.nval, (int)i);
-    bcemit_AD(fs, BC_ISEQN, tab->u.s.aux, const_num(fs, &k));
-    jmp_append(fs, &skip, bcemit_jmp(fs));
-  }
-  bcemit_store(fs, tab, val);
-  jmp_tohere(fs, skip);
-}
-
-static void ctor_probe(FuncState *fs, ExpDesc *tab, ExpDesc *val, BCReg probe)
+/* Probe the fresh list or a set of pending indices. A table lookup uses
+** key identity even for cdata whose __eq compares equal to a number. */
+static void ctor_probe(FuncState *fs, ExpDesc *tab, ExpDesc *val,
+                       BCReg probe, int mixed)
 {
   BCReg tmp = fs->freereg;
-  BCPos skip;
-  bcreg_bump(fs, 1);
+  BCPos skip = NO_JMP;
+  /* The last slot is reserved for this transient lookup in a full frame.
+  ** Include it in the VM stack check, but never allocate it to expressions. */
+  lj_assertFS(tmp < LJ_MAX_SLOTS, "no constructor scratch slot");
+  if (tmp >= fs->framesize) fs->framesize = (uint8_t)(tmp+1);
   bcemit_ABC(fs, BC_TGETV, tmp, probe, tab->u.s.aux);
+  /* The early local in ctor_delay may be cdata. Test truthiness first
+  ** to avoid calling __eq against nil. False still counts as present. */
+  if (LJ_HASFFI && mixed) {
+    bcemit_AD(fs, BC_IST, 0, tmp);
+    skip = bcemit_jmp(fs);
+  }
   bcemit_AD(fs, BC_ISNEP, tmp, VKNIL);
-  skip = bcemit_jmp(fs);
+  jmp_append(fs, &skip, bcemit_jmp(fs));
   bcemit_store(fs, tab, val);
   jmp_tohere(fs, skip);
 }
@@ -2133,8 +2125,7 @@ static int ctor_delay(FuncState *fs, ExpDesc *tab, ExpDesc *val,
   BCInsLine tail[2*CTOR_FLUSH];
   BCPos i, n = field-start;
   if (!n || n > 2*CTOR_FLUSH || fs->lasttarget > start ||
-      fs->jpc != NO_JMP || fs->pc > field+1 ||
-      (hastemplate && fs->freereg + 1 >= LJ_MAX_SLOTS)) return 0;
+      fs->jpc != NO_JMP || fs->pc > field+1) return 0;
   for (i = start; i < fs->pc; i++) {
     BCIns ins = fs->bcbase[i].ins;
     switch (bc_op(ins)) {
@@ -2154,7 +2145,7 @@ static int ctor_delay(FuncState *fs, ExpDesc *tab, ExpDesc *val,
   if (fs->pc > field) fs->bcbase[start+1] = fs->bcbase[field];
   fs->pc -= n-1;
   if (hastemplate)
-    ctor_probe(fs, tab, val, tab->u.s.info);
+    ctor_probe(fs, tab, val, tab->u.s.info, 1);
   else
     bcemit_store(fs, tab, val);
   for (i = 0; i < n; i++) {
@@ -2164,28 +2155,39 @@ static int ctor_delay(FuncState *fs, ExpDesc *tab, ExpDesc *val,
   return 1;
 }
 
+/* A batch ends at the next multiple of CTOR_FLUSH, so end uniquely
+** identifies the current range. Share its template across keyed writes. */
+typedef struct CtorKeys {
+  uint32_t end;
+  BCReg kidx;
+} CtorKeys;
+
 /* Preserve the already evaluated list across an arbitrary keyed write. */
 static void ctor_protect(FuncState *fs, ExpDesc *tab, ExpDesc *val,
-                         uint32_t first, uint32_t end)
+                         uint32_t first, uint32_t end, CtorKeys *keys)
 {
   BCReg base = fs->freereg, idx = base+(end-first);
   uint32_t i, pass;
-  if (idx + (end-1 > BCMAX_C) >= LJ_MAX_SLOTS) {
-    if (base + 1 >= LJ_MAX_SLOTS) {
-      ctor_skip_range(fs, tab, val, first, end);
-      return;
-    }
-    /* A membership table needs just one free slot near the frame limit. */
-    lua_State *L = fs->L;
-    GCtab *keys = first == 1 ? lj_tab_new(L, end, 0) :
+  /* Keep short runs allocation-free. Repeated save/restore of a long
+  ** batch can overflow a surrounding jump. A probe costs four extra
+  ** instructions regardless of the number of pending list fields. */
+  if (idx + (end-1 > BCMAX_C) >= LJ_MAX_SLOTS ||
+      (keys->end == end && end-first > 2)) {
+    if (keys->end != end || keys->kidx == ~0u) {
+      lua_State *L = fs->L;
+      GCtab *set = first == 1 ? lj_tab_new(L, end, 0) :
                                lj_tab_new(L, 0, hsize2hbits(end-first));
-    BCReg k = const_gc(fs, obj2gco(keys), LJ_TTAB);
-    for (i = first; i < end; i++)
-      setboolV(lj_tab_setint(L, keys, (int32_t)i), 1);
-    bcemit_AD(fs, BC_TDUP, base, k);
-    ctor_probe(fs, tab, val, base);
+      keys->end = end;
+      keys->kidx = const_gc(fs, obj2gco(set), LJ_TTAB);
+      for (i = first; i < end; i++)
+        setboolV(lj_tab_setint(L, set, (int32_t)i), 1);
+    }
+    bcemit_AD(fs, BC_TDUP, base, keys->kidx);
+    ctor_probe(fs, tab, val, base, 0);
     return;
   }
+  keys->end = end;
+  keys->kidx = ~0u;
   bcreg_bump(fs, idx-base + (end-1 > BCMAX_C));
   for (pass = 0; pass < 2; pass++) {
     if (pass) bcemit_store(fs, tab, val);
@@ -2212,6 +2214,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
   BCLine line = ls->linenumber;
 #if LUA_COMPAT_TABLE_ITERATION
   GCtab *log = NULL;
+  CtorKeys keys = { 0, ~0u };
   uint32_t count = 0;
   int prefix = 1;
 #else
@@ -2317,11 +2320,11 @@ static void expr_table(LexState *ls, ExpDesc *e)
         uint32_t first = narr - (narr-1)%CTOR_FLUSH;
         if (!expr_isk(&key)) {
           expr_toanyreg(fs, &val);
-          if (dense && narr > 2 && fs->freereg + 1 < LJ_MAX_SLOTS)
-            ctor_probe(fs, e, &val, freg-1);
+          if (dense && narr > 2)
+            ctor_probe(fs, e, &val, freg-1, 0);
           else if (nhash != 1 || narr > CTOR_FLUSH ||
                    !ctor_delay(fs, e, &val, pc+1, field, log != NULL))
-            ctor_protect(fs, e, &val, first, narr);
+            ctor_protect(fs, e, &val, first, narr, &keys);
           goto field_done;
         } else if (expr_isnumk(&key)) {
           lua_Number n = expr_numberV(&key);

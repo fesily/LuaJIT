@@ -185,18 +185,37 @@ do
   end
 end
 
--- Three locals, 245 return values and the table use all 249 available
--- slots. Exercise both mixed and dense prefixes without exceeding 200 locals.
+-- Leave all 249 expression slots live. The probe alone may use slot 250.
+local hasffi, ffi = pcall(require, "ffi")
 local function wide(fields, expected)
-  local f = assert(loadstring("local k,x,y=...; return "..string.rep("nil,",245)..
-    "{"..fields..",[k]=y}"))
-  assert(util.funcinfo(f).stackslots == 249)
-  local function get(k) return select(246, f(k,7,99)) end
-  assert(get(1)[1] == 10 and get(2)[2] == expected)
-  assert(get(3)[3] == 99 and get("1")["1"] == 99)
+  local src = "local k,x,y=...; return "..string.rep("nil,",245)..
+    "{"..fields..",[k]=y}"
+  local f = assert(loadstring(src))
+  assert(util.funcinfo(f).stackslots == 250)
+  assert(not loadstring(src..",1"))  -- Still no room for another expression.
+  for _,fn in ipairs{f,assert(loadstring(string.dump(f,true)))} do
+    local function get(k) return select(246, fn(k,7,99)) end
+    assert(get(1)[1] == 10 and get(2)[2] == expected)
+    assert(get(3)[3] == 99 and get("1")["1"] == 99)
+    if hasffi then
+      local k = ffi.new("int64_t",1)
+      local t = get(k)
+      assert(t[1] == 10 and t[k] == 99)
+    end
+  end
 end
 wide("10,x", 7)
 wide("10,20", 20)
+wide("10,x,[k]=y", 7)
+
+if hasffi then
+  local ct = ffi.metatype("struct { int x; }", {
+    __eq = function() error("constructor invoked cdata equality") end
+  })
+  local function mixed(k,x) return {false,x,[k]=99} end
+  local x = ct()
+  assert(rawequal(mixed(2,x)[2],x) and mixed(1,x)[1]==false)
+end
 
 -- The implicit arg table also starts with one hash entry for arg.n.
 local function implicit(...) return arg end
@@ -209,6 +228,17 @@ end
 -- Inserting index 1 into a singleton hash must rehash on and off trace.
 do
   local tnew = require("table.new")
+  local clear = require("table.clear")
+  for _,size in ipairs{1,2} do
+    local t = tnew(0,size)
+    clear(t)
+    t.b = 1
+    if size == 2 then t.j = 2 end  -- Exhaust a real two-node hash.
+    clear(t)
+    t.a = 1
+    t[1] = 2
+    assert(keys(t) == (size == 1 and "1,a" or "a,1"))
+  end
   local function fill()
     local out = {}
     for i=1,200 do

@@ -275,13 +275,27 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
   return t;
 }
 
+#if LUA_COMPAT_TABLE_ITERATION
+/* A full two-node hash can also have an exhausted cursor, but only a
+** logical singleton can have both an exhausted cursor and a free key. */
+static LJ_AINLINE int tab_issingleton(GCtab *t)
+{
+  Node *base = noderef(t->node);
+  return t->hmask == 1 && getfreetop(t, base) == base &&
+         (tab_free_key(&base[0].key) || tab_free_key(&base[1].key));
+}
+#endif
+
 /* Clear a table. */
 void LJ_FASTCALL lj_tab_clear(GCtab *t)
 {
   clearapart(t);
   if (t->hmask > 0) {
     Node *node = noderef(t->node);
-    setfreetop(t, node, &node[t->hmask+1]);
+#if LUA_COMPAT_TABLE_ITERATION
+    if (!tab_issingleton(t))
+#endif
+      setfreetop(t, node, &node[t->hmask+1]);
     clearhpart(t);
   }
 }
@@ -538,11 +552,7 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
 void lj_tab_reasize(lua_State *L, GCtab *t, uint32_t nasize)
 {
 #if LUA_COMPAT_TABLE_ITERATION
-  /* Array-only growth rebuilds the hash with a fresh free cursor. Only
-  ** a logical singleton has an exhausted cursor AND an unused node. */
-  Node *base = noderef(t->node);
-  int single = t->hmask == 1 && getfreetop(t, base) == base &&
-               (tab_free_key(&base[0].key) || tab_free_key(&base[1].key));
+  int single = tab_issingleton(t);
 #endif
   lj_tab_resize(L, t, nasize+1, t->hmask > 0 ? lj_fls(t->hmask)+1 : 0);
 #if LUA_COMPAT_TABLE_ITERATION

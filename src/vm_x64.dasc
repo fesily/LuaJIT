@@ -4386,7 +4386,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov RDd, MULTRES
     |  sub RDd, 1
     |  jz >4				// Nothing to copy?
-  #if LJ_UNPACK_PATCH
+  #if LJ_UNPACK_PATCH || LUA_COMPAT_TABLE_ITERATION
     |  add RDd, TMPRd
     |  // RD = last Lua index written by TSETM. LuaJIT array sizes are
     |  // non-inclusive and lj_tab_reasize() itself adds +1, so compare

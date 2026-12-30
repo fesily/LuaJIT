@@ -45,7 +45,7 @@ option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." 
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
-option(LUA_COMPAT_TABLE_ITERATION "Enable Lua 5.1 table iteration on x64." ON)
+option(LUA_COMPAT_TABLE_ITERATION "Enable Lua 5.1 table iteration on x64 GC64." ON)
 option(LUA_COMPAT_DEADKEY "Mark deleted collectible keys during GC." OFF)
 if(NOT LUA_COMPAT_TABLE_ITERATION)
   add_definitions(-DLUA_COMPAT_TABLE_ITERATION=0)
@@ -366,6 +366,24 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_OPT_STRING_PATTERNS_ON)
+# The iteration fingerprints depend on both the table layout and string IDs.
+# Probe lj_arch.h to honor compatibility defaults and parent project overrides.
+unset(LJ_ITERATION_TESTS_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !(LUA_COMPAT_TABLE_ITERATION && LJ_DS_STR_HASH_PATCH)
+#error "iteration fingerprints unavailable"
+#endif
+int main(void) { return 0; }
+]=] LJ_ITERATION_TESTS_ON)
+unset(LUA_COMPAT_DEADKEY_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LUA_COMPAT_DEADKEY
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LUA_COMPAT_DEADKEY_ON)
 # jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; the IR test needs it.
 unset(LJ_HAS_JITUTIL CACHE)
 check_c_source_compiles([=[
@@ -1413,7 +1431,7 @@ MACRO(LUA_ADD_EXECUTABLE luajit_target)
   add_executable(${luajit_target} ${target_srcs})
 ENDMACRO(LUA_ADD_EXECUTABLE luajit_target)
 
-if(LUA_COMPAT_TABLE_ITERATION AND LJ_TARGET_X64 AND NOT LUAJIT_DISABLE_JIT)
+if(LJ_ITERATION_TESTS_ON AND LJ_HASJIT_1)
   foreach(_variant default arenagc)
     set(_vm luajit)
     if(_variant STREQUAL "arenagc")
@@ -1429,7 +1447,7 @@ if(LUA_COMPAT_TABLE_ITERATION AND LJ_TARGET_X64 AND NOT LUAJIT_DISABLE_JIT)
         COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/constructors.lua)
       add_test(NAME deadkey_${_variant}_${_mode}
         COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/deadkey.lua
-          $<IF:$<BOOL:${LUA_COMPAT_DEADKEY}>,on,off>)
+          $<IF:$<BOOL:${LUA_COMPAT_DEADKEY_ON}>,on,off>)
     endforeach()
   endforeach()
 endif()

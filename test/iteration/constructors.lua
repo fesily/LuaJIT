@@ -42,6 +42,35 @@ assert(dense(false,1)[false]==1 and dense(1.5,2)[1.5]==2)
 local key=setmetatable({}, {__eq=function() error("unexpected equality") end})
 assert(dense(key,3)[key]==3)
 
+-- Repeated keyed writes must not expand a short conditional past the
+-- bytecode jump limit. Use distinct keys, including ones in the pending list.
+do
+  local fields = {}
+  for i=1,332 do fields[i]="[k+"..i.."]=x" end
+  local src="local b,k,x=...; if b then return {"..string.rep("7,",49)..
+            table.concat(fields,",").."} end"
+  local make=assert(loadstring(src))
+  assert(make(false,0,42)==nil)
+  for _,k in ipairs{0,50} do
+    local t=make(true,k,42)
+    for i=1,49 do assert(t[i]==7) end
+    for i=math.max(50,k+1),k+332 do assert(t[i]==42) end
+  end
+end
+
+-- Rebuild the pending-key set when the list grows or a batch is flushed.
+do
+  local src="local k,x=...; return {"..string.rep("x,",49)..
+    "[k]=1,[k]=2,[k]=3,x,nil,x,x,[k]=4,[k]=5,[k]=6,x,[k]=7,[k]=8}"
+  local make=assert(loadstring(src))
+  for k=49,55 do
+    local t=make(k,12)
+    assert(t[49]==(k==49 and 8 or 12) and t[50]==(k==50 and 8 or 12))
+    if k==55 then assert(t[k]==8) end
+    assert(t[51]==nil and t[52]==12 and t[53]==12 and t[54]==12)
+  end
+end
+
 -- Only entries in the unfinished SETLIST batch take precedence.
 for _,n in ipairs{1,2,48,49,50,51,99,100,101,249,250,255,256,257,300,301} do
   for _,kind in ipairs{"constant","dynamic","mixed"} do
