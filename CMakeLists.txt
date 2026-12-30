@@ -505,6 +505,14 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_STDLIB51_ON)
+unset(LJ_DS_DEBUG_GETINFO_PATCH_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LJ_DS_DEBUG_GETINFO_PATCH
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LJ_DS_DEBUG_GETINFO_PATCH_ON)
 set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
@@ -1273,6 +1281,21 @@ if(LUA_COMPAT_OPEN_MATH_ON)
   set_tests_properties(luajit_compat51_open_math PROPERTIES
     LABELS luajit_compat51)
 endif()
+
+# Partial lua_getinfo() queries must preserve all fields that were not requested.
+add_executable(compat51-getinfo-preserve test/compat51/getinfo_preserve.c)
+target_include_directories(compat51-getinfo-preserve PRIVATE "${LUAJIT_DIR}/src")
+target_link_libraries(compat51-getinfo-preserve PRIVATE luajit-5.1)
+if(LJ_DS_DEBUG_GETINFO_PATCH_ON)
+  target_compile_definitions(compat51-getinfo-preserve PRIVATE TEST_GETINFO_GAME)
+endif()
+if(LUAJIT_ENABLE_FSANITIZE AND NOT MSVC)
+  target_compile_options(compat51-getinfo-preserve PRIVATE -fsanitize=address)
+  target_link_options(compat51-getinfo-preserve PRIVATE -fsanitize=address)
+endif()
+add_test(NAME luajit_compat51_getinfo_preserve COMMAND compat51-getinfo-preserve)
+set_tests_properties(luajit_compat51_getinfo_preserve PROPERTIES
+  LABELS luajit_compat51 TIMEOUT 30)
 
 if(LUA_COMPAT_MINMAX_ON AND NOT LUAJIT_DISABLE_JIT)
   add_test(NAME luajit_compat51_minmax_joff
