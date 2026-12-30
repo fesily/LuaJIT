@@ -1052,6 +1052,15 @@ function(add_luajit_variant)
     endif()
   endif()
 
+  if(LJ_HASJIT_1 AND LJ_HASFFI_1 AND NOT LUAJIT_DISABLE_FFI AND
+     TARGET_LJARCH MATCHES "^(x86|x64)$")
+    set(xload_test "${LUAJIT_DIR}/test/test_jit_xload_barrier.lua")
+    add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier
+      COMMAND ${LJVAR_EXE_TARGET} -jon "${xload_test}")
+    add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${xload_test}")
+  endif()
+
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
   add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns
     COMMAND ${LJVAR_EXE_TARGET} "${pattern_test}")
