@@ -680,6 +680,7 @@ LUA_API int lua_getinfo_game(lua_State *L, const char *what, lua_Debug *ar)
   lj_Debug iar;
   memset(&iar, 0, sizeof(iar));
   memcpy(&iar, ar, sizeof(lua_Debug));
+  iar.source = NULL;
   int res = lj_debug_getinfo(L, what, &iar, 0);
   if (res && iar.source != NULL && iar.source[0] == '@')
       iar.source++;  /* the api skips the @ path */

@@ -1,6 +1,8 @@
 /* cc -Isrc test/compat51/getinfo_preserve.c src/libluajit.a -lm -ldl -o getinfo_preserve
 ** Add -DTEST_GETINFO_GAME to also check lua_getinfo_game().
-** lua_getinfo() only overwrites the fields selected by 'what' (Lua 5.1). */
+** lua_getinfo() only overwrites the fields selected by 'what' (Lua 5.1).
+** lua_getinfo_game() also sets source to NULL unless 'S' is requested. */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +36,7 @@ static void init(lua_Debug *ar)
   ar->name = "previous name";
   ar->namewhat = "previous namewhat";
   ar->what = "previous what";
-  ar->source = "previous source";
+  ar->source = game ? "@sentinel" : "previous source";
   ar->currentline = 1234;
   ar->nups = 1235;
   ar->linedefined = 1236;
@@ -55,7 +57,14 @@ static void preserved(const lua_Debug *ar, const lua_Debug *before,
   }
   if (!strchr(opts, 'S')) {
     SAME(what);
-    SAME(source);
+    if (game) {
+      if (ar->source != NULL) {
+        fprintf(stderr, "%s(\"%s\") did not clear source\n", api, what);
+        exit(1);
+      }
+    } else {
+      SAME(source);
+    }
     SAME(linedefined);
     SAME(lastlinedefined);
     if (memcmp(ar->short_src, before->short_src, sizeof(ar->short_src)) != 0) {
@@ -93,7 +102,7 @@ static void check_partial(lua_State *L, GetInfo getinfo, const lua_Debug *frame)
     res = getinfo(L, what, &ar);
     CHECK(res == (strchr(what, 'z') ? 0 : 1));
     preserved(&ar, &before, what);
-    if (strcmp(what, "S") == 0) {
+    if (strchr(what, 'S')) {
       check_source(&ar);
     } else if (strcmp(what, "l") == 0) {
       CHECK(ar.currentline == 3);
@@ -113,24 +122,29 @@ static void check_partial(lua_State *L, GetInfo getinfo, const lua_Debug *frame)
   CHECK(getinfo(L, "S", &ar));
   check_source(&ar);
   CHECK(getinfo(L, "l", &ar));
-  check_source(&ar);
+  if (game) CHECK(ar.source == NULL);
+  else check_source(&ar);
   CHECK(ar.currentline == 3);
-  CHECK(getinfo(L, "u", &ar));
+  ar.source = "sentinel";
+  CHECK(getinfo(L, "S", &ar));
   check_source(&ar);
+  if (game) ar.source = "@sentinel";
+  CHECK(getinfo(L, "u", &ar));
+  if (game) CHECK(ar.source == NULL);
+  else check_source(&ar);
   CHECK(ar.currentline == 3 && ar.nups == 1);
   CHECK(ar.i_ci == frame->i_ci && ar.event == LUA_HOOKLINE);
 
   if (game) {
-    /* A NULL source is allowed when no source information is requested. */
+    /* The game API must not read the caller's source unless 'S' is requested. */
     init(&ar);
     ar.i_ci = frame->i_ci;
     ar.source = NULL;
     CHECK(getinfo(L, "l", &ar));
     CHECK(ar.source == NULL && ar.currentline == 3);
-    /* The game API also strips a leading '@' from a retained source. */
-    ar.source = "@previous.lua";
+    ar.source = (const char *)(uintptr_t)1;  /* Unreadable poison pointer. */
     CHECK(getinfo(L, "l", &ar));
-    CHECK(ar.source != NULL && strcmp(ar.source, "previous.lua") == 0);
+    CHECK(ar.source == NULL && ar.currentline == 3);
   }
 }
 
@@ -187,6 +201,13 @@ static void hook(lua_State *L, lua_Debug *ar)
     CHECK(ar->currentline == before.currentline);
     CHECK(ar->i_ci == before.i_ci);
     check_source(ar);
+    ar->source = "@sentinel";
+    CHECK(getinfo(L, "l", ar));
+    if (game) CHECK(ar->source == NULL);
+    else CHECK(ar->source != NULL && strcmp(ar->source, "@sentinel") == 0);
+    CHECK(ar->event == before.event);
+    CHECK(ar->currentline == before.currentline);
+    CHECK(ar->i_ci == before.i_ci);
     hook_calls++;
   }
 }
