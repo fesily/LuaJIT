@@ -317,7 +317,9 @@ static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
     int prefix = 0, ch = (sf & STRFMT_F_UPPER) ? 0x202020 : 0;
     if (((t.u32.hi & 0x000fffff) | t.u32.lo) != 0) {
       ch ^= ('n' << 16) | ('a' << 8) | 'n';
-      if ((sf & STRFMT_F_SPACE)) prefix = ' ';
+      if ((t.u32.hi & 0x80000000)) prefix = '-';
+      else if ((sf & STRFMT_F_PLUS)) prefix = '+';
+      else if ((sf & STRFMT_F_SPACE)) prefix = ' ';
     } else {
       ch ^= ('i' << 16) | ('n' << 8) | 'f';
       if ((t.u32.hi & 0x80000000)) prefix = '-';

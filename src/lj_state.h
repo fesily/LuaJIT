@@ -15,6 +15,9 @@
 #define restorestack(L, n)	((TValue *)(mref(L->stack, char) + (n)))
 
 LJ_FUNC void lj_state_relimitstack(lua_State *L);
+#if LUA_COMPAT_FRAMELIMIT
+LJ_FUNCA void lj_ds_frame_slow(lua_State *L);
+#endif
 LJ_FUNC void lj_state_shrinkstack(lua_State *L, MSize used);
 LJ_FUNCA void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need);
 LJ_FUNC void LJ_FASTCALL lj_state_growstack1(lua_State *L);

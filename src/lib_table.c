@@ -377,6 +377,11 @@ static int table_setn(lua_State *L)
 LUALIB_API int luaopen_table(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_TABLIBNAME, table);
+#if LJ_DS && LUAJIT_ENABLE_LUA51COMPAT
+  /* Lua 5.1 has no table.move. */
+  lua_pushnil(L);
+  lua_setfield(L, -2, "move");
+#endif
 #if LUA_COMPAT_SETN
   lua_pushcfunction(L, table_setn);
   lua_setfield(L, -2, "setn");

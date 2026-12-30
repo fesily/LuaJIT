@@ -1226,6 +1226,18 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #endif
 #endif
 
+/* PUC 5.1 call-frame limit parity: PUC overflows on the call frame count
+** (LUAI_MAXCALLS), not on the value stack size.  x64 compat builds keep
+** shadow frame state in the tailcalls array's leading slots. */
+#ifndef LUA_COMPAT_FRAMELIMIT
+#define LUA_COMPAT_FRAMELIMIT (LUA_COMPAT_TAILCALL_COUNT && LJ_TARGET_X64 && LJ_FR2)
+#endif
+#if LUA_COMPAT_FRAMELIMIT
+#define LUA_COMPAT_FRAMELIMIT_MAX 19995
+#undef LUAI_MAXSTACK
+#define LUAI_MAXSTACK 4500000
+#endif
+
 #ifndef LUA_COMPAT_DEBUG_TRACE_C_DISABLE_ADDRESS
 #define LUA_COMPAT_DEBUG_TRACE_C_DISABLE_ADDRESS LUAJIT_ENABLE_LUA51COMPAT
 #endif

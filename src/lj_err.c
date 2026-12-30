@@ -779,6 +779,10 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
 {
   global_State *g = G(L);
   lj_trace_abort(g);
+#if LUA_COMPAT_FRAMELIMIT
+  if (mref(L->tailcalls, int) != NULL)
+    mref(L->tailcalls, int)[-1] = -1;  /* Force a depth recount on next call. */
+#endif
   L->status = LUA_OK;
 #if LJ_UNWIND_EXT
   err_raise_ext(g, errcode);
@@ -908,6 +912,13 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_run(lua_State *L)
       lj_err_throw(L, LUA_ERRERR);
     }
     L->status = LUA_ERRERR;
+#if LUA_COMPAT_FRAMELIMIT
+    /* PUC 5.1 doubles the CallInfo capacity before raising "stack overflow",
+    ** so the error handler runs with the deep stack still live and has room
+    ** for its own frames.  Give the handler a fresh frame budget. */
+    if (mref(L->tailcalls, int) != NULL)
+      mref(L->tailcalls, int)[-1] = 0;
+#endif
     copyTV(L, top+LJ_FR2, top-1);
     copyTV(L, top-1, errfunc);
     if (LJ_FR2) setnilV(top++);

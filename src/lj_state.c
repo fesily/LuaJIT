@@ -81,25 +81,46 @@ static void resizestack(lua_State *L, MSize n)
 #if LUA_COMPAT_TAILCALL_COUNT
   /* Prepare counts without changing the live arrays. A failed stack realloc
   ** must release this temporary before raising OOM on the unchanged state. */
-  tc = lj_mem_newvec(L, realsize, int);
-  memcpy(tc, mref(L->tailcalls, int),
-	 (oldsize < realsize ? oldsize : realsize)*sizeof(int));
   {
-    MSize i;
-    for (i = oldsize; i < realsize; i++) tc[i] = 0;
+    int *oldtc = mref(L->tailcalls, int);
+    int *tcbase;
+#if LUA_COMPAT_FRAMELIMIT
+    tcbase = lj_mem_newvec(L, realsize + 3, int);
+    tc = tcbase + 3;
+    tcbase[0] = oldtc ? oldtc[-3] : -1;  /* vararg baseline */
+    tcbase[1] = oldtc ? oldtc[-2] : 8;   /* frame capacity */
+    tcbase[2] = oldtc ? oldtc[-1] : 0;   /* Lua frame depth */
+#else
+    tcbase = NULL;
+    tc = lj_mem_newvec(L, realsize, int);
+#endif
+    memcpy(tc, oldtc,
+	   (oldsize < realsize ? oldsize : realsize)*sizeof(int));
+    {
+      MSize i;
+      for (i = oldsize; i < realsize; i++) tc[i] = 0;
+    }
+    st = (TValue *)g->allocf(g->allocd, oldst,
+			   oldsize*sizeof(TValue), realsize*sizeof(TValue));
+    if (st == NULL) {
+#if LUA_COMPAT_FRAMELIMIT
+      lj_mem_freevec(g, tcbase, realsize + 3, int);
+#else
+      lj_mem_freevec(g, tc, realsize, int);
+#endif
+      lj_err_mem(L);
+    }
+    lj_assertG(checkptrGC(st),
+	       "allocated memory address %p outside required range", st);
+    g->gc.total = (g->gc.total - oldsize*sizeof(TValue)) +
+		 realsize*sizeof(TValue);
+#if LUA_COMPAT_FRAMELIMIT
+    lj_mem_freevec(g, oldtc - 3, oldsize + 3, int);
+#else
+    lj_mem_freevec(g, oldtc, oldsize, int);
+#endif
+    setmref(L->tailcalls, tc);
   }
-  st = (TValue *)g->allocf(g->allocd, oldst,
-			 oldsize*sizeof(TValue), realsize*sizeof(TValue));
-  if (st == NULL) {
-    lj_mem_freevec(g, tc, realsize, int);
-    lj_err_mem(L);
-  }
-  lj_assertG(checkptrGC(st),
-	     "allocated memory address %p outside required range", st);
-  g->gc.total = (g->gc.total - oldsize*sizeof(TValue)) +
-	       realsize*sizeof(TValue);
-  lj_mem_freevec(g, mref(L->tailcalls, int), oldsize, int);
-  setmref(L->tailcalls, tc);
 #else
   st = (TValue *)lj_mem_realloc(L, oldst,
 				(MSize)(oldsize*sizeof(TValue)),
@@ -177,7 +198,9 @@ void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need)
 	** dummy. This can happen when BC_IFUNCF is trying to grow the stack.
 	*/
 	L->top = L->base;
+#if !(LJ_DS && LUAJIT_ENABLE_LUA51COMPAT)
 	setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+#endif
       }
     }
     if (L->stacksize <= LJ_STACK_MAXEX) {
@@ -204,6 +227,73 @@ void LJ_FASTCALL lj_state_growstack1(lua_State *L)
 {
   lj_state_growstack(L, 1);
 }
+
+#if LUA_COMPAT_FRAMELIMIT
+/* Count active physical Lua frames and vararg marker frames on the stack. */
+static int lj_ds_lua_frame_count(lua_State *L, int *pvarg)
+{
+  cTValue *frame, *nextframe, *bot = tvref(L->stack) + LJ_FR2;
+  int n = 0, nvarg = 0;
+  if (L->base <= bot) return 0;
+  for (nextframe = frame = L->base-1; frame > bot; ) {
+    if (frame_gc(frame) != obj2gco(L) && frame_islua(frame))
+      n++;
+    else if (frame_gc(frame) != obj2gco(L) && frame_isvarg(frame))
+      nvarg++;
+    nextframe = frame;
+    if (frame_islua(frame)) {
+      frame = frame_prevl(frame);
+    } else {
+      frame = frame_prevd(frame);
+    }
+  }
+  UNUSED(nextframe);
+  if (pvarg) *pvarg = nvarg;
+  return n;
+}
+
+/* Slow path for the VM frame-limit check. PUC 5.1 limits the number of
+** active CallInfo records (LUAI_MAXCALLS=20000), including C frames and
+** error-handler frames, rather than the value stack slots. Recount after an
+** error unwind and raise the PUC stack overflow at the same call depth.
+** Vararg marker frames are not counted by the Lua frame counter; allow the
+** extra slot when a vararg chain is active at the ceiling. */
+LJ_FUNCA void lj_ds_frame_slow(lua_State *L)
+{
+  int *d = &mref(L->tailcalls, int)[-1];
+  int *cap = &mref(L->tailcalls, int)[-2];
+  int *bvar = &mref(L->tailcalls, int)[-3];
+  int nvarg = 0;
+  int depth = lj_ds_lua_frame_count(L, &nvarg);
+  if (depth > *cap) {
+    if (*bvar >= 0 && nvarg > *bvar && depth <= *cap + 1) {
+      *d = depth;
+      return;
+    }
+    if ((long)*cap * 2 <= 20000) {
+      long ncap = (long)*cap * 2;
+      if (ncap > LUA_COMPAT_FRAMELIMIT_MAX) ncap = LUA_COMPAT_FRAMELIMIT_MAX;
+      *cap = (int)ncap;
+      *d = depth;
+      return;
+    }
+    {
+      cTValue *frame = L->base - 1;
+      if (frame_gc(frame) != obj2gco(L) && frame_islua(frame)) {
+	cTValue *caller = frame_prevl(frame);
+	if (caller > tvref(L->stack) + LJ_FR2)
+	  L->base = (TValue *)caller + 1;
+      }
+      if (*bvar < 0 || nvarg < *bvar)
+	*bvar = nvarg;
+      *cap = LUA_COMPAT_FRAMELIMIT_MAX;
+      *d = 0;
+      lj_err_stkov(L);
+    }
+  }
+  *d = depth;
+}
+#endif
 
 static TValue *cpgrowstack(lua_State *co, lua_CFunction dummy, void *ud)
 {
@@ -232,10 +322,21 @@ static void stack_init(lua_State *L1, lua_State *L)
     setnilV(st++);
 #if LUA_COMPAT_TAILCALL_COUNT
   {
+#if LUA_COMPAT_FRAMELIMIT
+    int *tcbase = lj_mem_newvec(L, L1->stacksize + 3, int);
+    int *tc = tcbase + 3;
+    MSize i;
+    tcbase[0] = -1;  /* vararg baseline */
+    tcbase[1] = 8;   /* frame capacity */
+    tcbase[2] = 0;   /* Lua frame depth */
+    for (i = 0; i < L1->stacksize; i++)
+      tc[i] = 0;
+#else
     int *tc = lj_mem_newvec(L, L1->stacksize, int);
     MSize i;
     for (i = 0; i < L1->stacksize; i++)
       tc[i] = 0;
+#endif
     setmref(L1->tailcalls, tc);
   }
 #endif
@@ -307,8 +408,13 @@ static void close_state(lua_State *L)
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #if LUA_COMPAT_TAILCALL_COUNT
   /* stack_init() may fail after allocating only the value stack. */
-  if (mref(L->tailcalls, int) != NULL)
+  if (mref(L->tailcalls, int) != NULL) {
+#if LUA_COMPAT_FRAMELIMIT
+    lj_mem_freevec(g, mref(L->tailcalls, int) - 3, L->stacksize + 3, int);
+#else
     lj_mem_freevec(g, mref(L->tailcalls, int), L->stacksize, int);
+#endif
+  }
 #endif
 #if LJ_64
   if (mref(g->gc.lightudseg, uint32_t)) {
@@ -541,8 +647,13 @@ void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L)
 #endif
   lj_mem_freevec(g, tvref(L->stack), L->stacksize, TValue);
 #if LUA_COMPAT_TAILCALL_COUNT
-  if (mref(L->tailcalls, int) != NULL)
+  if (mref(L->tailcalls, int) != NULL) {
+#if LUA_COMPAT_FRAMELIMIT
+    lj_mem_freevec(g, mref(L->tailcalls, int) - 3, L->stacksize + 3, int);
+#else
     lj_mem_freevec(g, mref(L->tailcalls, int), L->stacksize, int);
+#endif
+  }
 #endif
   lj_mem_freegco(g, L, sizeof(lua_State));
 }

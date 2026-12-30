@@ -1237,8 +1237,8 @@ endforeach()
 
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry minmax stdlib51 str_escapes str_order51
-        str_intern_collide tailcall_debug)
+        getlocal_tail_frame load_eof_retry minmax puc51_surface stdlib51
+        str_escapes str_order51 str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
     continue() # These unrelated scripts explicitly enable the JIT engine.
@@ -1250,7 +1250,8 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
   endif()
-  if(NOT LUA_COMPAT_STDLIB51_ON AND _lj_compat51_case STREQUAL "stdlib51")
+  if(NOT LUA_COMPAT_STDLIB51_ON AND
+      _lj_compat51_case MATCHES "^(puc51_surface|stdlib51)$")
     continue() # Requires LJ_DS with LUA_COMPAT_MATH and LUA_COMPAT_SETN.
   endif()
   set(_lj_args)

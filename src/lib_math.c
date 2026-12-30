@@ -4,6 +4,7 @@
 */
 
 #include <math.h>
+#include <stdlib.h>
 
 #define lib_math_c
 #define LUA_LIB
@@ -52,6 +53,11 @@ LJLIB_ASM_(math_modf)
 LJLIB_ASM(math_log)		LJLIB_REC(math_log)
 {
   double x = lj_lib_checknum(L, 1);
+#if LUA_COMPAT_MATH
+  /* PUC 5.1 math.log has no base argument; extra arguments are ignored. */
+  setnumV(L->base-1-LJ_FR2, log(x));
+  return FFH_RES(1);
+#else
   if (L->base+1 < L->top) {
     double y = lj_lib_checknum(L, 2);
 #ifdef LUAJIT_NO_LOG2
@@ -63,6 +69,7 @@ LJLIB_ASM(math_log)		LJLIB_REC(math_log)
     return FFH_RES(1);
   }
   return FFH_RETRY;
+#endif
 }
 
 LJLIB_LUA(math_deg) /* function(x) return x * 57.29577951308232 end */
@@ -127,14 +134,63 @@ static void random_seed(PRNGState *rs, double d)
     (void)lj_prng_u64(rs);
 }
 
+#if LUA_COMPAT_MATH
+/* The DST Lua 5.1 VM exposes PCG32 output normalized by 2^32-1. */
+#define PUC_RAND_MUL	U64x(5851f42d,4c957f2d)
+#define PUC_RAND_INC	U64x(b47c7397,2972b7b7)
+static uint64_t puc_rand_state = PUC_RAND_INC * PUC_RAND_MUL + PUC_RAND_INC;
+static uint64_t puc_rand_inc = PUC_RAND_INC;
+
+static uint32_t puc_rand32(void)
+{
+  uint64_t old = puc_rand_state;
+  uint64_t x;
+  uint32_t out, rot;
+  puc_rand_state = old * PUC_RAND_MUL + puc_rand_inc;
+  x = old ^ (old >> 18);
+  out = (uint32_t)(x >> 27);
+  rot = (uint32_t)(old >> 59);
+  return (out >> rot) | (out << ((32 - rot) & 31));
+}
+
+static void puc_srand(uint32_t seed)
+{
+  puc_rand_inc = PUC_RAND_INC;
+  puc_rand_state = ((uint64_t)seed + puc_rand_inc) * PUC_RAND_MUL + puc_rand_inc;
+}
+#endif
+
 /* PRNG extract function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_random)		LJLIB_REC(.)
 {
+#if LUA_COMPAT_MATH
   int n = (int)(L->top - L->base);
+  double d = (double)puc_rand32() / 4294967295.0;
+  if (n == 0) {
+    setnumV(L->top++, d);
+    return 1;
+  } else if (n == 1) {
+    int u = lj_lib_checkint(L, 1);
+    if (!(1 <= u))
+      luaL_argerror(L, 1, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * u) + 1.0);
+    return 1;
+  } else if (n == 2) {
+    int l = lj_lib_checkint(L, 1);
+    int u = lj_lib_checkint(L, 2);
+    if (!(l <= u))
+      luaL_argerror(L, 2, "interval is empty");
+    setnumV(L->top++, lj_vm_floor(d * (u - l + 1)) + l);
+    return 1;
+  } else {
+    return luaL_error(L, "wrong number of arguments");
+  }
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   U64double u;
   double d;
+  int n = (int)(L->top - L->base);
   u.u64 = lj_prng_u64d(rs, &G(L)->mathprng);
   d = u.d - 1.0;
   if (n > 0) {
@@ -177,12 +233,17 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
   }  /* else: d is a double in range [0, 1] */
   setnumV(L->top++, d);
   return 1;
+#endif
 }
 
 /* PRNG seed function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
 LJLIB_CF(math_randomseed)
 {
+#if LUA_COMPAT_MATH
+  puc_srand((uint32_t)lj_lib_checkint(L, 1));
+  return 0;
+#else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   const lua_PRNG *hook = &G(L)->mathprng;
   if (hook->seed) {
@@ -203,6 +264,7 @@ LJLIB_CF(math_randomseed)
   else if (!lj_prng_seed_secure(rs))
     lj_err_caller(L, LJ_ERR_PRNGSD);
   return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------------ */
@@ -214,6 +276,29 @@ LUALIB_API int luaopen_math(lua_State *L)
   PRNGState *rs = (PRNGState *)lua_newuserdata(L, sizeof(PRNGState));
   lj_prng_seed_fixed(rs);
   LJ_LIB_REG(L, LUA_MATHLIBNAME, math);
+#if LUA_COMPAT_MATH
+  {
+    GCfunc *fn;
+    GCRef env;
+    int id;
+    lua_getfield(L, -1, "random");
+    fn = funcV(L->top-1);
+    id = fn->c.ffid;
+    env = fn->c.env;
+    lua_pop(L, 1);
+    fn = lj_lib_pushcc(L, lj_cf_math_random, id, 0);
+    fn->c.env = env;
+    lua_setfield(L, -2, "random");
+    lua_getfield(L, -1, "randomseed");
+    fn = funcV(L->top-1);
+    id = fn->c.ffid;
+    env = fn->c.env;
+    lua_pop(L, 1);
+    fn = lj_lib_pushcc(L, lj_cf_math_randomseed, id, 0);
+    fn->c.env = env;
+    lua_setfield(L, -2, "randomseed");
+  }
+#endif
 #if LJ_DS && LUA_COMPAT_MATH
   lua_getfield(L, -1, "fmod");
   lua_setfield(L, -2, "mod");

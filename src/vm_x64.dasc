@@ -280,6 +280,22 @@
 |  mov TMPR, L:RA->tailcalls
 |  shr ITYPE, 3
 |  mov dword [TMPR+ITYPE*4], 0
+|  // PUC 5.1 call-frame limit: count Lua frames only, in tailcalls[-1].
+|  mov RA, RB
+|  cleartp RA
+|  cmp byte LFUNC:RA->ffid, 0
+|  setz RAL
+|  movzx RAd, RAL
+|  mov ITYPEd, [TMPR-4]
+|  add ITYPEd, RAd
+|  mov [TMPR-4], ITYPEd
+|  test RAd, RAd
+|  mov RAd, 8192
+|  cmovz ITYPEd, RAd
+|  cmp ITYPEd, dword [TMPR-8]
+|  ja ->vm_frame_slow
+|  test ITYPEd, ITYPEd
+|  jle ->vm_frame_slow
 |.endif
 |  ins_callt
 |.endmacro
@@ -628,6 +644,25 @@ static void build_subroutines(BuildCtx *ctx)
   |//-----------------------------------------------------------------------
   |//-- Grow stack for calls -----------------------------------------------
   |//-----------------------------------------------------------------------
+  |
+  |->vm_frame_slow:			// Recount/limit Lua call frames (rare).
+  |  // BASE = new base, RB = LFUNC, RD = nargs+1, PC = caller return PC.
+  |  mov SAVE_PC, PC
+  |  mov RA, SAVE_L
+  |  lea ITYPE, [BASE+NARGS:RD*8-8]
+  |  mov L:RA->base, BASE
+  |  mov L:RA->top, ITYPE
+  |  mov CARG1, RA
+  |  call extern lj_ds_frame_slow	// (lua_State *L)
+  |  mov RA, SAVE_L
+  |  mov BASE, L:RA->base
+  |  mov RD, L:RA->top
+  |  sub RD, BASE
+  |  shr RDd, 3
+  |  add RDd, 1
+  |  mov LFUNC:RB, [BASE-16]
+  |  cleartp LFUNC:RB
+  |  ins_callt
   |
   |->vm_growstack_c:			// Grow stack for C function.
   |  mov CARG2d, LUA_MINSTACK
@@ -4797,6 +4832,11 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_RET: case BC_RET0: case BC_RET1:
     |  ins_AD	// RA = results, RD = nresults+1
+#if LUA_COMPAT_TAILCALL_COUNT
+    |  mov TMPR, SAVE_L
+    |  mov TMPR, L:TMPR->tailcalls
+    |  sub dword [TMPR-4], 1
+#endif
     if (op != BC_RET0) {
       |  shl RAd, 3
     }

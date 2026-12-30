@@ -658,6 +658,10 @@ static void LJ_FASTCALL recff_math_unary(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_math_log(jit_State *J, RecordFFData *rd)
 {
   TRef tr = lj_ir_tonum(J, J->base[0]);
+#if LUA_COMPAT_MATH
+  /* PUC 5.1 math.log ignores extra arguments and has no base form. */
+  J->base[0] = emitir(IRTN(IR_FPMATH), tr, IRFPM_LOG);
+#else
   if (J->base[1]) {
 #ifdef LUAJIT_NO_LOG2
     uint32_t fpm = IRFPM_LOG;
@@ -673,6 +677,7 @@ static void LJ_FASTCALL recff_math_log(jit_State *J, RecordFFData *rd)
     tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_LOG);
   }
   J->base[0] = tr;
+#endif
   UNUSED(rd);
 }
 
@@ -731,6 +736,10 @@ static void LJ_FASTCALL recff_math_minmax(jit_State *J, RecordFFData *rd)
 
 static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
 {
+#if LUA_COMPAT_MATH
+  recff_nyi(J, rd);
+  return;
+#else
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
@@ -758,8 +767,9 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
       tr = emitir(IRTN(IR_ADD), tr, one);
     }
   }
-  J->base[0] = tr;
+   J->base[0] = tr;
   UNUSED(rd);
+#endif
 }
 
 /* -- Bit library fast functions ------------------------------------------ */
@@ -1120,10 +1130,29 @@ static void recff_format(jit_State *J, RecordFFData *rd, TRef hdr, int sbufx)
   /* Specialize to the format string. */
   emitir(IRTG(IR_EQ, IRT_STR), trfmt, lj_ir_kstr(J, fmt));
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
+#if LUA_COMPAT_STRFMT
+  fs.mode = !sbufx;
+#endif
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {  /* Parse format. */
-    TRef tra = sf == STRFMT_LIT ? 0 : J->base[++arg];
+    TRef tra;
     TRef trsf = lj_ir_kint(J, (int32_t)sf);
     IRCallID id;
+    if (sf == STRFMT_ERR) {
+      recff_nyiu(J, rd);
+      return;
+    }
+    if (sf == STRFMT_LIT) {
+      tra = 0;
+    } else {
+      arg++;
+#if LUA_COMPAT_STRFMT
+      if (!sbufx && arg >= (int)J->maxslot) {
+	recff_nyiu(J, rd);
+	return;
+      }
+#endif
+      tra = J->base[arg];
+    }
     switch (STRFMT_TYPE(sf)) {
     case STRFMT_LIT:
       tr = emitir(IRTG(IR_BUFPUT, IRT_PGC), tr,

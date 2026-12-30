@@ -75,6 +75,12 @@ LUALIB_API void luaL_openlibs(lua_State *L)
     lua_setfield(L, -2, lib->name);
   }
   lua_pop(L, 1);
+#if LJ_DS && LUAJIT_ENABLE_LUA51COMPAT
+  /* PUC 5.1 keeps package.preload in a private table; it has no registry
+  ** _PRELOAD entry. The package table still owns the preload table. */
+  lua_pushnil(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, "_PRELOAD");
+#endif
 
 #if DO_LUA_INIT
   handle_luainit(L);

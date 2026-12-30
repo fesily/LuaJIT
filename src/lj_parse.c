@@ -156,6 +156,9 @@ typedef struct FuncState {
   BCLine minline, maxline;	/* Min/max line number. */
   MSize vbase;			/* Base of variable stack for this function. */
   uint8_t flags;		/* Prototype flags. */
+#if LUAJIT_ENABLE_LUA51COMPAT
+  uint8_t kzero;		/* Zero constant sign: 0=unset, 1=+0, 2=-0. */
+#endif
 #if LJ_OPT_JMPX
   uint8_t haswide;		/* Unresolved wide branches. */
 #endif
@@ -243,6 +246,15 @@ static BCReg const_num(FuncState *fs, ExpDesc *e)
   lua_State *L = fs->L;
   TValue *o;
   lj_assertFS(expr_isnumk(e), "bad usage");
+#if LUAJIT_ENABLE_LUA51COMPAT
+  if (expr_numiszero(e)) {
+    TValue kzero;
+    if (fs->kzero == 0)
+      fs->kzero = (tvisnum(&e->u.nval) && tvismzero(&e->u.nval)) ? 2 : 1;
+    setnumV(&kzero, 0.0);
+    o = lj_tab_set(L, fs->kt, &kzero);
+  } else
+#endif
   o = lj_tab_set(L, fs->kt, &e->u.nval);
   if (tvhaskslot(o))
     return tvkslot(o);
@@ -592,15 +604,28 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
   if (e->k == VKSTR) {
     ins = BCINS_AD(BC_KSTR, reg, const_str(fs, e));
   } else if (e->k == VKNUM) {
+#if LUAJIT_ENABLE_LUA51COMPAT
+    if (expr_numiszero(e) && fs->kzero == 0)
+      fs->kzero = (tvisnum(expr_numtv(e)) &&
+		   tvismzero(expr_numtv(e))) ? 2 : 1;
+#endif
 #if LJ_DUALNUM
     cTValue *tv = expr_numtv(e);
-    if (tvisint(tv) && checki16(intV(tv)))
+    if (tvisint(tv) && checki16(intV(tv))
+#if LUAJIT_ENABLE_LUA51COMPAT
+	&& !(intV(tv) == 0 && fs->kzero == 2)
+#endif
+       )
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)intV(tv));
     else
 #else
     int64_t i64;
     int32_t k;
-    if (lj_num2int_cond(expr_numberV(e), i64, k, checki16((int32_t)i64)))
+    if (lj_num2int_cond(expr_numberV(e), i64, k, checki16((int32_t)i64)
+#if LUAJIT_ENABLE_LUA51COMPAT
+	&& !(fs->kzero == 2 && i64 == 0)
+#endif
+       ))
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)k);
     else
 #endif
@@ -859,10 +884,22 @@ static int foldarith(BinOpr opr, ExpDesc *e1, ExpDesc *e2)
   TValue o;
   lua_Number n;
   if (!expr_isnumk_nojump(e1) || !expr_isnumk_nojump(e2)) return 0;
+#if LUAJIT_ENABLE_LUA51COMPAT
+  if ((opr == OPR_DIV || opr == OPR_MOD) && expr_numberV(e2) == 0)
+    return 0;  /* PUC 5.1 does not fold division/modulo by zero. */
+#endif
   n = lj_vm_foldarith(expr_numberV(e1), expr_numberV(e2), (int)opr-OPR_ADD);
   setnumV(&o, n);
+#if LUAJIT_ENABLE_LUA51COMPAT
+  if (tvisnan(&o)) return 0;  /* PUC folds -0 but not NaN constants. */
+#else
   if (tvisnan(&o) || tvismzero(&o)) return 0;  /* Avoid NaN and -0 as consts. */
-  if (LJ_DUALNUM) {
+#endif
+  if (LJ_DUALNUM
+#if LUAJIT_ENABLE_LUA51COMPAT
+      && !tvismzero(&o)
+#endif
+     ) {
     int64_t i64;
     int32_t k;
     if (lj_num2int_check(n, i64, k)) {
@@ -1093,7 +1130,11 @@ static void bcemit_unop(FuncState *fs, BCOp op, ExpDesc *e)
 	  return;
 	} else
 #endif
-	if (expr_isnumk(e) && !expr_numiszero(e)) {  /* Avoid folding to -0. */
+	if (expr_isnumk(e)
+#if !LUAJIT_ENABLE_LUA51COMPAT
+	    && !expr_numiszero(e)  /* Avoid folding to -0. */
+#endif
+	   ) {
 	  TValue *o = expr_numtv(e);
 	  if (tvisint(o)) {
 	    int32_t k = intV(o), negk = (int32_t)(~(uint32_t)k+1u);
@@ -1582,6 +1623,11 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
   for (i = 0; i < kt->asize; i++)
     if (tvhaskslot(&array[i])) {
       TValue *tv = &((TValue *)kptr)[tvkslot(&array[i])];
+#if LUAJIT_ENABLE_LUA51COMPAT
+      if (fs->kzero == 2 && i == 0)
+	setnumV(tv, -0.0);
+      else
+#endif
       if (LJ_DUALNUM)
 	setintV(tv, (int32_t)i);
       else
@@ -1596,6 +1642,11 @@ static void fs_fixup_k(FuncState *fs, GCproto *pt, void *kptr)
       lj_assertFS(!tvisint(&n->key), "unexpected integer key");
       if (tvisnum(&n->key)) {
 	TValue *tv = &((TValue *)kptr)[kidx];
+#if LUAJIT_ENABLE_LUA51COMPAT
+	if (fs->kzero == 2 && numV(&n->key) == 0.0)
+	  setnumV(tv, -0.0);
+	else
+#endif
 	if (LJ_DUALNUM) {
 	  int64_t i64;
 	  int32_t k;
@@ -1943,6 +1994,9 @@ static void fs_init(LexState *ls, FuncState *fs)
   fs->nuv = 0;
   fs->bl = NULL;
   fs->flags = 0;
+#if LUAJIT_ENABLE_LUA51COMPAT
+  fs->kzero = 0;
+#endif
 #if LJ_OPT_JMPX
   fs->haswide = 0;
 #endif

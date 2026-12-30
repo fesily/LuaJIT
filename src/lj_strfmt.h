@@ -16,6 +16,9 @@ typedef struct FormatState {
   const uint8_t *e;	/* End of format string. */
   const char *str;	/* Returned literal string. */
   MSize len;		/* Size of literal string. */
+  uint8_t mode;		/* PUC 5.1 string.format validation mode. */
+  uint8_t err;		/* PUC format error kind. */
+  uint8_t errch;	/* PUC format invalid conversion char. */
 } FormatState;
 
 /* Format types (max. 16). */
@@ -80,6 +83,9 @@ static LJ_AINLINE void lj_strfmt_init(FormatState *fs, const char *p, MSize len)
 {
   fs->p = (const uint8_t *)p;
   fs->e = (const uint8_t *)p + len;
+  fs->mode = 0;
+  fs->err = 0;
+  fs->errch = 0;
   /* Must be NUL-terminated. May have NULs inside, too. */
   lj_assertX(*fs->e == 0, "format not NUL-terminated");
 }

@@ -391,6 +391,7 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 	if (casecmp(p[0],'i') && casecmp(p[1],'n') && casecmp(p[2],'i') &&
 	    casecmp(p[3],'t') && casecmp(p[4],'y')) p += 5;
       } else if (casecmp(p[0],'n') && casecmp(p[1],'a') && casecmp(p[2],'n')) {
+	if (!neg) tmp.u64 = U64x(7ff80000,00000000);  /* PUC/strtod +NaN */
 	p += 3;
       }
       while (lj_char_isspace(*p)) p++;

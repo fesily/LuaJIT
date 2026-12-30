@@ -601,6 +601,12 @@ LUALIB_API int luaopen_package(lua_State *L)
   lj_lib_pushcf(L, lj_cf_package_unloadlib, 1);
   lua_setfield(L, -2, "__gc");
   luaL_register(L, LUA_LOADLIBNAME, package_lib);
+#if LJ_DS && LUAJIT_ENABLE_LUA51COMPAT
+  /* DST's Lua 5.1 is built with an empty default C path and has no
+  ** package.searchpath. Keep the package surface identical to the game VM. */
+  lua_pushnil(L);
+  lua_setfield(L, -2, "searchpath");
+#endif
   lua_copy(L, -1, LUA_ENVIRONINDEX);
   lua_createtable(L, sizeof(package_loaders)/sizeof(package_loaders[0])-1, 0);
   for (i = 0; package_loaders[i] != NULL; i++) {
@@ -616,7 +622,11 @@ LUALIB_API int luaopen_package(lua_State *L)
   noenv = lua_toboolean(L, -1);
   lua_pop(L, 1);
   setpath(L, "path", LUA_PATH, LUA_PATH_DEFAULT, noenv);
+#if LJ_DS && LUAJIT_ENABLE_LUA51COMPAT
+  setpath(L, "cpath", LUA_CPATH, "", noenv);
+#else
   setpath(L, "cpath", LUA_CPATH, LUA_CPATH_DEFAULT, noenv);
+#endif
   lua_pushliteral(L, LUA_PATH_CONFIG);
   lua_setfield(L, -2, "config");
   luaL_findtable(L, LUA_REGISTRYINDEX, "_LOADED", 16);

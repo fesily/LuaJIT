@@ -40,12 +40,12 @@
 LUA_DATA_API lua_DsPucDumpFn lj_ds_puc_dump = NULL;
 #endif
 
-LJLIB_LUA(string_len) /*
-  function(s)
-    CHECK_str(s)
-    return #s
-  end
-*/
+LJLIB_CF(string_len)
+{
+  GCstr *s = lj_lib_checkstr(L, 1);
+  setintV(L->top++, (int32_t)s->len);
+  return 1;
+}
 
 LJLIB_ASM(string_byte)		LJLIB_REC(string_range 0)
 {
