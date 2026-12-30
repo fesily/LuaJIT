@@ -45,6 +45,14 @@ option(LUAJIT_ENABLE_ETW "Enable Windows ETW JIT symbols (Windows + JIT only)." 
 option(LUAJIT_CPU_SSE2 "Use SSE2 instead of x87 instructions." ON)
 option(LUAJIT_CPU_NOCMOV "Disable NOCMOV." OFF)
 option(LUAJIT_DISABLE_GC64 "Disable GC64" OFF)
+option(LUA_COMPAT_TABLE_ITERATION "Enable Lua 5.1 table iteration on x64 GC64." ON)
+option(LUA_COMPAT_DEADKEY "Mark deleted collectible keys during GC." OFF)
+if(NOT LUA_COMPAT_TABLE_ITERATION)
+  add_definitions(-DLUA_COMPAT_TABLE_ITERATION=0)
+endif()
+if(LUA_COMPAT_DEADKEY)
+  add_definitions(-DLUA_COMPAT_DEADKEY=1)
+endif()
 option(LJ_OPT_JMPX "Enable interpreter-only long jumps on x64 GC64." OFF)
 option(LJ_OPT_TABLE_SWEEP "Sweep tables on separate chains in classic GC only." OFF)
 option(LUA_COMPAT_VARARG_N "Enable legacy Lua 5.1 arg.n population." OFF)
@@ -358,6 +366,24 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_OPT_STRING_PATTERNS_ON)
+# The iteration fingerprints depend on both the table layout and string IDs.
+# Probe lj_arch.h to honor compatibility defaults and parent project overrides.
+unset(LJ_ITERATION_TESTS_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !(LUA_COMPAT_TABLE_ITERATION && LJ_DS_STR_HASH_PATCH)
+#error "iteration fingerprints unavailable"
+#endif
+int main(void) { return 0; }
+]=] LJ_ITERATION_TESTS_ON)
+unset(LUA_COMPAT_DEADKEY_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !LUA_COMPAT_DEADKEY
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LUA_COMPAT_DEADKEY_ON)
 # jit.util is compiled out by LUAJIT_DISABLE_JITUTIL; the IR test needs it.
 unset(LJ_HAS_JITUTIL CACHE)
 check_c_source_compiles([=[
@@ -919,9 +945,12 @@ function(add_luajit_variant)
   if(LUA_COMPAT_ARG51_ON)
     foreach(_case arg_replace arg_template)
       set(_script "${LUAJIT_DIR}/test/compat51/${_case}.lua")
-      add_test(NAME ${LJVAR_EXE_TARGET}_${_case}
-        COMMAND ${LJVAR_EXE_TARGET} "${_script}" "${variant_vmdef_lua}")
-      if(NOT LUAJIT_DISABLE_JIT)
+      # These scripts inspect bytecode and traces only when the JIT is on.
+      if(NOT LJ_HASJIT_1 OR LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_${_case}
+          COMMAND ${LJVAR_EXE_TARGET} "${_script}" "${variant_vmdef_lua}")
+      endif()
+      if(LJ_HASJIT_1)
         add_test(NAME ${LJVAR_EXE_TARGET}_${_case}_jit_off
           COMMAND ${LJVAR_EXE_TARGET} -joff "${_script}" "${variant_vmdef_lua}")
       endif()
@@ -1008,7 +1037,7 @@ function(add_luajit_variant)
       target_link_options(${prng_test} PRIVATE -fsanitize=address)
     endif()
     add_test(NAME ${prng_test}-interp COMMAND ${prng_test} 0)
-    if(LJ_HASJIT_1)
+    if(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
       add_test(NAME ${prng_test}-jit COMMAND ${prng_test} 1)
     endif()
   endif()
@@ -1082,10 +1111,12 @@ function(add_luajit_variant)
     if(LJ_HASJIT_1)
       add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff "${remove_test}")
-      add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
-        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_ir
+          COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_table_remove.lua" "${variant_vmdef_lua}")
+      endif()
     endif()
-  elseif(LJ_HASJIT_1)
+  elseif(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
     # With the optimization disabled the original Lua builtin has bytecode.
     add_test(NAME ${LJVAR_EXE_TARGET}_table_remove_original
       COMMAND ${LJVAR_EXE_TARGET} -e "assert(require('jit.util').funcinfo(table.remove).bytecodes)")
@@ -1399,3 +1430,24 @@ MACRO(LUA_ADD_EXECUTABLE luajit_target)
   LUAJIT_add_custom_commands(${luajit_target} ${ARGN})
   add_executable(${luajit_target} ${target_srcs})
 ENDMACRO(LUA_ADD_EXECUTABLE luajit_target)
+
+if(LJ_ITERATION_TESTS_ON AND LJ_HASJIT_1)
+  foreach(_variant default arenagc)
+    set(_vm luajit)
+    if(_variant STREQUAL "arenagc")
+      set(_vm luajit-arenagc)
+    endif()
+    foreach(_mode off on)
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME iteration_${_variant}_${_mode}
+          COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/regression.lua
+            ${CMAKE_CURRENT_BINARY_DIR}/variants/${_variant}/vmdef.lua)
+      endif()
+      add_test(NAME constructors_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/constructors.lua)
+      add_test(NAME deadkey_${_variant}_${_mode}
+        COMMAND ${_vm} -j${_mode} ${LUAJIT_DIR}/test/iteration/deadkey.lua
+          $<IF:$<BOOL:${LUA_COMPAT_DEADKEY_ON}>,on,off>)
+    endforeach()
+  endforeach()
+endif()

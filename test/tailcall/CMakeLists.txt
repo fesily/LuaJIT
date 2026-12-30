@@ -14,8 +14,13 @@ foreach(vm IN ITEMS luajit luajit-arenagc)
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${variant}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${variant}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${variant}")
+  set(scripts modes dispatch)
   set(modes interp off)
-  if(NOT LUAJIT_DISABLE_JIT)
+  if(NOT LJ_HAS_JITUTIL)
+    # Only dispatch.lua runs without jit.util, even in interpreter mode.
+    set(scripts dispatch)
+    set(modes "")
+  elseif(LJ_HASJIT_1)
     list(APPEND modes jit)
   endif()
   set(count_mode)
@@ -26,7 +31,7 @@ foreach(vm IN ITEMS luajit luajit-arenagc)
   if(NOT LUA_COMPAT_TAILCALL_CFRAME_ON)
     set(frame_mode stock)
   endif()
-  foreach(script modes dispatch)
+  foreach(script IN LISTS scripts)
     add_test(NAME ${vm}_tailcall_${script}
       COMMAND ${CMAKE_COMMAND} -E env
         "LUA_CPATH=$<TARGET_FILE_DIR:tailcallprobe-${variant}>/?${CMAKE_SHARED_MODULE_SUFFIX};;"
@@ -42,7 +47,7 @@ foreach(vm IN ITEMS luajit luajit-arenagc)
     set_tests_properties(${vm}_tailcall_${mode} PROPERTIES
       WORKING_DIRECTORY "${LUAJIT_DIR}" LABELS luajit_tailcall TIMEOUT 60)
   endforeach()
-  if(NOT LUAJIT_DISABLE_JIT)
+  if(LJ_HASJIT_1 AND LJ_HAS_JITUTIL)
     add_test(NAME ${vm}_tailcall_native
       COMMAND ${CMAKE_COMMAND} -E env
         "LUA_CPATH=$<TARGET_FILE_DIR:tailcallprobe-${variant}>/?${CMAKE_SHARED_MODULE_SUFFIX};;"
