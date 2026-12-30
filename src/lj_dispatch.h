@@ -86,6 +86,16 @@ typedef uint16_t HotCount;
 #define GG_LEN_SDISP	BC_FUNCF
 #define GG_LEN_DISP	(GG_LEN_DDISP + GG_LEN_SDISP)
 
+#if LJ_OPT_TABLE_SWEEP
+/* Sweep lists only. These are not marking roots. */
+#define LJ_TAB_CHAINS 17
+typedef struct TabSweep {
+  GCRef head[LJ_TAB_CHAINS];
+  GCRef *pos[LJ_TAB_CHAINS];
+  uint32_t insert, lane, active;
+} TabSweep;
+#endif
+
 /* Global state, main thread and extra fields are allocated together. */
 typedef struct GG_State {
   lua_State L;				/* Main thread. */
@@ -107,6 +117,9 @@ typedef struct GG_State {
 #endif
   ASMFunction dispatch[GG_LEN_DISP];	/* Instruction dispatch tables. */
   BCIns bcff[GG_NUM_ASMFF];		/* Bytecode for ASM fast functions. */
+#if LJ_OPT_TABLE_SWEEP
+  TabSweep ts;
+#endif
 } GG_State;
 
 #define GG_OFS(field)	((int)offsetof(GG_State, field))

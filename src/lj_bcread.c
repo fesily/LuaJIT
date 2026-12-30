@@ -365,6 +365,9 @@ GCproto *lj_bcread_proto(LexState *ls)
   MSize framesize, numparams, flags, sizeuv, sizekgc, sizekn, sizebc, sizept;
   MSize ofsk, ofsuv, ofsdbg;
   MSize sizedbg = 0;
+#if LJ_OPT_JMPX
+  MSize nj = 0;
+#endif
   BCLine firstline = 0, numline = 0;
 
   /* Read prototype header. */
@@ -375,6 +378,15 @@ GCproto *lj_bcread_proto(LexState *ls)
   sizekgc = bcread_uleb128(ls);
   sizekn = bcread_uleb128(ls);
   sizebc = bcread_uleb128(ls) + 1;
+#if LJ_OPT_JMPX
+  if (flags & BCDUMP_P_JMPX) {
+    flags = (flags & ~BCDUMP_P_JMPX) | PROTO_NOJIT;
+    nj = bcread_uleb128(ls);
+    if (sizebc > LJ_MAX_BCINS || nj <= ((sizebc+BCMAX_D) >> 16) ||
+        nj > sizebc + ((sizebc+BCMAX_D) >> 16))
+      bcread_error(ls, LJ_ERR_BCBAD);
+  }
+#endif
   if (!(bcread_flags(ls) & BCDUMP_F_STRIP)) {
     sizedbg = bcread_uleb128(ls);
     if (sizedbg) {
@@ -389,6 +401,9 @@ GCproto *lj_bcread_proto(LexState *ls)
 	   sizekgc*(MSize)sizeof(GCRef);
   sizept = (sizept + (MSize)sizeof(TValue)-1) & ~((MSize)sizeof(TValue)-1);
   ofsk = sizept; sizept += sizekn*(MSize)sizeof(TValue);
+#if LJ_OPT_JMPX
+  sizept += nj*(MSize)sizeof(int32_t);
+#endif
   ofsuv = sizept; sizept += ((sizeuv+1)&~1)*2;
   ofsdbg = sizept; sizept += sizedbg;
 
@@ -423,6 +438,15 @@ GCproto *lj_bcread_proto(LexState *ls)
 
   /* Read bytecode instructions and upvalue refs. */
   bcread_bytecode(ls, pt, sizebc);
+#if LJ_OPT_JMPX
+  if (nj) {
+    int32_t *tab = proto_jtab(pt);
+    MSize i;
+    bcread_block(ls, tab, nj*(MSize)sizeof(int32_t));
+    if (bcread_swap(ls))
+      for (i = 0; i < nj; i++) tab[i] = (int32_t)lj_bswap((uint32_t)tab[i]);
+  }
+#endif
   bcread_uv(ls, pt, sizeuv);
 
   /* Read constants. */
