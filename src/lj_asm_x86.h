@@ -134,7 +134,9 @@ static int noconflict(ASMState *as, IRRef ref, IROp conflict, int check)
   if (i > ref + CONFLICT_SEARCH_LIM)
     return 0;  /* Give up, ref is too far away. */
   while (--i > ref) {
-    if (ir[i].o == conflict)
+    /* Respect the same external memory barriers as XLOAD forwarding. */
+    if (ir[i].o == conflict ||
+        (conflict == IR_XSTORE && (ir[i].o == IR_CALLXS || ir[i].o == IR_XBAR)))
       return 0;  /* Conflict found. */
     else if ((check & 1) && (ir[i].o == IR_NEWREF || ir[i].o == IR_CALLS))
       return 0;

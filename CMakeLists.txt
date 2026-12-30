@@ -285,6 +285,8 @@ function(luajit_check_jit_features)
   _luajit_dash_d(CMAKE_REQUIRED_DEFINITIONS ${_defs} ${CMAKE_REQUIRED_DEFINITIONS})
   unset(LJ_HASJIT_1 CACHE)
   LJ_TEST_ARCH_VALUE(LJ_HASJIT 1)
+  unset(LJ_HASFFI_1 CACHE)
+  LJ_TEST_ARCH_VALUE(LJ_HASFFI 1)
   unset(LJ_HAS_JITUTIL CACHE)
   check_c_source_compiles([=[
 #ifdef LUAJIT_DISABLE_JITUTIL
@@ -305,7 +307,6 @@ luajit_check_jit_features()
 IF(LJ_HASJIT_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D JIT)
 ENDIF()
-LJ_TEST_ARCH_VALUE(LJ_HASFFI 1)
 IF(LJ_HASFFI_1)
   SET(DASM_FLAGS ${DASM_FLAGS} -D FFI)
 ENDIF()
@@ -1079,6 +1080,15 @@ function(add_luajit_variant)
       add_test(NAME ${LJVAR_EXE_TARGET}_jmpx_jit_off
         COMMAND ${LJVAR_EXE_TARGET} -joff ${jmpx_test})
     endif()
+  endif()
+
+  if(LJ_HASJIT_1 AND LJ_HASFFI_1 AND TARGET_LJARCH MATCHES "^(x86|x64)$")
+    set(xload_test "${LUAJIT_DIR}/test/test_jit_xload_barrier.lua")
+    add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier
+      COMMAND ${LJVAR_EXE_TARGET} -jon "${xload_test}")
+    set_tests_properties(${LJVAR_EXE_TARGET}_xload_barrier PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier_jit_off
+      COMMAND ${LJVAR_EXE_TARGET} -joff "${xload_test}")
   endif()
 
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")
