@@ -1088,17 +1088,21 @@ function(add_luajit_variant)
   endif()
 
   if(LUA_COMPAT_FRAMELIMIT_ON)
-    set(_frame_limit "${LUAJIT_DIR}/test/compat51/frame_limit.lua")
     set(_frame_limit_off)
     if(LJ_HASJIT_1)
       set(_frame_limit_off -joff)
-      add_test(NAME ${LJVAR_EXE_TARGET}_compat51_frame_limit_jit
-        COMMAND ${LJVAR_EXE_TARGET} -E -jon "${_frame_limit}" jit)
-      set_tests_properties(${LJVAR_EXE_TARGET}_compat51_frame_limit_jit PROPERTIES LABELS luajit_compat51)
     endif()
-    add_test(NAME ${LJVAR_EXE_TARGET}_compat51_frame_limit_interp
-      COMMAND ${LJVAR_EXE_TARGET} -E ${_frame_limit_off} "${_frame_limit}" interp)
-    set_tests_properties(${LJVAR_EXE_TARGET}_compat51_frame_limit_interp PROPERTIES LABELS luajit_compat51)
+    foreach(_case frame_limit jit_compat)
+      set(_script "${LUAJIT_DIR}/test/compat51/${_case}.lua")
+      set(_test "${LJVAR_EXE_TARGET}_compat51_${_case}")
+      if(LJ_HASJIT_1)
+        add_test(NAME ${_test}_jit COMMAND ${LJVAR_EXE_TARGET} -E -jon "${_script}" jit)
+        set_tests_properties(${_test}_jit PROPERTIES LABELS luajit_compat51)
+      endif()
+      add_test(NAME ${_test}_interp
+        COMMAND ${LJVAR_EXE_TARGET} -E ${_frame_limit_off} "${_script}" interp)
+      set_tests_properties(${_test}_interp PROPERTIES LABELS luajit_compat51)
+    endforeach()
   endif()
 
   if(LJ_HAS_JITUTIL AND TARGET_LJARCH STREQUAL "x64")

@@ -16,9 +16,11 @@
 #include "lj_err.h"
 #include "lj_debug.h"
 #include "lj_str.h"
+#include "lj_strfmt.h"
 #include "lj_tab.h"
 #include "lj_state.h"
 #include "lj_bc.h"
+#include "lj_frame.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #endif
@@ -689,6 +691,56 @@ static int luaopen_jit_profile(lua_State *L)
 
 #endif
 
+/* -- Opt-in Lua 5.1 call boundaries -------------------------------------- */
+
+#if LUA_COMPAT_FRAMELIMIT
+/* The iterator step, not the factory, re-enters Lua on every iteration. */
+static int jit_compat_step(lua_State *L)
+{
+  int nargs = lua_gettop(L);
+  /* PUC raises at the for line. Once lua_call enters the C frame the
+  ** caller's source location is lost. Leave handler headroom intact. */
+  if (LJ_UNLIKELY(frame_cdepth(L) == LJ_FRAME_CMAX-1) && L->status != LUA_ERRERR)
+    lj_err_caller(L, LJ_ERR_CSTKOV);
+  lua_pushvalue(L, lua_upvalueindex(1));
+  lua_insert(L, 1);
+  lua_call(L, nargs, LUA_MULTRET);
+  return lua_gettop(L);
+}
+
+/* jit.compat.iterator(iter, state, control) returns a generic-for triple.
+** Keep callable objects intact and let lua_call resolve __call at use time. */
+static int jit_compat_iterator(lua_State *L)
+{
+  luaL_checkany(L, 1);
+  lua_settop(L, 3);
+  if (lua_tocfunction(L, 1) != jit_compat_step) {
+    lua_pushvalue(L, 1);
+    lua_pushcclosure(L, jit_compat_step, 1);
+    lua_replace(L, 1);
+  }
+  return 3;
+}
+
+/* Only __tostring needs a C re-entry. Keep exactly its first result. */
+static int jit_compat_tostring(lua_State *L)
+{
+  luaL_checkany(L, 1);
+  lua_settop(L, 1);
+  if (!luaL_callmeta(L, 1, "__tostring")) {
+    lj_gc_check(L);
+    setstrV(L, L->base, lj_strfmt_obj(L, L->base));
+  }
+  return 1;
+}
+
+static const luaL_Reg jit_compat[] = {
+  { "iterator", jit_compat_iterator },
+  { "tostring", jit_compat_tostring },
+  { NULL, NULL }
+};
+#endif
+
 /* -- JIT compiler initialization ----------------------------------------- */
 
 #if LJ_HASJIT
@@ -816,6 +868,10 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lua_pushinteger(L, LUAJIT_VERSION_NUM);  /* Deprecated. */
   lua_pushliteral(L, LUAJIT_VERSION);
   LJ_LIB_REG(L, LUA_JITLIBNAME, jit);
+#if LUA_COMPAT_FRAMELIMIT
+  luaL_register(L, LUA_JITLIBNAME ".compat", jit_compat);
+  lua_pop(L, 1);
+#endif
 #if LJ_HASPROFILE
   lj_lib_prereg(L, LUA_JITLIBNAME ".profile", luaopen_jit_profile,
 		tabref(L->env));

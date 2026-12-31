@@ -23,3 +23,30 @@ Snapshot restoration adds the newly materialized protected calls and
 metamethod continuations to the C depth. The interpreter refreshes the
 CallInfo upper bound on trace exit and recounts live frames when that
 bound runs out of room.
+
+## Opt-in C calls for Lua 5.1 scripts
+
+With `LUA_COMPAT_FRAMELIMIT` enabled, opening the `jit` library also
+registers `jit.compat` (available as `require("jit.compat")`). Both helpers
+work with the compiler disabled. The host chooses which scripts use them.
+For example, given a private environment `env` and a loaded chunk, the
+host can bind the helpers before executing the chunk.
+
+```lua
+local compat = jit.compat
+env.tostring = compat.tostring
+env.pairs = function(t) return compat.iterator(pairs(t)) end
+env.ipairs = function(t) return compat.iterator(ipairs(t)) end
+setfenv(chunk, env)
+jit.off(chunk, true)
+```
+
+`jit.compat.tostring(value)` calls `__tostring` through the C API and
+returns its first result. Plain values use the existing formatter.
+
+`jit.compat.iterator(step, state, control)` returns a wrapped C step and
+the original state and control. Each step forwards the iterator's results
+through a C call. Wrapping an already adapted step keeps the same closure.
+For custom iterators, wrap the triple at the compatibility layer's factory
+or binding point. A loop using a local iterator directly bypasses the
+environment's `pairs` and `ipairs` bindings. The VM does not rewrite loops.
