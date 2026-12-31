@@ -413,6 +413,7 @@ int main(void) { return 0; }
 
 # Lua 5.1 tail-call counts (vm_x64.dasc .if). No #undef here, unlike
 # LJ_TEST_ARCH_VALUE: a -DLUA_COMPAT_TAILCALL_COUNT=0 override must count.
+unset(LUA_COMPAT_TAILCALL_COUNT_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
 #if LUA_COMPAT_TAILCALL_COUNT
@@ -423,6 +424,18 @@ int main() { return 0; }
 " LUA_COMPAT_TAILCALL_COUNT_ON)
 IF(LUA_COMPAT_TAILCALL_COUNT_ON)
   SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_TAILCALL_COUNT)
+ENDIF()
+unset(LUA_COMPAT_FRAMELIMIT_ON CACHE)
+CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if LUA_COMPAT_FRAMELIMIT
+int main() { return 0; }
+#else
+#error \"not enabled\"
+#endif
+" LUA_COMPAT_FRAMELIMIT_ON)
+IF(LUA_COMPAT_FRAMELIMIT_ON)
+  SET(DASM_FLAGS ${DASM_FLAGS} -D LUA_COMPAT_FRAMELIMIT)
 ENDIF()
 unset(LJ_OPT_TABLE_REMOVE_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
@@ -505,6 +518,16 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_STDLIB51_ON)
+foreach(_feature LUAJIT_ENABLE_LUA51COMPAT LUA_COMPAT_STRFMT)
+  unset(${_feature}_ON CACHE)
+  CHECK_C_SOURCE_COMPILES("
+#include \"lj_arch.h\"
+#if !${_feature}
+#error disabled
+#endif
+int main(void) { return 0; }
+" ${_feature}_ON)
+endforeach()
 set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
@@ -714,6 +737,9 @@ int main(void)
 #endif
 #if LUA_COMPAT_TAILCALL_COUNT
   printf(\" -D LUA_COMPAT_TAILCALL_COUNT\");
+#endif
+#if LUA_COMPAT_FRAMELIMIT
+  printf(\" -D LUA_COMPAT_FRAMELIMIT\");
 #endif
 #if LJ_OPT_TABLE_REMOVE
   printf(\" -D LJ_OPT_TABLE_REMOVE\");
@@ -1237,7 +1263,7 @@ endforeach()
 
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry minmax puc51_surface stdlib51
+        getlocal_tail_frame load_eof_retry minmax stdlib51
         str_escapes str_order51 str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
@@ -1251,7 +1277,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
   endif()
   if(NOT LUA_COMPAT_STDLIB51_ON AND
-      _lj_compat51_case MATCHES "^(puc51_surface|stdlib51)$")
+      _lj_compat51_case STREQUAL "stdlib51")
     continue() # Requires LJ_DS with LUA_COMPAT_MATH and LUA_COMPAT_SETN.
   endif()
   set(_lj_args)
@@ -1263,6 +1289,38 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
+endforeach()
+
+# Exercise both engines in a clean CLI environment, including when the
+# caller has a custom LUA_CPATH. Only run feature-specific assertions when
+# the corresponding compatibility option is enabled.
+set(_lj_puc_cases)
+if(LUA_COMPAT_STDLIB51_ON AND LUAJIT_ENABLE_LUA51COMPAT_ON)
+  list(APPEND _lj_puc_cases puc51_surface)
+endif()
+if(LUA_COMPAT_FRAMELIMIT_ON)
+  list(APPEND _lj_puc_cases frame_limit)
+endif()
+foreach(_vm luajit luajit-arenagc)
+  foreach(_case IN LISTS _lj_puc_cases)
+    set(_modes interp)
+    if(LJ_HASJIT_1)
+      list(APPEND _modes jit)
+    endif()
+    foreach(_mode IN LISTS _modes)
+      set(_args -E)
+      if(_mode STREQUAL "jit")
+        list(APPEND _args -jon)
+      elseif(LJ_HASJIT_1)
+        list(APPEND _args -joff)
+      endif()
+      set(_test ${_vm}_compat51_${_case}_${_mode})
+      add_test(NAME ${_test} COMMAND ${_vm} ${_args}
+        "${LUAJIT_DIR}/test/compat51/${_case}.lua"
+        ${_mode} "$<BOOL:${LUA_COMPAT_STRFMT_ON}>" "$<BOOL:${LJ_HAS_JITUTIL}>")
+      set_tests_properties(${_test} PROPERTIES LABELS luajit_compat51)
+    endforeach()
+  endforeach()
 endforeach()
 
 # open_math.c checks that luaopen_math alone registers math.mod (PR #7).

@@ -73,10 +73,13 @@ if exist minilua.exe.manifest^
 @rem The preprocessor also sees /D overrides in LJCOMPILE and in CL.
 @echo #include "lj_arch.h"> host\dasm_tccount.c
 @echo LJ_DASM_TCCOUNT=LUA_COMPAT_TAILCALL_COUNT>> host\dasm_tccount.c
+@echo LJ_DASM_FRAMELIMIT=LUA_COMPAT_FRAMELIMIT>> host\dasm_tccount.c
 @echo LJ_DASM_REMOVE=LJ_OPT_TABLE_REMOVE>> host\dasm_tccount.c
 @echo LJ_DASM_JMPX=LJ_OPT_JMPX>> host\dasm_tccount.c
 @%LJCOMPILE% /I "." %DASMTARGET% /EP host\dasm_tccount.c 2>nul | findstr /b /c:"LJ_DASM_TCCOUNT=1" >nul
 @if not errorlevel 1 set DASMFLAGS=%DASMFLAGS% -D LUA_COMPAT_TAILCALL_COUNT
+@%LJCOMPILE% /I "." %DASMTARGET% /EP host\dasm_tccount.c 2>nul | findstr /b /c:"LJ_DASM_FRAMELIMIT=1" >nul
+@if not errorlevel 1 set DASMFLAGS=%DASMFLAGS% -D LUA_COMPAT_FRAMELIMIT
 @%LJCOMPILE% /I "." %DASMTARGET% /EP host\dasm_tccount.c 2>nul | findstr /b /c:"LJ_DASM_REMOVE=1" >nul
 @if not errorlevel 1 set DASMFLAGS=%DASMFLAGS% -D LJ_OPT_TABLE_REMOVE
 @%LJCOMPILE% /I "." %DASMTARGET% /EP host\dasm_tccount.c 2>nul | findstr /b /c:"LJ_DASM_JMPX=1" >nul

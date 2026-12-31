@@ -114,21 +114,23 @@ LJLIB_CF(debug_getinfo)
   int arg, opt_f = 0, opt_L = 0;
   lua_State *L1 = getthread(L, &arg);
   const char *options = luaL_optstring(L, arg+2, "flnSu");
-#if LUAJIT_ENABLE_LUA51COMPAT
-  /* Lua 5.1 has no 't' (istailcall) debug.getinfo option. */
-  if (strchr(options, 't') != NULL)
-    lj_err_arg(L, arg+2, LJ_ERR_INVOPT);
-#endif
+  int isfunc = L->base+arg < L->top && tvisfunc(L->base+arg);
   if (lua_isnumber(L, arg+1)) {
     if (!lua_getstack(L1, (int)lua_tointeger(L, arg+1), (lua_Debug *)&ar)) {
       setnilV(L->top-1);
       return 1;
     }
-  } else if (L->base+arg < L->top && tvisfunc(L->base+arg)) {
+  } else if (!isfunc) {
+    lj_err_arg(L, arg+1, LJ_ERR_NOFUNCL);
+  }
+#if LUAJIT_ENABLE_LUA51COMPAT
+  /* Check the subject first, before pushing anything on another thread. */
+  if (strchr(options, 't') != NULL)
+    lj_err_arg(L, arg+2, LJ_ERR_INVOPT);
+#endif
+  if (isfunc) {
     options = lua_pushfstring(L, ">%s", options);
     setfuncV(L1, L1->top++, funcV(L->base+arg));
-  } else {
-    lj_err_arg(L, arg+1, LJ_ERR_NOFUNCL);
   }
   if (!lj_debug_getinfo(L1, options, &ar, 1))
     lj_err_arg(L, arg+2, LJ_ERR_INVOPT);
@@ -186,6 +188,7 @@ LJLIB_CF(debug_getlocal)
   if (!lua_getstack(L1, lj_lib_checkint(L, arg+1), &ar))
     lj_err_arg(L, arg+1, LJ_ERR_LVLRNG);
   slot = lj_lib_checkint(L, arg+2);
+  if (slot < 0) { lua_pushnil(L); return 1; }
 #else
   slot = lj_lib_checkint(L, arg+2);
   if (tvisfunc(L->base+arg)) {

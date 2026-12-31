@@ -240,6 +240,24 @@ LJ_NORET static void err_limit(FuncState *fs, uint32_t limit, const char *what)
 #define tvhaskslot(o)	((o)->u32.hi == 0)
 #define tvkslot(o)	((o)->u32.lo)
 
+/* PUC 5.1 interns zeros by value, keeping the first sign in each prototype.
+** Apply this before short/byte operands or a table template bypass const_num. */
+#if LUAJIT_ENABLE_LUA51COMPAT
+static void expr_sharezero(FuncState *fs, ExpDesc *e)
+{
+  if (expr_isnumk(e) && expr_numiszero(e)) {
+    TValue *tv = expr_numtv(e);
+    if (!fs->kzero) fs->kzero = tvisnum(tv) && tvismzero(tv) ? 2 : 1;
+    if (fs->kzero == 2)
+      setnumV(tv, -0.0);
+    else
+      setintV(tv, 0);
+  }
+}
+#else
+#define expr_sharezero(fs, e) ((void)0)
+#endif
+
 /* Add a number constant. */
 static BCReg const_num(FuncState *fs, ExpDesc *e)
 {
@@ -249,8 +267,7 @@ static BCReg const_num(FuncState *fs, ExpDesc *e)
 #if LUAJIT_ENABLE_LUA51COMPAT
   if (expr_numiszero(e)) {
     TValue kzero;
-    if (fs->kzero == 0)
-      fs->kzero = (tvisnum(&e->u.nval) && tvismzero(&e->u.nval)) ? 2 : 1;
+    expr_sharezero(fs, e);
     setnumV(&kzero, 0.0);
     o = lj_tab_set(L, fs->kt, &kzero);
   } else
@@ -604,28 +621,17 @@ static void expr_toreg_nobranch(FuncState *fs, ExpDesc *e, BCReg reg)
   if (e->k == VKSTR) {
     ins = BCINS_AD(BC_KSTR, reg, const_str(fs, e));
   } else if (e->k == VKNUM) {
-#if LUAJIT_ENABLE_LUA51COMPAT
-    if (expr_numiszero(e) && fs->kzero == 0)
-      fs->kzero = (tvisnum(expr_numtv(e)) &&
-		   tvismzero(expr_numtv(e))) ? 2 : 1;
-#endif
+    expr_sharezero(fs, e);
 #if LJ_DUALNUM
     cTValue *tv = expr_numtv(e);
-    if (tvisint(tv) && checki16(intV(tv))
-#if LUAJIT_ENABLE_LUA51COMPAT
-	&& !(intV(tv) == 0 && fs->kzero == 2)
-#endif
-       )
+    if (tvisint(tv) && checki16(intV(tv)))
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)intV(tv));
     else
 #else
     int64_t i64;
     int32_t k;
-    if (lj_num2int_cond(expr_numberV(e), i64, k, checki16((int32_t)i64)
-#if LUAJIT_ENABLE_LUA51COMPAT
-	&& !(fs->kzero == 2 && i64 == 0)
-#endif
-       ))
+    if (!tvismzero(expr_numtv(e)) &&
+	lj_num2int_cond(expr_numberV(e), i64, k, checki16((int32_t)i64)))
       ins = BCINS_AD(BC_KSHORT, reg, (BCReg)(uint16_t)k);
     else
 #endif
@@ -2041,6 +2047,7 @@ static void expr_index(FuncState *fs, ExpDesc *t, ExpDesc *e)
 {
   /* Already called: expr_toval(fs, e). */
   t->k = VINDEXED;
+  expr_sharezero(fs, e);
   if (expr_isnumk(e)) {
 #if LJ_DUALNUM
     if (tvisint(expr_numtv(e))) {
@@ -2097,6 +2104,7 @@ static void expr_kvalue(FuncState *fs, TValue *v, ExpDesc *e)
     setgcVraw(v, obj2gco(e->u.sval), LJ_TSTR);
   } else {
     lj_assertFS(tvisnumber(expr_numtv(e)), "bad number constant");
+    expr_sharezero(fs, e);
     *v = *expr_numtv(e);
   }
 }
@@ -2297,6 +2305,7 @@ static void expr_table(LexState *ls, ExpDesc *e)
     vcall = 0;
     if (ls->tok == '[') {
       expr_bracket(ls, &key);  /* Already calls expr_toval. */
+      expr_sharezero(fs, &key);
       if (!expr_isk(&key)) expr_index(fs, e, &key);
 #if LUA_COMPAT_TABLE_ITERATION
       nhash++;

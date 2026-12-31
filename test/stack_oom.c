@@ -188,6 +188,10 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
 #if LUA_COMPAT_TAILCALL_COUNT
   counts = mref(L->tailcalls, int);
   counts[oldsize-1] = 123;
+#if LUA_COMPAT_FRAMELIMIT
+  counts[-2] = LJ_FRAME_MAX;
+  counts[-1] = 37;
+#endif
 #endif
   live = a->live;
   total = G(L)->gc.total;
@@ -211,6 +215,10 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
     require(mref(L->tailcalls, int) == counts && counts[oldsize-1] == 123,
 	    "failure preserves original counts");
 #endif
+#if LUA_COMPAT_FRAMELIMIT
+    require(counts[-2] == LJ_FRAME_MAX && counts[-1] == 37,
+            "growth failure preserves frame budget");
+#endif
     require(lua_checkstack(L, 1000) == 1, "same state can retry growth");
     check_pointers(L);
   } else {
@@ -222,6 +230,10 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
   }
 #if LUA_COMPAT_TAILCALL_COUNT
   require(mref(L->tailcalls, int)[oldsize-1] == 123, "growth preserves counts");
+#if LUA_COMPAT_FRAMELIMIT
+  require(mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
+          mref(L->tailcalls, int)[-1] == 37, "growth preserves frame budget");
+#endif
   for (i = oldsize; i < L->stacksize; i++)
     require(mref(L->tailcalls, int)[i] == 0, "growth clears new counts");
 #else
@@ -281,10 +293,14 @@ static void shrink_case(int failat)
 #if LUA_COMPAT_TAILCALL_COUNT
   counts = mref(L->tailcalls, int);
   counts[oldsize/4] = 123;
+#if LUA_COMPAT_FRAMELIMIT
+  counts[-2] = LJ_FRAME_MAX;
+  counts[-1] = 37;
+#endif
 #endif
   lua_pushcfunction(mainL, collect_current);
   a.targetstack = stack;
-  a.targetcounts = ((oldsize >> 1)+1+LJ_STACK_EXTRA)*sizeof(int);
+  a.targetcounts = ((oldsize >> 1)+1+LJ_STACK_EXTRA+LJ_FRAME_META)*sizeof(int);
   a.scoped = a.armed = 1;
   a.failat = failat;
   result = lua_pcall(mainL, 0, 0, 0);
@@ -293,6 +309,10 @@ static void shrink_case(int failat)
   require(a.calls == (failat ? failat : (LUA_COMPAT_TAILCALL_COUNT ? 2 : 1)),
 	  "reached requested shrink allocation");
   check_pointers(L);
+#if LUA_COMPAT_FRAMELIMIT
+  require(mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
+          mref(L->tailcalls, int)[-1] == 37, "shrink preserves frame budget");
+#endif
   if (failat) {
     require(a.failures == 1 && tvref(L->stack) == stack && L->stacksize == oldsize,
 	    "shrink failure preserves value stack");
@@ -316,7 +336,7 @@ static void shrink_case(int failat)
 
 static size_t init_size(int counts)
 {
-  return (2*LUA_MINSTACK+LJ_STACK_EXTRA) *
+  return (2*LUA_MINSTACK+LJ_STACK_EXTRA+(counts ? LJ_FRAME_META : 0)) *
 	 (counts ? sizeof(int) : sizeof(TValue));
 }
 
@@ -326,6 +346,9 @@ static void check_initial_counts(lua_State *L)
   int *tc = mref(L->tailcalls, int);
   MSize i;
   require(tc != NULL, "initialized state owns counts");
+#if LUA_COMPAT_FRAMELIMIT
+  require(tc[-2] == LJ_FRAME_FIRST && tc[-1] == 0, "initial frame budget");
+#endif
   for (i = 0; i < L->stacksize; i++)
     require(tc[i] == 0, "initial counts cleared");
 #else

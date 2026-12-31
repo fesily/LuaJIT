@@ -1230,12 +1230,25 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 ** (LUAI_MAXCALLS), not on the value stack size.  x64 compat builds keep
 ** shadow frame state in the tailcalls array's leading slots. */
 #ifndef LUA_COMPAT_FRAMELIMIT
-#define LUA_COMPAT_FRAMELIMIT (LUA_COMPAT_TAILCALL_COUNT && LJ_TARGET_X64 && LJ_FR2)
+#if LUA_COMPAT_TAILCALL_COUNT && LJ_TARGET_X64 && LJ_FR2
+#define LUA_COMPAT_FRAMELIMIT 1
+#else
+#define LUA_COMPAT_FRAMELIMIT 0
+#endif
 #endif
 #if LUA_COMPAT_FRAMELIMIT
-#define LUA_COMPAT_FRAMELIMIT_MAX 19995
+#if !(LUA_COMPAT_TAILCALL_COUNT && LJ_TARGET_X64 && LJ_FR2)
+#error "LUA_COMPAT_FRAMELIMIT requires x64 GC64 and LUA_COMPAT_TAILCALL_COUNT"
+#endif
+/* PUC grows CallInfo geometrically. The base record occupies one slot.
+** After the first overflow restore_stack_limit trims to LUAI_MAXCALLS. */
+#define LJ_FRAME_FIRST 16383
+#define LJ_FRAME_MAX 19999
+#define LJ_FRAME_META 2  /* tailcalls[-2] capacity, [-1] depth upper bound. */
 #undef LUAI_MAXSTACK
 #define LUAI_MAXSTACK 4500000
+#else
+#define LJ_FRAME_META 0
 #endif
 
 #ifndef LUA_COMPAT_DEBUG_TRACE_C_DISABLE_ADDRESS

@@ -65,6 +65,30 @@ LJ_NOINLINE uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs, const lua_PRNG *hoo
   return (r & U64x(000fffff,ffffffff)) | U64x(3ff00000,00000000);
 }
 
+/* DST's PCG32 stream includes the upper endpoint. Host draws have a
+** different normalization specified by lua_setprng. Both paths must read
+** the live descriptor, including on already compiled traces. */
+#define PCG_MUL U64x(5851f42d,4c957f2d)
+#define PCG_INC U64x(b47c7397,2972b7b7)
+
+void lj_prng_pcgseed(uint64_t *state, uint32_t seed)
+{
+  *state = ((uint64_t)seed + PCG_INC) * PCG_MUL + PCG_INC;
+}
+
+LJ_NOINLINE double LJ_FASTCALL lj_prng_pcg32(uint64_t *state, const lua_PRNG *hook)
+{
+  uint64_t old;
+  uint32_t out, rot;
+  if (LJ_UNLIKELY(hook->next != NULL))
+    return (double)hook->next(hook->ud) * (1.0 / 4294967296.0);
+  old = *state;
+  *state = old * PCG_MUL + PCG_INC;
+  out = (uint32_t)((old ^ (old >> 18)) >> 27);
+  rot = (uint32_t)(old >> 59);
+  return (double)((out >> rot) | (out << ((32 - rot) & 31))) / 4294967295.0;
+}
+
 /* Condition seed: ensure k[i] MSB of u[i] are non-zero. */
 static LJ_AINLINE void lj_prng_condition(PRNGState *rs)
 {

@@ -60,7 +60,7 @@ static SFormat lj_strfmt_parse51(FormatState *fs)
       SFormat sf = 0;
       int nflags = 0, ndig, c;
       uint32_t width = 0, prec = 0, sc, sx;
-      while (q < e && strchr("-+ #0", *q) != NULL) {
+      while (q < e && *q && strchr("-+ #0", *q) != NULL) {
 	if (*q == '-') sf |= STRFMT_F_LEFT;
 	else if (*q == '+') sf |= STRFMT_F_PLUS;
 	else if (*q == '0') sf |= STRFMT_F_ZERO;
@@ -103,7 +103,7 @@ static SFormat lj_strfmt_parse51(FormatState *fs)
       c = (q < e) ? (int)*q : 0;
       sc = (uint32_t)c - 'A';
       sx = (c && sc <= (uint32_t)('x' - 'A')) ? strfmt_map[sc] : 0;
-      if (sx && sx != STRFMT_A && sx != STRFMT_PTR) {
+      if (sx && c != 'F' && sx != STRFMT_A && sx != STRFMT_PTR) {
 	fs->p = q + 1;
 	return (sf | sx | ((sc & 0x20) ? 0 : STRFMT_F_UPPER));
       }

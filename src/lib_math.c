@@ -108,6 +108,7 @@ LJLIB_PUSH(1e310) LJLIB_SET(huge)
 
 /* ------------------------------------------------------------------------ */
 
+#if !LUA_COMPAT_MATH
 /* This implements a Tausworthe PRNG with period 2^223. Based on:
 **   Tables of maximally-equidistributed combined LFSR generators,
 **   Pierre L'Ecuyer, 1991, table 3, 1st entry.
@@ -134,58 +135,28 @@ static void random_seed(PRNGState *rs, double d)
     (void)lj_prng_u64(rs);
 }
 
-#if LUA_COMPAT_MATH
-/* The DST Lua 5.1 VM exposes PCG32 output normalized by 2^32-1. */
-#define PUC_RAND_MUL	U64x(5851f42d,4c957f2d)
-#define PUC_RAND_INC	U64x(b47c7397,2972b7b7)
-static uint64_t puc_rand_state = PUC_RAND_INC * PUC_RAND_MUL + PUC_RAND_INC;
-static uint64_t puc_rand_inc = PUC_RAND_INC;
-
-static uint32_t puc_rand32(void)
-{
-  uint64_t old = puc_rand_state;
-  uint64_t x;
-  uint32_t out, rot;
-  puc_rand_state = old * PUC_RAND_MUL + puc_rand_inc;
-  x = old ^ (old >> 18);
-  out = (uint32_t)(x >> 27);
-  rot = (uint32_t)(old >> 59);
-  return (out >> rot) | (out << ((32 - rot) & 31));
-}
-
-static void puc_srand(uint32_t seed)
-{
-  puc_rand_inc = PUC_RAND_INC;
-  puc_rand_state = ((uint64_t)seed + puc_rand_inc) * PUC_RAND_MUL + puc_rand_inc;
-}
 #endif
 
 /* PRNG extract function. */
+#if !LUA_COMPAT_MATH
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
+#endif
 LJLIB_CF(math_random)		LJLIB_REC(.)
 {
 #if LUA_COMPAT_MATH
   int n = (int)(L->top - L->base);
-  double d = (double)puc_rand32() / 4294967295.0;
-  if (n == 0) {
-    setnumV(L->top++, d);
-    return 1;
-  } else if (n == 1) {
-    int u = lj_lib_checkint(L, 1);
-    if (!(1 <= u))
-      luaL_argerror(L, 1, "interval is empty");
-    setnumV(L->top++, lj_vm_floor(d * u) + 1.0);
-    return 1;
-  } else if (n == 2) {
-    int l = lj_lib_checkint(L, 1);
-    int u = lj_lib_checkint(L, 2);
-    if (!(l <= u))
-      luaL_argerror(L, 2, "interval is empty");
-    setnumV(L->top++, lj_vm_floor(d * (u - l + 1)) + l);
-    return 1;
-  } else {
+  double d = lj_prng_pcg32(&G(L)->mathpcg, &G(L)->mathprng);
+  if (n == 1 || n == 2) {
+    double l = n == 1 ? 1.0 : (double)lj_lib_checkint(L, 1);
+    double u = (double)lj_lib_checkint(L, n);
+    if (l > u) return luaL_argerror(L, n, "interval is empty");
+    d = lj_vm_floor(d * (u - l + 1.0)) + l;
+    if (d > u) d = u;  /* PCG32 may return exactly 1. */
+  } else if (n != 0) {
     return luaL_error(L, "wrong number of arguments");
   }
+  setnumV(L->top++, d);
+  return 1;
 #else
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   U64double u;
@@ -237,18 +208,19 @@ LJLIB_CF(math_random)		LJLIB_REC(.)
 }
 
 /* PRNG seed function. */
+#if !LUA_COMPAT_MATH
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
+#endif
 LJLIB_CF(math_randomseed)
 {
-#if LUA_COMPAT_MATH
-  puc_srand((uint32_t)lj_lib_checkint(L, 1));
-  return 0;
-#else
-  PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
   const lua_PRNG *hook = &G(L)->mathprng;
-  if (hook->seed) {
+#if !LUA_COMPAT_MATH
+  PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
+  if (hook->seed)
+#endif
+  {
     uint32_t seed;
-    if (L->base != L->top) {
+    if (L->base != L->top || !hook->seed) {
       double d = fmod(lj_lib_checknum(L, 1), 4294967296.0);
       if (!(d > -4294967296.0 && d < 4294967296.0))
 	lj_err_arg(L, 1, LJ_ERR_BADVAL);
@@ -258,13 +230,20 @@ LJLIB_CF(math_randomseed)
       if (!lj_prng_seed_secure(&tmp)) lj_err_caller(L, LJ_ERR_PRNGSD);
       seed = (uint32_t)lj_prng_u64(&tmp);
     }
-    hook->seed(hook->ud, seed);
-  } else if (L->base != L->top)
+#if LUA_COMPAT_MATH
+    if (!hook->seed)
+      lj_prng_pcgseed(&G(L)->mathpcg, seed);
+    else
+#endif
+      hook->seed(hook->ud, seed);
+  }
+#if !LUA_COMPAT_MATH
+  else if (L->base != L->top)
     random_seed(rs, lj_lib_checknum(L, 1));
   else if (!lj_prng_seed_secure(rs))
     lj_err_caller(L, LJ_ERR_PRNGSD);
-  return 0;
 #endif
+  return 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -273,32 +252,11 @@ LJLIB_CF(math_randomseed)
 
 LUALIB_API int luaopen_math(lua_State *L)
 {
+#if !LUA_COMPAT_MATH
   PRNGState *rs = (PRNGState *)lua_newuserdata(L, sizeof(PRNGState));
   lj_prng_seed_fixed(rs);
-  LJ_LIB_REG(L, LUA_MATHLIBNAME, math);
-#if LUA_COMPAT_MATH
-  {
-    GCfunc *fn;
-    GCRef env;
-    int id;
-    lua_getfield(L, -1, "random");
-    fn = funcV(L->top-1);
-    id = fn->c.ffid;
-    env = fn->c.env;
-    lua_pop(L, 1);
-    fn = lj_lib_pushcc(L, lj_cf_math_random, id, 0);
-    fn->c.env = env;
-    lua_setfield(L, -2, "random");
-    lua_getfield(L, -1, "randomseed");
-    fn = funcV(L->top-1);
-    id = fn->c.ffid;
-    env = fn->c.env;
-    lua_pop(L, 1);
-    fn = lj_lib_pushcc(L, lj_cf_math_randomseed, id, 0);
-    fn->c.env = env;
-    lua_setfield(L, -2, "randomseed");
-  }
 #endif
+  LJ_LIB_REG(L, LUA_MATHLIBNAME, math);
 #if LJ_DS && LUA_COMPAT_MATH
   lua_getfield(L, -1, "fmod");
   lua_setfield(L, -2, "mod");

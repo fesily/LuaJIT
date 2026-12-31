@@ -236,6 +236,33 @@ static const char *debug_varname(const GCproto *pt, BCPos pc, BCReg slot)
   return NULL;
 }
 
+/* Keep the public lua_Debug layout. Hooks store just the stack offset
+** (size zero), virtual tail frames use zero. With the large stack reserve
+** 23 bits for offsets. For unusually wide frames recover the next frame
+** from the live chain instead of truncating the distance. */
+#if LUA_COMPAT_FRAMELIMIT
+#define DEBUG_FRAME_BITS 23
+LJ_STATIC_ASSERT(LUAI_MAXSTACK + LJ_STACK_EXTRA + 2*LUA_MINSTACK + 2 <
+		 (1u << DEBUG_FRAME_BITS));
+#else
+#define DEBUG_FRAME_BITS 16
+#endif
+#define DEBUG_FRAME_MASK ((1u << DEBUG_FRAME_BITS)-1)
+#define DEBUG_FRAME_WIDE (0xffffffffu >> DEBUG_FRAME_BITS)
+
+static uint32_t debug_framesize(lua_State *L, uint32_t ci)
+{
+  uint32_t size = ci >> DEBUG_FRAME_BITS;
+  if (size == DEBUG_FRAME_WIDE) {
+    cTValue *frame = tvref(L->stack) + (ci & DEBUG_FRAME_MASK);
+    cTValue *next = L->base-1;
+    while (next > frame && frame_prev(next) > frame)
+      next = frame_prev(next);
+    size = (uint32_t)(next - frame);
+  }
+  return size;
+}
+
 /* Get name of local variable from 1-based slot number and function/frame. */
 static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
 			       const char **name, BCReg slot1)
@@ -246,8 +273,8 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
     return NULL;
   }
 #endif
-  uint32_t offset = (uint32_t)ar->i_ci & 0xffff;
-  uint32_t size = (uint32_t)ar->i_ci >> 16;
+  uint32_t offset = (uint32_t)ar->i_ci & DEBUG_FRAME_MASK;
+  uint32_t size = debug_framesize(L, (uint32_t)ar->i_ci);
   TValue *frame = tvref(L->stack) + offset;
   TValue *nextframe = size ? frame + size : NULL;
   GCfunc *fn = frame_func(frame);
@@ -558,8 +585,8 @@ int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar, int ext)
     L->top--;
     what++;
   } else {
-    uint32_t offset = (uint32_t)ar->i_ci & 0xffff;
-    uint32_t size = (uint32_t)ar->i_ci >> 16;
+    uint32_t offset = (uint32_t)ar->i_ci & DEBUG_FRAME_MASK;
+    uint32_t size = debug_framesize(L, (uint32_t)ar->i_ci);
     lj_assertL(offset != 0, "bad frame offset");
     frame = tvref(L->stack) + offset;
     if (size) nextframe = frame + size;
@@ -692,7 +719,10 @@ LUA_API int lua_getstack(lua_State *L, int level, lua_Debug *ar)
   int size;
   cTValue *frame = lj_debug_frame(L, level, &size);
   if (frame) {
-    ar->i_ci = (size << 16) + (int)(frame - tvref(L->stack));
+    uint32_t delta = (uint32_t)size;
+    if (delta > DEBUG_FRAME_WIDE) delta = DEBUG_FRAME_WIDE;
+    ar->i_ci = (int)((delta << DEBUG_FRAME_BITS) |
+		     (uint32_t)(frame - tvref(L->stack)));
     return 1;
 #if LUA_COMPAT_TAILCALL_COUNT
   } else if (size < 0) {
@@ -829,29 +859,16 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
   while (lua_getstack(L1, level++, (lua_Debug*)&ar)) {
     GCfunc *fn;
     if (level > lim) {
-#if LJ_DS_TRACEBACK_PATCH
-      /* DST engine parity: 5.1 db_errorfb advances the *numeric* level
-      ** (`while (lua_getstack(L1, level+LEVELS2, &ar)) level++;`).  Upstream
-      ** LuaJIT's `level = ar.i_ci - TRACEBACK_LEVELS2` is wrong as soon as the
-      ** LUA_COMPAT_TAILCALL_COUNT layer materializes virtual tail levels: every
-      ** virtual level reports i_ci == 0, so the walk restarts at a negative
-      ** level and re-prints frames (duplicates + phantom C frames). */
       if (!lua_getstack(L1, level + TRACEBACK_LEVELS2, (lua_Debug*)&ar)) {
 	level--;
       } else {
 	lua_pushliteral(L, "\n\t...");
-	while (lua_getstack(L1, level + TRACEBACK_LEVELS2, (lua_Debug*)&ar))
-	  level++;
-      }
-#else
-      if (!lua_getstack(L1, level + TRACEBACK_LEVELS2, (lua_Debug*)&ar)) {
-	level--;
-      } else {
-	lua_pushliteral(L, "\n\t...");
-	lua_getstack(L1, -10, (lua_Debug*)&ar);
+	/* A failed lookup reports the total logical depth, including
+	** virtual tail levels. A negative lookup can land on a virtual
+	** frame. Walking each intervening level is quadratic on overflow. */
+	if (lua_getstack(L1, INT32_MAX-1, (lua_Debug*)&ar)) break;
 	level = ar.i_ci - TRACEBACK_LEVELS2;
       }
-#endif
       lim = 2147483647;
       continue;
     }

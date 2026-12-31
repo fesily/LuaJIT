@@ -93,6 +93,12 @@ int main(int argc, char **argv)
   run(L, "assert(loop()==expected); "
          "if mc then assert(util.tracemc(1)==mc) end");
   CHECK(b.calls == 20003);
+  /* Independent fallback streams, including writes between two draws. */
+  CHECK(lua_setprng(B, NULL));
+  run(L, "math.randomseed(12345); math.random(); second=math.random(); "
+         "math.randomseed(12345); math.random()");
+  run(B, "math.randomseed(98765); math.random()");
+  run(L, "assert(math.random()==second)");
   lua_close(B);
   lua_close(L);
   return 0;

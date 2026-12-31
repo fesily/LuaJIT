@@ -259,6 +259,15 @@
 #error "DynASM -D LUA_COMPAT_TAILCALL_COUNT does not match lj_arch.h"
 #endif
 |
+|.if LUA_COMPAT_FRAMELIMIT
+||#define LJ_VM_FRAMELIMIT 1
+|.else
+||#define LJ_VM_FRAMELIMIT 0
+|.endif
+#if LJ_VM_FRAMELIMIT != LUA_COMPAT_FRAMELIMIT
+#error "DynASM -D LUA_COMPAT_FRAMELIMIT does not match lj_arch.h"
+#endif
+|
 |.if LJ_OPT_JMPX
 ||#define LJ_VM_JMPX	1
 |.else
@@ -280,22 +289,15 @@
 |  mov TMPR, L:RA->tailcalls
 |  shr ITYPE, 3
 |  mov dword [TMPR+ITYPE*4], 0
-|  // PUC 5.1 call-frame limit: count Lua frames only, in tailcalls[-1].
-|  mov RA, RB
-|  cleartp RA
-|  cmp byte LFUNC:RA->ffid, 0
-|  setz RAL
-|  movzx RAd, RAL
+|.endif
+|.if LUA_COMPAT_FRAMELIMIT
+|  // All calls count. Returns can only lower the real depth. Recount
+|  // when the conservative upper bound exhausts the current capacity.
 |  mov ITYPEd, [TMPR-4]
-|  add ITYPEd, RAd
+|  add ITYPEd, 1
 |  mov [TMPR-4], ITYPEd
-|  test RAd, RAd
-|  mov RAd, 8192
-|  cmovz ITYPEd, RAd
-|  cmp ITYPEd, dword [TMPR-8]
+|  cmp ITYPEd, [TMPR-8]
 |  ja ->vm_frame_slow
-|  test ITYPEd, ITYPEd
-|  jle ->vm_frame_slow
 |.endif
 |  ins_callt
 |.endmacro
@@ -645,10 +647,14 @@ static void build_subroutines(BuildCtx *ctx)
   |//-- Grow stack for calls -----------------------------------------------
   |//-----------------------------------------------------------------------
   |
-  |->vm_frame_slow:			// Recount/limit Lua call frames (rare).
-  |  // BASE = new base, RB = LFUNC, RD = nargs+1, PC = caller return PC.
-  |  mov SAVE_PC, PC
+  |.if LUA_COMPAT_FRAMELIMIT
+  |->vm_frame_slow:
+  |  // PC may be a protected-call or C frame marker. Use the same
+  |  // sentinel as vm_call in that case, never a marker as a code pointer.
   |  mov RA, SAVE_L
+  |  test PCd, FRAME_TYPE
+  |  cmovnz PC, RA
+  |  mov SAVE_PC, PC
   |  lea ITYPE, [BASE+NARGS:RD*8-8]
   |  mov L:RA->base, BASE
   |  mov L:RA->top, ITYPE
@@ -663,6 +669,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov LFUNC:RB, [BASE-16]
   |  cleartp LFUNC:RB
   |  ins_callt
+  |.endif
   |
   |->vm_growstack_c:			// Grow stack for C function.
   |  mov CARG2d, LUA_MINSTACK
@@ -2678,6 +2685,19 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |  cmp RDd, -LUA_ERRERR; jae >9	// Check for error from exit.
   |  mov L:RB, SAVE_L
+#if LUA_COMPAT_FRAMELIMIT
+  |  // Both direct links to the interpreter and snapshot exits can add
+  |  // frames. Bound their depth by slots/2. Above this range the guard
+  |  // in lj_record_call prevents compiled calls, so keep the exact budget.
+  |  mov ITYPE, BASE
+  |  sub ITYPE, L:RB->stack
+  |  shr ITYPE, 4
+  |  cmp ITYPEd, LJ_FRAME_FIRST
+  |  ja >8
+  |  mov TMPR, L:RB->tailcalls
+  |  mov [TMPR-4], ITYPEd
+  |8:
+#endif
   |  mov MULTRES, RDd
   |  mov LFUNC:KBASE, [BASE-16]
   |  cleartp LFUNC:KBASE
@@ -4832,11 +4852,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_RET: case BC_RET0: case BC_RET1:
     |  ins_AD	// RA = results, RD = nresults+1
-#if LUA_COMPAT_TAILCALL_COUNT
-    |  mov TMPR, SAVE_L
-    |  mov TMPR, L:TMPR->tailcalls
-    |  sub dword [TMPR-4], 1
-#endif
     if (op != BC_RET0) {
       |  shl RAd, 3
     }

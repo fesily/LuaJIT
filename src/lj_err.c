@@ -780,8 +780,11 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
   global_State *g = G(L);
   lj_trace_abort(g);
 #if LUA_COMPAT_FRAMELIMIT
-  if (mref(L->tailcalls, int) != NULL)
-    mref(L->tailcalls, int)[-1] = -1;  /* Force a depth recount on next call. */
+  /* Normal unwinds only reduce depth. A handler has a separate budget,
+  ** and a throwing trace may have materialized additional frames. */
+  if ((L->status == LUA_ERRERR || (LJ_HASJIT && tvref(g->jit_base))) &&
+      mref(L->tailcalls, int) != NULL)
+    mref(L->tailcalls, int)[-1] = LJ_FRAME_MAX;
 #endif
   L->status = LUA_OK;
 #if LJ_UNWIND_EXT

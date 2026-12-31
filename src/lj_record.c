@@ -864,6 +864,21 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 /* Record call. */
 void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
+#if LUA_COMPAT_FRAMELIMIT
+  /* Every physical GC64 frame needs at least two slots. Leave room for
+  ** the entire trace, including calls inlined before the next guard.
+  ** Deep calls execute in the interpreter, which checks the exact depth. */
+  {
+    const int limit = 2*LJ_FRAME_FIRST - LJ_MAX_JSLOTS;
+    TRef thread, stack, end;
+    if (J->L->base - tvref(J->L->stack) >= limit)
+      lj_trace_err(J, LJ_TRERR_STACKOV);
+    thread = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+    stack = emitir(IRT(IR_FLOAD, IRT_PGC), thread, IRFL_THREAD_STACK);
+    end = emitir(IRT(IR_ADD, IRT_PGC), stack, lj_ir_kint(J, limit*sizeof(TValue)));
+    emitir(IRTG(IR_ULT, IRT_PGC), REF_BASE, end);
+  }
+#endif
   rec_call_setup(J, func, nargs);
   /* Bump frame. */
   J->framedepth++;
