@@ -666,7 +666,8 @@ wrapper_cfunction:
 LUA_API int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar)
 {
   lj_Debug iar;
-  iar.i_ci = ar->i_ci;
+  memset(&iar, 0, sizeof(iar));
+  memcpy(&iar, ar, sizeof(lua_Debug));
   int res = lj_debug_getinfo(L, what, &iar, 0);
   memcpy(ar, &iar, sizeof(lua_Debug));
   return res;
@@ -677,7 +678,8 @@ LUA_API int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar)
 LUA_API int lua_getinfo_game(lua_State *L, const char *what, lua_Debug *ar)
 {
   lj_Debug iar;
-  iar.i_ci = ar->i_ci;
+  memset(&iar, 0, sizeof(iar));
+  memcpy(&iar, ar, sizeof(lua_Debug));
   iar.source = NULL;
   int res = lj_debug_getinfo(L, what, &iar, 0);
   if (res && iar.source != NULL && iar.source[0] == '@')
