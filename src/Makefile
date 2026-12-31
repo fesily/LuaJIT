@@ -87,6 +87,8 @@ BUILDMODE= mixed
 # Enable/disable these features as needed, but make sure you force a full
 # recompile with "make clean", followed by "make".
 XCFLAGS=
+# Opt-in side trace register coalescing (SysV x64, GC64, single number mode).
+#XCFLAGS+= -DLJ_OPT_SIDE_COALESCE
 #
 # Permanently disable the FFI extension to reduce the size of the LuaJIT
 # executable. But please consider that the FFI library is compiled-in,
