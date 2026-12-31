@@ -1120,10 +1120,18 @@ static void recff_format(jit_State *J, RecordFFData *rd, TRef hdr, int sbufx)
   /* Specialize to the format string. */
   emitir(IRTG(IR_EQ, IRT_STR), trfmt, lj_ir_kstr(J, fmt));
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
+#if LUA_COMPAT_STRFMT
+  fs.lua51 = !sbufx;
+#endif
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {  /* Parse format. */
-    TRef tra = sf == STRFMT_LIT ? 0 : J->base[++arg];
-    TRef trsf = lj_ir_kint(J, (int32_t)sf);
+    TRef tra, trsf;
     IRCallID id;
+    if (STRFMT_TYPE(sf) == STRFMT_ERR) {
+      recff_nyiu(J, rd);  /* Let the interpreter report the error. */
+      return;
+    }
+    tra = sf == STRFMT_LIT ? 0 : J->base[++arg];
+    trsf = lj_ir_kint(J, (int32_t)sf);
     switch (STRFMT_TYPE(sf)) {
     case STRFMT_LIT:
       tr = emitir(IRTG(IR_BUFPUT, IRT_PGC), tr,
@@ -1198,7 +1206,6 @@ static void recff_format(jit_State *J, RecordFFData *rd, TRef hdr, int sbufx)
 	tr = lj_ir_call(J, IRCALL_lj_strfmt_putfchar, tr, trsf, tra);
       break;
     case STRFMT_PTR:  /* NYI */
-    case STRFMT_ERR:
     default:
       recff_nyiu(J, rd);
       return;

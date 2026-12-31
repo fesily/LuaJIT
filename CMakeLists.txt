@@ -451,6 +451,14 @@ else()
 int main(void) { return 0; }
 ]=] LJ_OPT_TABLE_SWEEP_ON)
 endif()
+unset(LUA_COMPAT_STRFMT_ON CACHE)
+check_c_source_compiles([=[
+#include "lj_arch.h"
+#if !(LUA_COMPAT_STRFMT)
+#error "disabled"
+#endif
+int main(void) { return 0; }
+]=] LUA_COMPAT_STRFMT_ON)
 unset(LJ_OPT_JMPX_ON CACHE)
 CHECK_C_SOURCE_COMPILES("
 #include \"lj_arch.h\"
@@ -1097,6 +1105,28 @@ function(add_luajit_variant)
     set_tests_properties(${LJVAR_EXE_TARGET}_xload_barrier PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME ${LJVAR_EXE_TARGET}_xload_barrier_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${xload_test}")
+  endif()
+
+  if(LUA_COMPAT_STRFMT_ON)
+    set(_format51 "${LUAJIT_DIR}/test/compat51/format51.lua")
+    set(_format51_off)
+    if(LJ_HASJIT_1)
+      set(_format51_off -joff)
+      add_test(NAME ${LJVAR_EXE_TARGET}_compat51_format51_jit
+        COMMAND ${LJVAR_EXE_TARGET} -E -jon "${_format51}" jit)
+      set_tests_properties(${LJVAR_EXE_TARGET}_compat51_format51_jit PROPERTIES LABELS luajit_compat51)
+      if(LJ_HAS_JITUTIL)
+        add_test(NAME ${LJVAR_EXE_TARGET}_compat51_format51_dump
+          COMMAND ${LJVAR_EXE_TARGET} -E -jon "${LUAJIT_DIR}/test/compat51/format51_dump.lua"
+                  "${variant_vmdef_lua}" "${LUAJIT_DIR}/src/jit/dump.lua"
+                  "${variant_binary_dir}/format51.dump")
+        set_tests_properties(${LJVAR_EXE_TARGET}_compat51_format51_dump PROPERTIES
+          LABELS luajit_compat51 SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "VM handler failed")
+      endif()
+    endif()
+    add_test(NAME ${LJVAR_EXE_TARGET}_compat51_format51_interp
+      COMMAND ${LJVAR_EXE_TARGET} -E ${_format51_off} "${_format51}" interp)
+    set_tests_properties(${LJVAR_EXE_TARGET}_compat51_format51_interp PROPERTIES LABELS luajit_compat51)
   endif()
 
   set(pattern_test "${LUAJIT_DIR}/test/compat51/string_patterns.lua")

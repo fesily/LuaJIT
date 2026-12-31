@@ -16,6 +16,9 @@ typedef struct FormatState {
   const uint8_t *e;	/* End of format string. */
   const char *str;	/* Returned literal string. */
   MSize len;		/* Size of literal string. */
+#if LUA_COMPAT_STRFMT
+  uint8_t lua51;	/* Validate Lua string.format directives. */
+#endif
 } FormatState;
 
 /* Format types (max. 16). */
@@ -25,6 +28,8 @@ typedef enum FormatType {
 } FormatType;
 
 /* Format subtypes (bits are reused). */
+#define STRFMT_T_BADFLAGS	0x0010	/* STRFMT_ERR */
+#define STRFMT_T_BADDIGITS	0x0020	/* STRFMT_ERR */
 #define STRFMT_T_HEX	0x0010	/* STRFMT_UINT */
 #define STRFMT_T_OCT	0x0020	/* STRFMT_UINT */
 #define STRFMT_T_FP_A	0x0000	/* STRFMT_NUM */
@@ -80,6 +85,9 @@ static LJ_AINLINE void lj_strfmt_init(FormatState *fs, const char *p, MSize len)
 {
   fs->p = (const uint8_t *)p;
   fs->e = (const uint8_t *)p + len;
+#if LUA_COMPAT_STRFMT
+  fs->lua51 = 0;
+#endif
   /* Must be NUL-terminated. May have NULs inside, too. */
   lj_assertX(*fs->e == 0, "format not NUL-terminated");
 }

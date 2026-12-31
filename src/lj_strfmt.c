@@ -55,6 +55,13 @@ SFormat LJ_FASTCALL lj_strfmt_parse(FormatState *fs)
 	  else if (*p == '#') sf |= STRFMT_F_ALT;
 	  else break;
 	}
+#if LUA_COMPAT_STRFMT
+	/* Lua 5.1 allows at most five flags after '%', counting repeats. */
+	if (fs->lua51 && p - fs->p > 6) {
+	  fs->p = e;
+	  return STRFMT_ERR | STRFMT_T_BADFLAGS;
+	}
+#endif
 	if ((uint32_t)*p - '0' < 10) {  /* Parse width. */
 	  uint32_t width = (uint32_t)*p++ - '0';
 	  if ((uint32_t)*p - '0' < 10)
@@ -75,12 +82,26 @@ SFormat LJ_FASTCALL lj_strfmt_parse(FormatState *fs)
 	c = (uint32_t)*p - 'A';
 	if (LJ_LIKELY(c <= (uint32_t)('x' - 'A'))) {
 	  uint32_t sx = strfmt_map[c];
+#if LUA_COMPAT_STRFMT
+	  if (fs->lua51 && (sx == STRFMT_A || sx == STRFMT_P || *p == 'F'))
+	    sx = 0;
+#endif
 	  if (sx) {
 	    fs->p = p+1;
 	    return (sf | sx | ((c & 0x20) ? 0 : STRFMT_F_UPPER));
 	  }
 	}
 
+#if LUA_COMPAT_STRFMT
+	if (fs->lua51) {
+	  /* Include the offending byte, even a control byte or final NUL. */
+	  fs->len = (MSize)(p - fs->p) + 1;
+	  fs->p = e;
+	  /* A third digit in either field reaches the conversion slot. */
+	  if (lj_char_isdigit(*p)) return STRFMT_ERR | STRFMT_T_BADDIGITS;
+	  return STRFMT_ERR;
+	}
+#endif
 	/* Return error location. */
 	if (*p >= 32) p++;
 	fs->len = (MSize)(p - (const uint8_t *)fs->str);
@@ -420,16 +441,20 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
   GCstr *fmt = lj_lib_checkstr(L, arg);
   FormatState fs;
   SFormat sf;
-#if LUA_COMPAT_STRFMT
-  int lua51 = (arg == 1);  /* buffer:putf has a receiver before the format. */
-  char errfmt[3];
-#endif
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
+#if LUA_COMPAT_STRFMT
+  fs.lua51 = (arg == 1);  /* buffer:putf has a receiver. */
+#endif
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {
     if (sf == STRFMT_LIT) {
       lj_buf_putmem(sb, fs.str, fs.len);
-    } else if (sf == STRFMT_ERR) {
+    } else if (STRFMT_TYPE(sf) == STRFMT_ERR) {
 #if LUA_COMPAT_STRFMT
+      char errfmt[3];
+      if (sf & STRFMT_T_BADFLAGS)
+	lj_err_callermsg(L, "invalid format (repeated flags)");
+      if (sf & STRFMT_T_BADDIGITS)
+	lj_err_callermsg(L, "invalid format (width or precision too long)");
       errfmt[0] = '%';
       errfmt[1] = fs.len > 1 ? fs.str[fs.len-1] : '\0';
       errfmt[2] = '\0';
@@ -439,9 +464,17 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 		     strdata(lj_str_new(L, fs.str, fs.len)));
 #endif
     } else {
-      TValue *o = &L->base[arg++];
-      if (arg > narg)
+      TValue *o;
+      if (LJ_UNLIKELY(++arg > narg)) {
+#if LUA_COMPAT_STRFMT
+	/* DST reports a typed error after validating the directive. */
+	if (fs.lua51)
+	  lj_err_argt(L, arg, STRFMT_TYPE(sf) == STRFMT_STR ?
+		      LUA_TSTRING : LUA_TNUMBER);
+#endif
 	lj_err_arg(L, arg, LJ_ERR_NOVAL);
+      }
+      o = &L->base[arg-1];
       switch (STRFMT_TYPE(sf)) {
       case STRFMT_INT:
 	if (tvisint(o)) {
@@ -487,7 +520,7 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 	const char *s;
 	cTValue *mo;
 #if LUA_COMPAT_STRFMT
-	if (lua51 && !tvisbuf(o)) {
+	if (fs.lua51 && !tvisbuf(o)) {
 	  strfmt_putstr51(sb, sf, lj_lib_checkstr(L, arg));
 	  break;
 	}

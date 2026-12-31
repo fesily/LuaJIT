@@ -319,6 +319,24 @@ local function fmtfunc(func, pc)
   end
 end
 
+-- Lua 5.1 string.format rejects %p and %a. Keep these private to the dump.
+local format_ext = format
+if not pcall(format, "%p", {}) then
+  if package.preload["string.buffer"] then
+    local buf = require("string.buffer").new()
+    format_ext = function(fmt, k) return buf:putf(fmt, k):get() end
+  else
+    -- Without buffers, avoid invoking a user __tostring in a VM event.
+    local getmt = debug and debug.getmetatable
+    format_ext = function(fmt, k)
+      if type(k) == "number" then return format("%+.17g", k) end
+      local mt = getmt and getmt(k)
+      if not getmt or (mt and rawget(mt, "__tostring") != nil) then return "?" end
+      return tostring(k):match(": (.+)$") or "?"
+    end
+  end
+end
+
 local function formatk(tr, idx, sn)
   local k, t, slot = tracek(tr, idx)
   local tn = type(k)
@@ -330,21 +348,23 @@ local function formatk(tr, idx, sn)
       s = sn & 0x20000 != 0 ? "contpc" : "ftsz"
     elseif k == 2^52+2^51 then
       s = "bias"
+    elseif 0 < k and k < 0x1p-1026 then
+      s = format_ext("%+a", k)
     else
-      s = format(0 < k and k < 0x1p-1026 ? "%+a" : "%+.14g", k)
+      s = format("%+.14g", k)
     end
   elseif tn == "string" then
     s = format(#k > 20 ? '"%.20s"~' : '"%s"', gsub(k, "%c", ctlsub))
   elseif tn == "function" then
     s = fmtfunc(k)
   elseif tn == "table" then
-    s = format("{%p}", k)
+    s = "{"..format_ext("%p", k).."}"
   elseif tn == "userdata" then
+    local ptr = format_ext("%p", k)
     if t == 12 then
-      s = format("userdata:%p", k)
+      s = "userdata:"..ptr
     else
-      s = format("[%p]", k)
-      if s == "[NULL]" then s = "NULL" end
+      s = ptr == "NULL" ? ptr : "["..ptr.."]"
     end
   elseif t == 21 then -- int64_t
     s = sub(tostring(k), 1, -3)
