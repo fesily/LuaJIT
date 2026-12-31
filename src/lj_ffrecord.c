@@ -658,10 +658,6 @@ static void LJ_FASTCALL recff_math_unary(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_math_log(jit_State *J, RecordFFData *rd)
 {
   TRef tr = lj_ir_tonum(J, J->base[0]);
-#if LUA_COMPAT_MATH
-  /* PUC 5.1 math.log ignores extra arguments and has no base form. */
-  J->base[0] = emitir(IRTN(IR_FPMATH), tr, IRFPM_LOG);
-#else
   if (J->base[1]) {
 #ifdef LUAJIT_NO_LOG2
     uint32_t fpm = IRFPM_LOG;
@@ -677,7 +673,6 @@ static void LJ_FASTCALL recff_math_log(jit_State *J, RecordFFData *rd)
     tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_LOG);
   }
   J->base[0] = tr;
-#endif
   UNUSED(rd);
 }
 
@@ -736,46 +731,16 @@ static void LJ_FASTCALL recff_math_minmax(jit_State *J, RecordFFData *rd)
 
 static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
 {
-#if LUA_COMPAT_MATH
-  TRef tr, lo = 0, hi = 0, one = lj_ir_knum_one(J);
-  if (J->base[0]) {
-    /* Guard argument conversions and the interval before consuming a draw.
-    ** Fractional arguments may exit to the interpreter for truncation. */
-    if (J->base[1] && J->base[2]) { recff_nyi(J, rd); return; }
-    lo = J->base[1] ? lj_ir_tonumber(J, J->base[0]) : lj_ir_kint(J, 1);
-    hi = lj_ir_tonumber(J, J->base[J->base[1] != 0]);
-    if (!tref_isinteger(lo))
-      lo = emitir(IRTGI(IR_CONV), lo, IRCONV_INT_NUM|IRCONV_CHECK);
-    if (!tref_isinteger(hi))
-      hi = emitir(IRTGI(IR_CONV), hi, IRCONV_INT_NUM|IRCONV_CHECK);
-    emitir(IRTGI(IR_LE), lo, hi);
-    lo = lj_ir_tonum(J, lo);
-    hi = lj_ir_tonum(J, hi);
-  }
-  tr = lj_ir_call(J, IRCALL_lj_prng_pcg32, lj_ir_kptr(J, &J2G(J)->mathpcg),
-		  lj_ir_kptr(J, &J2G(J)->mathprng));
-#else
   GCudata *ud = udataV(&J->fn->c.upvalue[0]);
   TRef tr, one;
   lj_ir_kgc(J, obj2gco(ud), IRT_UDATA);  /* Prevent collection. */
   /* Embed only the stable address. Already compiled traces see hook changes. */
   tr = lj_ir_call(J, IRCALL_lj_prng_u64d, lj_ir_kptr(J, uddata(ud)),
 		  lj_ir_kptr(J, &J2G(J)->mathprng));
-#endif
 #if LJ_HASFFI
   /* The host random hook may read or modify FFI-accessible memory. */
   emitir(IRT(IR_XBAR, IRT_NIL), 0, 0);
 #endif
-#if LUA_COMPAT_MATH
-  if (hi) {
-    TRef span = emitir(IRTN(IR_SUB), hi, lo);
-    span = emitir(IRTN(IR_ADD), span, one);
-    tr = emitir(IRTN(IR_MUL), tr, span);
-    tr = emitir(IRTN(IR_FPMATH), tr, IRFPM_FLOOR);
-    tr = emitir(IRTN(IR_ADD), tr, lo);
-    tr = emitir(IRTN(IR_MIN), tr, hi);
-  }
-#else
   one = lj_ir_knum_one(J);
   tr = emitir(IRTN(IR_SUB), tr, one);
   if (J->base[0]) {
@@ -793,7 +758,6 @@ static void LJ_FASTCALL recff_math_random(jit_State *J, RecordFFData *rd)
       tr = emitir(IRTN(IR_ADD), tr, one);
     }
   }
-#endif
   J->base[0] = tr;
   UNUSED(rd);
 }
@@ -900,15 +864,6 @@ static TRef recff_string_start(jit_State *J, GCstr *s, int32_t *st, TRef tr,
   *st = start;
   return tr;
 }
-
-#if LUAJIT_ENABLE_LUA51COMPAT
-static void LJ_FASTCALL recff_string_len(jit_State *J, RecordFFData *rd)
-{
-  TRef str = lj_ir_tostr(J, J->base[0]);
-  J->base[0] = emitir(IRTI(IR_FLOAD), str, IRFL_STR_LEN);
-  UNUSED(rd);
-}
-#endif
 
 /* Handle string.byte (rd->data = 0) and string.sub (rd->data = 1). */
 static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
@@ -1165,29 +1120,10 @@ static void recff_format(jit_State *J, RecordFFData *rd, TRef hdr, int sbufx)
   /* Specialize to the format string. */
   emitir(IRTG(IR_EQ, IRT_STR), trfmt, lj_ir_kstr(J, fmt));
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
-#if LUA_COMPAT_STRFMT
-  fs.mode = !sbufx;
-#endif
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {  /* Parse format. */
-    TRef tra;
+    TRef tra = sf == STRFMT_LIT ? 0 : J->base[++arg];
     TRef trsf = lj_ir_kint(J, (int32_t)sf);
     IRCallID id;
-    if (sf == STRFMT_ERR) {
-      recff_nyiu(J, rd);
-      return;
-    }
-    if (sf == STRFMT_LIT) {
-      tra = 0;
-    } else {
-      arg++;
-#if LUA_COMPAT_STRFMT
-      if (!sbufx && arg >= (int)J->maxslot) {
-	recff_nyiu(J, rd);
-	return;
-      }
-#endif
-      tra = J->base[arg];
-    }
     switch (STRFMT_TYPE(sf)) {
     case STRFMT_LIT:
       tr = emitir(IRTG(IR_BUFPUT, IRT_PGC), tr,

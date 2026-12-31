@@ -936,9 +936,6 @@ typedef struct global_State {
   TValue registry2tv;	/* Anchor for the private registry. */
 #endif
   lua_PRNG mathprng;  /* Optional host source, separate from the VM PRNG. */
-#if LUA_COMPAT_MATH
-  uint64_t mathpcg;  /* Shared by coroutines, independent of the VM PRNG. */
-#endif
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

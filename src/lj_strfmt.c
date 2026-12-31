@@ -32,100 +32,9 @@ static const uint8_t strfmt_map[('x'-'A')+1] = {
   0,STRFMT_O,STRFMT_P,STRFMT_Q,0,STRFMT_S,0,STRFMT_U,0,0,STRFMT_X
 };
 
-#if LUA_COMPAT_STRFMT
-/* PUC 5.1 scanformat/str_format validation for string.format. */
-static SFormat lj_strfmt_parse51(FormatState *fs)
-{
-  const uint8_t *p = fs->p, *e = fs->e;
-  fs->str = (const char *)p;
-  fs->err = 0;
-  fs->errch = 0;
-  while (p < e) {
-    if (*p != '%') {
-      p++;
-      continue;
-    }
-    if (p + 1 < e && p[1] == '%') {
-      fs->p = p + 2;
-      fs->len = (MSize)(p - (const uint8_t *)fs->str) + 1;
-      return STRFMT_LIT;
-    }
-    if (p != (const uint8_t *)fs->str) {
-      fs->p = p;
-      fs->len = (MSize)(p - (const uint8_t *)fs->str);
-      return STRFMT_LIT;
-    }
-    {
-      const uint8_t *q = p + 1;
-      SFormat sf = 0;
-      int nflags = 0, ndig, c;
-      uint32_t width = 0, prec = 0, sc, sx;
-      while (q < e && *q && strchr("-+ #0", *q) != NULL) {
-	if (*q == '-') sf |= STRFMT_F_LEFT;
-	else if (*q == '+') sf |= STRFMT_F_PLUS;
-	else if (*q == '0') sf |= STRFMT_F_ZERO;
-	else if (*q == ' ') sf |= STRFMT_F_SPACE;
-	else if (*q == '#') sf |= STRFMT_F_ALT;
-	q++;
-	nflags++;
-      }
-      if (nflags >= 6) {
-	fs->err = 2;  /* repeated flags */
-	fs->p = e;
-	return STRFMT_ERR;
-      }
-      ndig = 0;
-      while (q < e && *q >= '0' && *q <= '9' && ndig < 2) {
-	width = width * 10 + (uint32_t)(*q++ - '0');
-	ndig++;
-      }
-      if (q < e && *q >= '0' && *q <= '9') {
-	fs->err = 1;  /* width or precision too long */
-	fs->p = e;
-	return STRFMT_ERR;
-      }
-      if (q < e && *q == '.') {
-	q++;
-	ndig = 0;
-	while (q < e && *q >= '0' && *q <= '9' && ndig < 2) {
-	  prec = prec * 10 + (uint32_t)(*q++ - '0');
-	  ndig++;
-	}
-	if (q < e && *q >= '0' && *q <= '9') {
-	  fs->err = 1;
-	  fs->p = e;
-	  return STRFMT_ERR;
-	}
-	sf |= ((prec + 1) << STRFMT_SH_PREC);
-      }
-      if (width)
-	sf |= (width << STRFMT_SH_WIDTH);
-      c = (q < e) ? (int)*q : 0;
-      sc = (uint32_t)c - 'A';
-      sx = (c && sc <= (uint32_t)('x' - 'A')) ? strfmt_map[sc] : 0;
-      if (sx && c != 'F' && sx != STRFMT_A && sx != STRFMT_PTR) {
-	fs->p = q + 1;
-	return (sf | sx | ((sc & 0x20) ? 0 : STRFMT_F_UPPER));
-      }
-      fs->err = 0;
-      fs->errch = (uint8_t)c;
-      fs->p = e;
-      return STRFMT_ERR;
-    }
-  }
-  fs->p = p;
-  fs->len = (MSize)(p - (const uint8_t *)fs->str);
-  return fs->len ? STRFMT_LIT : STRFMT_EOF;
-}
-#endif
-
 SFormat LJ_FASTCALL lj_strfmt_parse(FormatState *fs)
 {
   const uint8_t *p = fs->p, *e = fs->e;
-#if LUA_COMPAT_STRFMT
-  if (fs->mode)
-    return lj_strfmt_parse51(fs);
-#endif
   fs->str = (const char *)p;
   for (; p < e; p++) {
     if (*p == '%') {  /* Escape char? */
@@ -516,46 +425,23 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
   char errfmt[3];
 #endif
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
-#if LUA_COMPAT_STRFMT
-  fs.mode = lua51;
-#endif
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {
     if (sf == STRFMT_LIT) {
       lj_buf_putmem(sb, fs.str, fs.len);
     } else if (sf == STRFMT_ERR) {
 #if LUA_COMPAT_STRFMT
-      if (lua51) {
-	if (fs.err == 2)
-	  lj_err_callermsg(L, "invalid format (repeated flags)");
-	if (fs.err == 1)
-	  lj_err_callermsg(L, "invalid format (width or precision too long)");
-	errfmt[0] = '%';
-	errfmt[1] = fs.errch ? (char)fs.errch : '\0';
-	errfmt[2] = '\0';
-	lj_err_callerv(L, LJ_ERR_STRFMT, errfmt);
-      } else {
-	errfmt[0] = '%';
-	errfmt[1] = fs.len > 1 ? fs.str[fs.len-1] : '\0';
-	errfmt[2] = '\0';
-	lj_err_callerv(L, LJ_ERR_STRFMT, errfmt);
-      }
+      errfmt[0] = '%';
+      errfmt[1] = fs.len > 1 ? fs.str[fs.len-1] : '\0';
+      errfmt[2] = '\0';
+      lj_err_callerv(L, LJ_ERR_STRFMT, errfmt);
 #else
       lj_err_callerv(L, LJ_ERR_STRFMT,
 		     strdata(lj_str_new(L, fs.str, fs.len)));
 #endif
     } else {
-      TValue *o;
-#if LUA_COMPAT_STRFMT
-      if (lua51) {
-	arg++;
-	o = arg <= narg ? &L->base[arg-1] : (TValue *)niltv(L);
-      } else
-#endif
-      {
-	o = &L->base[arg++];
-	if (arg > narg)
-	  lj_err_arg(L, arg, LJ_ERR_NOVAL);
-      }
+      TValue *o = &L->base[arg++];
+      if (arg > narg)
+	lj_err_arg(L, arg, LJ_ERR_NOVAL);
       switch (STRFMT_TYPE(sf)) {
       case STRFMT_INT:
 	if (tvisint(o)) {

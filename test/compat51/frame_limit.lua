@@ -47,7 +47,7 @@ local function tail_lua(n)
   return tail_lua(n-1) + 1
 end
 local function tail_c(n)
-  if n == 0 then return string.len("") end
+  if n == 0 then return math.abs(0) end
   return tail_c(n-1) + 1
 end
 for _, fn in ipairs({tail_lua, tail_c}) do

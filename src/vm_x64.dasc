@@ -4569,11 +4569,6 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp >9
     |6:
     |.if JIT
-#if LUAJIT_ENABLE_LUA51COMPAT
-    |  // Library calls need the caller for argument errors in both modes.
-    |  cmp byte LFUNC:TMPR->ffid, FF_C
-    |  ja ->BC_CALLT_CFRAME
-#endif
     |  // Select by the Lua caller before its frame is overwritten.
     |  test dword [DISPATCH+DISPATCH_J(flags)], JIT_F_ON
     |  jz ->BC_CALLT_CFRAME

@@ -852,11 +852,10 @@ static void rec_frame_guard(jit_State *J, int capacity)
 #endif
 
 /* Record call setup. */
-static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
+static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
   RecordIndex ix;
   TValue *functv = &J->L->base[func];
-  GCfunc *fn;
   TRef kfunc, *fbase = &J->base[func];
   ptrdiff_t i;
 #if LUA_COMPAT_FRAMELIMIT
@@ -879,8 +878,7 @@ static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
     fbase[0] = ix.mobj;  /* Replace function. */
     functv = &ix.mobjv;
   }
-  fn = funcV(functv);
-  kfunc = rec_call_specialize(J, fn, fbase[0]);
+  kfunc = rec_call_specialize(J, funcV(functv), fbase[0]);
 #if LJ_FR2
   fbase[0] = kfunc;
   fbase[1] = TREF_FRAME;
@@ -888,11 +886,12 @@ static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   fbase[0] = kfunc | TREF_FRAME;
 #endif
   J->maxslot = (BCReg)nargs;
-  return fn;
 }
 
-static void rec_call_push(jit_State *J, BCReg func)
+/* Record call. */
+void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
+  rec_call_setup(J, func, nargs);
   /* Bump frame. */
   J->framedepth++;
   J->base += func+1+LJ_FR2;
@@ -901,26 +900,10 @@ static void rec_call_push(jit_State *J, BCReg func)
     lj_trace_err(J, LJ_TRERR_STACKOV);
 }
 
-/* Record call. */
-void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
-{
-  rec_call_setup(J, func, nargs);
-  rec_call_push(J, func);
-}
-
 /* Record tail call. */
 void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
-  GCfunc *fn = rec_call_setup(J, func, nargs);
-#if LUA_COMPAT_TAILCALL_CFRAME && LUAJIT_ENABLE_LUA51COMPAT
-  /* Mirror BC_CALLT_CFRAME for Lua callers, including resolved __call. */
-  if (isluafunc(J->fn) && isffunc(fn)) {
-    rec_call_push(J, func);
-    return;
-  }
-#else
-  UNUSED(fn);
-#endif
+  rec_call_setup(J, func, nargs);
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
     if (--J->framedepth < 0)

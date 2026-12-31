@@ -12,9 +12,6 @@ LJ_FUNC int LJ_FASTCALL lj_prng_seed_secure(PRNGState *rs);
 LJ_FUNC uint64_t LJ_FASTCALL lj_prng_u64(PRNGState *rs);
 LJ_FUNC uint64_t LJ_FASTCALL lj_prng_u64d(PRNGState *rs, const lua_PRNG *hook);
 
-LJ_FUNC void lj_prng_pcgseed(uint64_t *state, uint32_t seed);
-LJ_FUNC double LJ_FASTCALL lj_prng_pcg32(uint64_t *state, const lua_PRNG *hook);
-
 /* This is just the precomputed result of lib_math.c:random_seed(rs, 0.0). */
 static LJ_AINLINE void lj_prng_seed_fixed(PRNGState *rs)
 {

@@ -61,7 +61,7 @@ static void bcwrite_ktabk(BCWriteCtx *ctx, cTValue *o, int narrow)
     if (!LJ_DUALNUM && narrow) {  /* Narrow number constants to integers. */
       int64_t i64;
       int32_t k;
-      if (!tvismzero(o) && lj_num2int_check(numV(o), i64, k)) {
+      if (lj_num2int_check(numV(o), i64, k)) {  /* -0 is never a constant. */
 	*p++ = BCDUMP_KTAB_INT;
 	p = lj_strfmt_wuleb128(p, k);
 	ctx->sb.w = p;
@@ -271,7 +271,7 @@ static void bcwrite_knum(BCWriteCtx *ctx, GCproto *pt)
       if (!LJ_DUALNUM && o->u32.hi != LJ_KEYINDEX) {
 	/* Narrow number constants to integers. */
 	int64_t i64;
-	if (!tvismzero(o) && lj_num2int_check(numV(o), i64, k)) {
+	if (lj_num2int_check(numV(o), i64, k)) {  /* -0 is never a constant. */
 	save_int:
 	  p = lj_strfmt_wuleb128(p, 2*(uint32_t)k | ((uint32_t)k&0x80000000u));
 	  if (k < 0)

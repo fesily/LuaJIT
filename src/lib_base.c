@@ -918,13 +918,6 @@ LUALIB_API int luaopen_base(lua_State *L)
   newproxy_weaktable(L);  /* top-2. */
   LJ_LIB_REG(L, "_G", base);
   LJ_LIB_REG(L, LUA_COLIBNAME, coroutine);
-#if LJ_DS && LUAJIT_ENABLE_LUA51COMPAT
-  /* Lua 5.1 has no coroutine.isyieldable. */
-  lua_getglobal(L, LUA_COLIBNAME);
-  lua_pushnil(L);
-  lua_setfield(L, -2, "isyieldable");
-  lua_pop(L, 1);
-#endif
   return 2;
 }
 

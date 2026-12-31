@@ -1,10 +1,11 @@
-# Tail calls in Lua 5.1 compatibility mode
+# Interpreter-only tail-call compatibility
 
-On x64 GC64, the interpreter and recorder retain a Lua caller for a tail
-call to a built-in library function when `LUA_COMPAT_TAILCALL_CFRAME` and
-`LUAJIT_ENABLE_LUA51COMPAT` are enabled. This gives argument errors the
-same source line and function name with JIT on or off. Virtual tail
-counts and Lua 5.1 debug and hook guarantees remain interpreter-only.
+Date: 2026-10-19. Base: `f1eb755a` on `dontstarve`.
+
+Lua 5.1 tail-call compatibility is supported only in interpreted functions.
+Compiled traces retain ordinary LuaJIT tail-call optimization, without virtual
+tail counts or Lua 5.1 debug-frame/hook guarantees. Enabling these macros does
+not make compiled call chains compatible.
 
 ## Switches
 
@@ -12,8 +13,7 @@ counts and Lua 5.1 debug and hook guarantees remain interpreter-only.
 | --- | --- | --- |
 | `LUA_COMPAT_TAILCALL_COUNT` | `1` on x64 with `LUAJIT_ENABLE_LUA51COMPAT`, otherwise `0` | Interpreter counter array, virtual tail levels, tail-return hook events |
 | `LUA_COMPAT_TAILCALL_DEBUG` | `LUA_COMPAT_TAILCALL_COUNT` | Extended `debug.getinfo(..., "t").istailcall` support |
-| `LUA_COMPAT_TAILCALL_CFRAME` | `1` with `LJ_DS && LJ_TARGET_X64 && LJ_FR2`, otherwise `0` | Keep the Lua caller for interpreted C tails and, in 5.1 mode, for library tails in both execution modes. The trailing `RETM` forwards results. |
-| `LUA_COMPAT_FRAMELIMIT` | `1` on x64 GC64 with `LUA_COMPAT_TAILCALL_COUNT` | Check PUC 5.1 call-frame and C entry limits |
+| `LUA_COMPAT_TAILCALL_CFRAME` | `1` with `LJ_DS && LJ_TARGET_X64 && LJ_FR2`, otherwise `0` | An explicitly interpreted caller retains its frame for C/FF tails; trailing `RETM` forwards results and preserves local/upvalue lifetime |
 | `LUA_COMPAT_DYNAMIC_DISABLE_TAILCALL` | `LUAJIT_ENABLE_LUA51COMPAT` | Exposes `jit.disabletailcall(bool)`; affects subsequently parsed chunks |
 | `LUAJIT_DISABLE_TAILCALL` | Undefined | Defining it disables parser tail-call emission for all subsequently parsed source |
 
@@ -29,12 +29,13 @@ The second argument disables nested prototypes too; separately defined Lua
 callees need their own `jit.off` call. Existing compiled callers outside that
 interpreted chain have no Lua 5.1 virtual-frame guarantee.
 
-The x64 VM resolves `__call` before choosing the `CALLT` or `CALLMT` path.
+The x64 VM chooses the C/FF path using the Lua caller executing `CALLT/CALLMT`,
+including after `__call` resolution:
 
 | Caller policy | C/FF tail behavior |
 | --- | --- |
-| Engine on and caller permits JIT | Retain builtins (`ffid > FF_C`) in 5.1 mode. External C functions keep native replacement and stitching. |
-| Caller has `PROTO_NOJIT` | Retain the Lua caller and exclude it from recording |
+| Engine on and caller permits JIT | Native frame replacement during warmup, recording and compiled execution |
+| Caller has `PROTO_NOJIT` | Retain the Lua caller; the function is excluded from recording |
 | Engine off, for sites executed by the interpreter | Retain the Lua caller |
 | No-JIT build | Retain the Lua caller |
 | `CFRAME=0` | Stock native replacement in every mode |
@@ -75,26 +76,19 @@ before warming the chain, or use `jit.off(); jit.flush()`. Existing machine
 code does not acquire compatibility guarantees just because the engine was
 disabled. `PROTO_NOJIT` remains runtime state and is not serialized in dumps.
 
-## Frame limits and recording
+## Removed JIT code
 
-The initial PUC 5.1 CallInfo capacity allows 16,383 live calls. After
-the first overflow the limit is 19,999. A tail call needs a free record
-before the VM can replace the caller. Ordinary tail recursion therefore
-uses constant space. Vararg markers do not consume a separate record.
-When a call overflows, the handler runs with the doubled capacity. The
-VM trims it after unwinding enough frames to fit the normal limit.
+- Tail-count IR updates and the `THREAD_STACK`/`THREAD_TAILCALLS` FLOAD fields.
+- C/FF normal-call recording for `CALLT`/`CALLMT`.
+- RETM stitching, its continuation, result-count spill/normalization, trace
+  metadata, entry-side inheritance, linking and special snapshot restoration.
+- `IR_RETFV`, its x64 assembler and optimizer/snapshot barriers.
+- Production RETM diagnostics and the `LUAJIT_TEST_RETM` build switch.
 
-C re-entry has a separate limit of 200, including protected calls,
-callbacks and metamethods. Resuming a coroutine transfers the resumer's
-C depth while leaving the coroutine's Lua frame budget independent.
-The recorder guards inlined calls by stack size and checks the inherited
-depth for C re-entry. Near either limit, the interpreter counts live
-frames and reports the failing call site.
-
-Native external C tails keep `recff_c -> recff_nyi -> recff_stitch`.
-For retained builtins the recorder pushes a normal frame and records
-the existing `RETM`. Supported fast functions such as `math.abs` still
-compile. The bytecode encoding is unchanged.
+Native C-tail calls retain classic `recff_c -> recff_nyi -> recff_stitch`.
+Supported FF tails such as `math.abs` record directly. The recorder does not
+select or model the retained-frame path. The parser still emits tail calls;
+neither a new opcode nor a function compatibility flag is needed.
 
 The existing `UCLO` NYI boundary remains. With the retained-frame bytecode
 layout, the parser puts closing work after `CALLT`; the native recorder
@@ -112,9 +106,7 @@ its uncommitted diagnostic changes remain separate.
 
 ## Tests
 
-The compatibility suites check stack limits, nested protected calls,
-coroutine resumes and library argument errors with JIT on and off.
-The former JIT frame-parity tests check interpreter execution, including
+The former JIT frame-parity tests now check interpreter execution, including
 functions explicitly disabled while JIT is globally enabled. Native hooks,
 upvalue aliases, million-level queries and transactional stack OOM regressions
 remain covered. JIT cases check values and side effects, variable C result

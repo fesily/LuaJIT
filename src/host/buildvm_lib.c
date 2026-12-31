@@ -392,12 +392,6 @@ void emit_lib(BuildCtx *ctx)
 	  ok = LJ_OPT_TABLE_REMOVE;
 	else if (!strcmp(buf, "#if !LJ_OPT_TABLE_REMOVE"))
 	  ok = !LJ_OPT_TABLE_REMOVE;
-	else if (!strcmp(buf, "#if LUAJIT_ENABLE_LUA51COMPAT"))
-	  ok = LUAJIT_ENABLE_LUA51COMPAT;
-	else if (!strcmp(buf, "#if !LUAJIT_ENABLE_LUA51COMPAT"))
-	  ok = !LUAJIT_ENABLE_LUA51COMPAT;
-	else if (!strcmp(buf, "#if !LUA_COMPAT_MATH"))
-	  ok = !LUA_COMPAT_MATH;
 	else if (!strcmp(buf, "#if LJ_HASJIT"))
 	  ok = LJ_HASJIT;
 	else if (!strcmp(buf, "#if LJ_HASFFI"))

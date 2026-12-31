@@ -518,16 +518,6 @@ int main() { return 0; }
 #error \"not enabled\"
 #endif
 " LUA_COMPAT_STDLIB51_ON)
-foreach(_feature LUAJIT_ENABLE_LUA51COMPAT LUA_COMPAT_STRFMT)
-  unset(${_feature}_ON CACHE)
-  CHECK_C_SOURCE_COMPILES("
-#include \"lj_arch.h\"
-#if !${_feature}
-#error disabled
-#endif
-int main(void) { return 0; }
-" ${_feature}_ON)
-endforeach()
 set(CMAKE_REQUIRED_DEFINITIONS "${_lj_saved_req_defs}")
 IF(WIN32)
   SET(DASM_FLAGS ${DASM_FLAGS} -LN -D WIN)
@@ -1097,6 +1087,20 @@ function(add_luajit_variant)
     set_target_properties(${LJVAR_EXE_TARGET} PROPERTIES ENABLE_EXPORTS ON)
   endif()
 
+  if(LUA_COMPAT_FRAMELIMIT_ON)
+    set(_frame_limit "${LUAJIT_DIR}/test/compat51/frame_limit.lua")
+    set(_frame_limit_off)
+    if(LJ_HASJIT_1)
+      set(_frame_limit_off -joff)
+      add_test(NAME ${LJVAR_EXE_TARGET}_compat51_frame_limit_jit
+        COMMAND ${LJVAR_EXE_TARGET} -E -jon "${_frame_limit}" jit)
+      set_tests_properties(${LJVAR_EXE_TARGET}_compat51_frame_limit_jit PROPERTIES LABELS luajit_compat51)
+    endif()
+    add_test(NAME ${LJVAR_EXE_TARGET}_compat51_frame_limit_interp
+      COMMAND ${LJVAR_EXE_TARGET} -E ${_frame_limit_off} "${_frame_limit}" interp)
+    set_tests_properties(${LJVAR_EXE_TARGET}_compat51_frame_limit_interp PROPERTIES LABELS luajit_compat51)
+  endif()
+
   if(LJ_HAS_JITUTIL AND TARGET_LJARCH STREQUAL "x64")
     set(jmpx_test "${LUAJIT_DIR}/test/compat51/jmpx.lua"
         "${variant_vmdef_lua}" "${LUAJIT_DIR}/src/jit/bc.lua" ${_lj_jmpx_mode})
@@ -1263,8 +1267,8 @@ endforeach()
 
 foreach(_lj_compat51_case arg_bug function_args function_args_alloc
         function_args_closure function_args_debug function_args_main_chunk
-        getlocal_tail_frame load_eof_retry minmax stdlib51
-        str_escapes str_order51 str_intern_collide tailcall_debug)
+        getlocal_tail_frame load_eof_retry minmax stdlib51 str_escapes str_order51
+        str_intern_collide tailcall_debug)
   if(LUAJIT_DISABLE_JIT AND
       _lj_compat51_case MATCHES "^(function_args_alloc|str_order51)$")
     continue() # These unrelated scripts explicitly enable the JIT engine.
@@ -1276,8 +1280,7 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   if(NOT LUA_COMPAT_MINMAX_ON AND _lj_compat51_case STREQUAL "minmax")
     continue() # Requires LUA_COMPAT_MINMAX (x86/x64 with Lua 5.1 compat).
   endif()
-  if(NOT LUA_COMPAT_STDLIB51_ON AND
-      _lj_compat51_case STREQUAL "stdlib51")
+  if(NOT LUA_COMPAT_STDLIB51_ON AND _lj_compat51_case STREQUAL "stdlib51")
     continue() # Requires LJ_DS with LUA_COMPAT_MATH and LUA_COMPAT_SETN.
   endif()
   set(_lj_args)
@@ -1289,39 +1292,6 @@ foreach(_lj_compat51_case arg_bug function_args function_args_alloc
   set_tests_properties(luajit_compat51_${_lj_compat51_case} PROPERTIES
     WORKING_DIRECTORY ${LUAJIT_DIR}
     LABELS luajit_compat51)
-endforeach()
-
-# Exercise both engines in a clean CLI environment, including when the
-# caller has a custom LUA_CPATH. Only run feature-specific assertions when
-# the corresponding compatibility option is enabled.
-set(_lj_puc_cases)
-if(LUA_COMPAT_STDLIB51_ON AND LUAJIT_ENABLE_LUA51COMPAT_ON)
-  list(APPEND _lj_puc_cases puc51_surface)
-endif()
-if(LUA_COMPAT_FRAMELIMIT_ON)
-  list(APPEND _lj_puc_cases frame_limit)
-endif()
-foreach(_vm luajit luajit-arenagc)
-  foreach(_case IN LISTS _lj_puc_cases)
-    set(_modes interp)
-    if(LJ_HASJIT_1)
-      list(APPEND _modes jit)
-    endif()
-    foreach(_mode IN LISTS _modes)
-      set(_args -E)
-      if(_mode STREQUAL "jit")
-        list(APPEND _args -jon)
-      elseif(LJ_HASJIT_1)
-        list(APPEND _args -joff)
-      endif()
-      set(_test ${_vm}_compat51_${_case}_${_mode})
-      add_test(NAME ${_test} COMMAND ${_vm} ${_args}
-        "${LUAJIT_DIR}/test/compat51/${_case}.lua"
-        ${_mode} "$<BOOL:${LUA_COMPAT_STRFMT_ON}>" "$<BOOL:${LJ_HAS_JITUTIL}>"
-        "$<BOOL:${LUA_COMPAT_TAILCALL_CFRAME_ON}>")
-      set_tests_properties(${_test} PROPERTIES LABELS luajit_compat51)
-    endforeach()
-  endforeach()
 endforeach()
 
 # open_math.c checks that luaopen_math alone registers math.mod (PR #7).
