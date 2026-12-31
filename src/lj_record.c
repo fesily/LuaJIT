@@ -828,13 +828,41 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
   return kfunc;
 }
 
+#if LUA_COMPAT_FRAMELIMIT
+/* Every physical GC64 frame needs at least two slots. Leave room for
+** the entire trace. Deep calls execute in the interpreter, which checks
+** both PUC limits against the actual live frames. */
+static void rec_frame_guard(jit_State *J, int capacity)
+{
+  int inherited = capacity == LJ_FRAME_CMAX ? J->L->ccallbase : 0;
+  int limit = 2*(capacity - inherited) - LJ_MAX_JSLOTS;
+  TRef thread, stack, end;
+  if (J->L->base - tvref(J->L->stack) >= limit)
+    lj_trace_err(J, LJ_TRERR_STACKOV);
+  thread = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+  if (capacity == LJ_FRAME_CMAX) {
+    /* The same trace can run after a resume from a deeper caller. */
+    TRef base = emitir(IRT(IR_FLOAD, IRT_INT), thread, IRFL_THREAD_CCALLBASE);
+    emitir(IRTGI(IR_EQ), base, lj_ir_kint(J, inherited));
+  }
+  stack = emitir(IRT(IR_FLOAD, IRT_PGC), thread, IRFL_THREAD_STACK);
+  end = emitir(IRT(IR_ADD, IRT_PGC), stack, lj_ir_kint(J, limit*sizeof(TValue)));
+  emitir(IRTG(IR_ULT, IRT_PGC), REF_BASE, end);
+}
+#endif
+
 /* Record call setup. */
-static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
+static GCfunc *rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
   RecordIndex ix;
   TValue *functv = &J->L->base[func];
+  GCfunc *fn;
   TRef kfunc, *fbase = &J->base[func];
   ptrdiff_t i;
+#if LUA_COMPAT_FRAMELIMIT
+  int protected_call = J->fn->c.ffid == FF_pcall || J->fn->c.ffid == FF_xpcall;
+  rec_frame_guard(J, protected_call ? LJ_FRAME_CMAX : LJ_FRAME_FIRST);
+#endif
   (void)getslot(J, func); /* Ensure func has a reference. */
   for (i = 1; i <= nargs; i++)
     (void)getslot(J, func+LJ_FR2+i);  /* Ensure all args have a reference. */
@@ -851,7 +879,8 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
     fbase[0] = ix.mobj;  /* Replace function. */
     functv = &ix.mobjv;
   }
-  kfunc = rec_call_specialize(J, funcV(functv), fbase[0]);
+  fn = funcV(functv);
+  kfunc = rec_call_specialize(J, fn, fbase[0]);
 #if LJ_FR2
   fbase[0] = kfunc;
   fbase[1] = TREF_FRAME;
@@ -859,27 +888,11 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   fbase[0] = kfunc | TREF_FRAME;
 #endif
   J->maxslot = (BCReg)nargs;
+  return fn;
 }
 
-/* Record call. */
-void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
+static void rec_call_push(jit_State *J, BCReg func)
 {
-#if LUA_COMPAT_FRAMELIMIT
-  /* Every physical GC64 frame needs at least two slots. Leave room for
-  ** the entire trace, including calls inlined before the next guard.
-  ** Deep calls execute in the interpreter, which checks the exact depth. */
-  {
-    const int limit = 2*LJ_FRAME_FIRST - LJ_MAX_JSLOTS;
-    TRef thread, stack, end;
-    if (J->L->base - tvref(J->L->stack) >= limit)
-      lj_trace_err(J, LJ_TRERR_STACKOV);
-    thread = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
-    stack = emitir(IRT(IR_FLOAD, IRT_PGC), thread, IRFL_THREAD_STACK);
-    end = emitir(IRT(IR_ADD, IRT_PGC), stack, lj_ir_kint(J, limit*sizeof(TValue)));
-    emitir(IRTG(IR_ULT, IRT_PGC), REF_BASE, end);
-  }
-#endif
-  rec_call_setup(J, func, nargs);
   /* Bump frame. */
   J->framedepth++;
   J->base += func+1+LJ_FR2;
@@ -888,10 +901,26 @@ void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
     lj_trace_err(J, LJ_TRERR_STACKOV);
 }
 
+/* Record call. */
+void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
+{
+  rec_call_setup(J, func, nargs);
+  rec_call_push(J, func);
+}
+
 /* Record tail call. */
 void lj_record_tailcall(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
-  rec_call_setup(J, func, nargs);
+  GCfunc *fn = rec_call_setup(J, func, nargs);
+#if LUA_COMPAT_TAILCALL_CFRAME && LUAJIT_ENABLE_LUA51COMPAT
+  /* Mirror BC_CALLT_CFRAME for Lua callers, including resolved __call. */
+  if (isluafunc(J->fn) && isffunc(fn)) {
+    rec_call_push(J, func);
+    return;
+  }
+#else
+  UNUSED(fn);
+#endif
   if (frame_isvarg(J->L->base - 1)) {
     BCReg cbase = (BCReg)frame_delta(J->L->base - 1);
     if (--J->framedepth < 0)
@@ -1089,6 +1118,9 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 static BCReg rec_mm_prep(jit_State *J, ASMFunction cont)
 {
   BCReg s, top = cont == lj_cont_cat ? J->maxslot : curr_proto(J->L)->framesize;
+#if LUA_COMPAT_FRAMELIMIT
+  rec_frame_guard(J, LJ_FRAME_CMAX);
+#endif
 #if LJ_FR2
   J->base[top] = lj_ir_k64(J, IR_KNUM, u64ptr(contptr(cont)));
   J->base[top+1] = TREF_CONT;

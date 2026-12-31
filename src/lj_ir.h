@@ -190,6 +190,11 @@ IRFPMDEF(FPMENUM)
 } IRFPMathOp;
 
 /* FLOAD fields. */
+#if LUA_COMPAT_FRAMELIMIT
+#define IRFLDEF_FRAME(_) _(THREAD_CCALLBASE, offsetof(lua_State, ccallbase))
+#else
+#define IRFLDEF_FRAME(_)
+#endif
 #define IRFLDEF(_) \
   _(STR_LEN,	offsetof(GCstr, len)) \
   _(FUNC_ENV,	offsetof(GCfunc, l.env)) \
@@ -216,7 +221,8 @@ IRFPMDEF(FPMENUM)
   _(CDATA_INT,	sizeof(GCcdata)) \
   _(CDATA_INT64, sizeof(GCcdata)) \
   _(CDATA_INT64_4, sizeof(GCcdata) + 4) \
-  _(THREAD_STACK, offsetof(lua_State, stack))
+  _(THREAD_STACK, offsetof(lua_State, stack)) \
+  IRFLDEF_FRAME(_)
 
 typedef enum {
 #define FLENUM(name, ofs)	IRFL_##name,

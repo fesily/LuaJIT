@@ -1204,20 +1204,12 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LUA_COMPAT_TAILCALL_DEBUG LUA_COMPAT_TAILCALL_COUNT
 #endif
 
-/* 5.1 PCRC parity: a tail call to a C/fast function must not elide the caller
-** frame.  5.1's OP_TAILCALL only replaces the frame for Lua callees (PCRLUA);
-** for C callees it calls them normally and keeps the caller frame
-** (src/lua51/src/lvm.c:611-636).  With this switch on, BC_CALLT tests the
-** caller's JIT mode: when the engine is off, the caller has PROTO_NOJIT, or
-** this build has no JIT, C/FF callees run as a normal call. The trailing
-** BC_RETM (emitted by the parser) returns their results. JIT-eligible callers
-** use native frame replacement even during warmup, preserving C stitching
-** and direct fast-function recording. Lua callees always replace the frame.
-** Implemented by the x64+GC64 interpreter backend only (vm_x64.dasc, LJ_FR2);
-** all other backends (x86, x64 without GC64, arm, ...) keep stock semantics and
-** never emit the trailing BC_RETM. The JIT does not record retained C frames.
-** Default: on with LJ_DS.  Override -DLUA_COMPAT_TAILCALL_CFRAME=0 for stock
-** LuaJIT behavior (caller frame elided, C frame unnamed). */
+/* PUC 5.1 OP_TAILCALL keeps the caller for C callees. On x64 GC64,
+** BC_CALLT uses a normal call and a trailing BC_RETM for interpreted C
+** tails. With Lua 5.1 compatibility, builtins retain the caller even when
+** JIT-enabled, including during recording. External C functions still
+** use native replacement and stitching for JIT-eligible callers.
+** Override with -DLUA_COMPAT_TAILCALL_CFRAME=0 for stock LuaJIT tails. */
 #ifndef LUA_COMPAT_TAILCALL_CFRAME
 #if LJ_DS && LJ_TARGET_X64 && LJ_FR2
 #define LUA_COMPAT_TAILCALL_CFRAME 1
@@ -1244,7 +1236,9 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 ** After the first overflow restore_stack_limit trims to LUAI_MAXCALLS. */
 #define LJ_FRAME_FIRST 16383
 #define LJ_FRAME_MAX 19999
-#define LJ_FRAME_META 2  /* tailcalls[-2] capacity, [-1] depth upper bound. */
+#define LJ_FRAME_CMAX 200  /* LUAI_MAXCCALLS in PUC 5.1. */
+/* tailcalls[-3] C entry bound, [-2] CallInfo capacity, [-1] depth bound. */
+#define LJ_FRAME_META 3
 #undef LUAI_MAXSTACK
 #define LUAI_MAXSTACK 4500000
 #else

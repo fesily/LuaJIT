@@ -1317,7 +1317,8 @@ foreach(_vm luajit luajit-arenagc)
       set(_test ${_vm}_compat51_${_case}_${_mode})
       add_test(NAME ${_test} COMMAND ${_vm} ${_args}
         "${LUAJIT_DIR}/test/compat51/${_case}.lua"
-        ${_mode} "$<BOOL:${LUA_COMPAT_STRFMT_ON}>" "$<BOOL:${LJ_HAS_JITUTIL}>")
+        ${_mode} "$<BOOL:${LUA_COMPAT_STRFMT_ON}>" "$<BOOL:${LJ_HAS_JITUTIL}>"
+        "$<BOOL:${LUA_COMPAT_TAILCALL_CFRAME_ON}>")
       set_tests_properties(${_test} PROPERTIES LABELS luajit_compat51)
     endforeach()
   endforeach()

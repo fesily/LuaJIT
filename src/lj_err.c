@@ -780,11 +780,13 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
   global_State *g = G(L);
   lj_trace_abort(g);
 #if LUA_COMPAT_FRAMELIMIT
-  /* Normal unwinds only reduce depth. A handler has a separate budget,
-  ** and a throwing trace may have materialized additional frames. */
+  /* Normal unwinds only reduce depth. A throwing trace may have
+  ** materialized additional frames, so force a recount on the next call. */
   if ((L->status == LUA_ERRERR || (LJ_HASJIT && tvref(g->jit_base))) &&
-      mref(L->tailcalls, int) != NULL)
+      mref(L->tailcalls, int) != NULL) {
+    mref(L->tailcalls, int)[-3] = LJ_FRAME_CMAX;
     mref(L->tailcalls, int)[-1] = LJ_FRAME_MAX;
+  }
 #endif
   L->status = LUA_OK;
 #if LJ_UNWIND_EXT
@@ -820,7 +822,7 @@ LJ_NOINLINE GCstr *lj_err_str(lua_State *L, ErrMsg em)
   return lj_str_newz(L, err2msg(em));
 }
 
-LJ_NORET LJ_NOINLINE static void lj_err_err(lua_State *L)
+LJ_NORET LJ_NOINLINE void lj_err_err(lua_State *L)
 {
   setstrV(L, L->top++, lj_err_str(L, LJ_ERR_ERRERR));
   lj_err_throw(L, LUA_ERRERR);
@@ -915,13 +917,6 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_run(lua_State *L)
       lj_err_throw(L, LUA_ERRERR);
     }
     L->status = LUA_ERRERR;
-#if LUA_COMPAT_FRAMELIMIT
-    /* PUC 5.1 doubles the CallInfo capacity before raising "stack overflow",
-    ** so the error handler runs with the deep stack still live and has room
-    ** for its own frames.  Give the handler a fresh frame budget. */
-    if (mref(L->tailcalls, int) != NULL)
-      mref(L->tailcalls, int)[-1] = 0;
-#endif
     copyTV(L, top+LJ_FR2, top-1);
     copyTV(L, top-1, errfunc);
     if (LJ_FR2) setnilV(top++);

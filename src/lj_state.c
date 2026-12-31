@@ -137,9 +137,23 @@ static void resizestack(lua_State *L, MSize n)
 #endif
 }
 
+#if LUA_COMPAT_FRAMELIMIT
+static void frame_recount(lua_State *L);
+#endif
+
 /* Relimit stack after error, in case the limit was overdrawn. */
 void lj_state_relimitstack(lua_State *L)
 {
+#if LUA_COMPAT_FRAMELIMIT
+  int *tc = mref(L->tailcalls, int);
+  if (tc && tc[-2] > LJ_FRAME_MAX) {
+    /* An internal protected call (e.g. a trace abort in the error handler)
+    ** may unwind without releasing the overflowing Lua frames. */
+    frame_recount(L);
+    if (tc[-1] < LJ_FRAME_MAX)
+      tc[-2] = LJ_FRAME_MAX;
+  }
+#endif
   if (L->stacksize > LJ_STACK_MAXEX &&
       L->top-tvref(L->stack) < LJ_STACK_MAX - 1 - LJ_STACK_ERREX)
     resizestack(L, LJ_STACK_MAX);
@@ -209,27 +223,102 @@ void LJ_FASTCALL lj_state_growstack1(lua_State *L)
 }
 
 #if LUA_COMPAT_FRAMELIMIT
-/* Reconcile the call budget with the live stack. C calls and protected
-** calls consume CallInfo records too. Dummy and vararg markers do not. */
-LJ_FUNCA void lj_ds_frame_slow(lua_State *L)
+/* Reconcile both upper bounds with live frames. A Lua call of a C
+** function uses a CallInfo, but only re-entry (e.g. pcall, a callback
+** or a metamethod) consumes another luaD_call in PUC 5.1. */
+static void frame_recount(lua_State *L)
 {
   int *tc = mref(L->tailcalls, int);
   TValue *frame, *bot = tvref(L->stack) + LJ_FR2;
-  int depth = 0;
-  for (frame = L->base-1; frame > bot; frame = frame_prev(frame))
-    if (!frame_isvarg(frame) && frame_gc(frame) != obj2gco(L))
-      depth++;
+  int depth = 0, cdepth = L->ccallbase;
+  for (frame = L->base-1; frame > bot; frame = frame_prev(frame)) {
+    if (frame_isvarg(frame) || frame_gc(frame) == obj2gco(L))
+      continue;
+    depth++;
+    if (!frame_islua(frame)) {
+#if LJ_HASJIT
+      if (frame_iscont(frame) && frame_contf(frame) == lj_cont_stitch)
+	continue;
+#endif
+      cdepth++;
+    }
+  }
+  tc[-3] = cdepth;
   tc[-1] = depth;
-  if (depth > tc[-2]) {
-    frame = L->base-1;
-    tc[-2] = LJ_FRAME_MAX;
-    /* Attribute a direct Lua call to its caller. Keep protected frames in
-    ** the chain for finderrfunc and unwinding, hiding the unentered callee. */
-    if (frame_islua(frame))
+}
+
+/* PUC's auxresume calls lua_setlevel on every resume, including after a
+** yield. Only the C entry depth is inherited. The value stack is local. */
+static void frame_setlevel(lua_State *from, lua_State *to)
+{
+  frame_recount(from);
+  to->ccallbase = mref(from->tailcalls, int)[-3];
+  mref(to->tailcalls, int)[-3] = to->base == tvref(to->stack) + 1 + LJ_FR2 ?
+    to->ccallbase : LJ_FRAME_CMAX;
+}
+
+LUA_API void lua_setlevel(lua_State *from, lua_State *to)
+{
+  if (from != to) frame_setlevel(from, to);
+}
+
+/* lua_resume checks the limit before adding its own entry. */
+LJ_FUNCA int lj_ds_resume(lua_State *from, lua_State *to)
+{
+  frame_setlevel(from, to);
+  if (to->ccallbase < LJ_FRAME_CMAX)
+    return LUA_OK;
+  setstrV(to, to->base, lj_err_str(from, LJ_ERR_CSTKOV));
+  to->top = to->base + 1;
+  return LUA_ERRRUN;
+}
+
+/* PUC grows CallInfo before raising the error. Keep that capacity live
+** through recounts made by callbacks in the handler. The unwind path
+** trims it again once the live frames fit. */
+static LJ_NORET void frame_overflow(lua_State *L, int *tc)
+{
+  if (tc[-2] > LJ_FRAME_MAX)
+    lj_err_err(L);
+  tc[-2] = 2*tc[-2] + 1;
+  lj_err_stkov(L);
+}
+
+/* OP_TAILCALL allocates the callee before replacing the Lua caller. */
+LJ_FUNCA void lj_ds_tailcheck(lua_State *L)
+{
+  int *tc = mref(L->tailcalls, int);
+  frame_recount(L);
+  if (tc[-1] >= tc[-2])
+    frame_overflow(L, tc);
+}
+
+LJ_FUNCA void lj_ds_frame_slow(lua_State *L)
+{
+  int *tc = mref(L->tailcalls, int);
+  TValue *frame = L->base-1;
+  int coverflow;
+  frame_recount(L);
+  /* luaD_call reserves an extra eighth for the error handler. */
+  coverflow = !frame_islua(frame) && tc[-3] == LJ_FRAME_CMAX &&
+    L->status != LUA_ERRERR &&
+    !(frame_typep(frame) == FRAME_CP && cframe_canyield(L->cframe));
+  if (!frame_islua(frame) && tc[-3] >= LJ_FRAME_CMAX + LJ_FRAME_CMAX/8)
+    lj_err_err(L);
+  if (coverflow || tc[-1] > tc[-2]) {
+    /* Attribute the error to the caller. Keep protected frames linked for
+    ** finderrfunc and unwinding, hiding the unentered callee. */
+    if (frame_islua(frame)) {
       L->base = frame_prevl(frame) + 1;
-    else
+    } else if (frame_iscont(frame) && !frame_iscont_fficb(frame)) {
+      setcframe_pc(cframe_raw(L->cframe), frame_contpc(frame));
+      L->base = frame_prevd(frame) + 1;
+    } else {
       setframe_gc(frame - LJ_FR2, obj2gco(L), LJ_TTHREAD);
-    lj_err_stkov(L);
+    }
+    if (coverflow)
+      lj_err_msg(L, LJ_ERR_CSTKOV);
+    frame_overflow(L, tc);
   }
 }
 #endif
@@ -264,6 +353,8 @@ static void stack_init(lua_State *L1, lua_State *L)
     int *tc = lj_mem_newvec(L, L1->stacksize + LJ_FRAME_META, int) + LJ_FRAME_META;
     MSize i;
 #if LUA_COMPAT_FRAMELIMIT
+    L1->ccallbase = 0;
+    tc[-3] = 0;
     tc[-2] = LJ_FRAME_FIRST;
     tc[-1] = 0;
 #endif

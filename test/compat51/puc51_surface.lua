@@ -33,6 +33,13 @@ assert(table.concat(raw, ",") ==
 local range = {}
 for i = 1, 4 do range[i] = tostring(math.random(1, 1000)) end
 assert(table.concat(range, ",") == "531,19,681,819")
+-- Reseeding restarts the same stream shared across coroutines.
+math.randomseed(12345)
+local draw = coroutine.wrap(function()
+  for i = 1, 2 do coroutine.yield(math.random(1, 1000)) end
+end)
+assert(draw() == 525 and math.random(1, 1000) == 89)
+assert(draw() == 730 and math.random(1, 1000) == 825)
 math.randomseed(12345)
 assert(math.random(1.5) == 1)
 local r12 = math.random(1.5, 2.5)
@@ -130,6 +137,31 @@ assert(err_of(function() string.len({}) end)
   :find("bad argument #1 to 'len' (string expected, got table)", 1, true))
 assert(err_of(function() string.len() end)
   :find("bad argument #1 to 'len' (string expected, got no value)", 1, true))
+
+-- A library tail call keeps its Lua caller, including after a trace exit.
+if arg[4] ~= "0" then
+  local function len(x) return string.len(x) end
+  local function expanded(...) return string.len(...) end
+  local function log(x) return math.log(x) end
+  local function random(x) return math.random(x) end
+  local function fmt() return string.format("%s") end
+  local function info() return debug.getinfo(1, "t") end
+  local function check(fn, input, expected)
+    local ok, msg = pcall(fn, input)
+    local line = debug.getinfo(fn, "S").linedefined
+    assert(not ok and msg:find(":" .. line .. ": " .. expected, 1, true), msg)
+  end
+  for i = 1, 1000 do assert(len("abc") == 3 and log(1) == 0) end
+  for _, fn in ipairs({len, expanded}) do
+    check(fn, {}, "bad argument #1 to 'len' (string expected, got table)")
+  end
+  check(log, false, "bad argument #1 to 'log' (number expected, got boolean)")
+  check(random, 0, "bad argument #1 to 'random' (interval is empty)")
+  check(info, nil, "bad argument #2 to 'getinfo' (invalid option)")
+  if arg[2] ~= "0" then
+    check(fmt, nil, "bad argument #2 to 'format' (string expected, got no value)")
+  end
+end
 
 -- NaN sign parity (strtod +NaN vs -NaN; LuaJIT canonical arithmetic NaN).
 assert(tostring(tonumber("nan")) == "nan")

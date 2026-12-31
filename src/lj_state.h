@@ -17,6 +17,8 @@
 LJ_FUNC void lj_state_relimitstack(lua_State *L);
 #if LUA_COMPAT_FRAMELIMIT
 LJ_FUNCA void lj_ds_frame_slow(lua_State *L);
+LJ_FUNCA void lj_ds_tailcheck(lua_State *L);
+LJ_FUNCA int lj_ds_resume(lua_State *from, lua_State *to);
 #endif
 LJ_FUNC void lj_state_shrinkstack(lua_State *L, MSize used);
 LJ_FUNCA void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need);

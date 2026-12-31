@@ -1378,12 +1378,19 @@ LUA_API int lua_yield(lua_State *L, int nresults)
 
 LUA_API int lua_resume(lua_State *L, int nargs)
 {
-  if (L->cframe == NULL && L->status <= LUA_YIELD)
-    return lj_vm_resume(L,
-      L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
-      0, 0);
+  ErrMsg em = LJ_ERR_COSUSP;
+  if (L->cframe == NULL && L->status <= LUA_YIELD) {
+#if LUA_COMPAT_FRAMELIMIT
+    if (L->ccallbase >= LJ_FRAME_CMAX)
+      em = LJ_ERR_CSTKOV;
+    else
+#endif
+      return lj_vm_resume(L,
+	L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
+	0, 0);
+  }
   L->top = L->base;
-  setstrV(L, L->top, lj_err_str(L, LJ_ERR_COSUSP));
+  setstrV(L, L->top, lj_err_str(L, em));
   incr_top(L);
   return LUA_ERRRUN;
 }

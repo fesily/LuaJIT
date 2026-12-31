@@ -189,6 +189,7 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
   counts = mref(L->tailcalls, int);
   counts[oldsize-1] = 123;
 #if LUA_COMPAT_FRAMELIMIT
+  counts[-3] = 7;
   counts[-2] = LJ_FRAME_MAX;
   counts[-1] = 37;
 #endif
@@ -216,7 +217,7 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
 	    "failure preserves original counts");
 #endif
 #if LUA_COMPAT_FRAMELIMIT
-    require(counts[-2] == LJ_FRAME_MAX && counts[-1] == 37,
+    require(counts[-3] == 7 && counts[-2] == LJ_FRAME_MAX && counts[-1] == 37,
             "growth failure preserves frame budget");
 #endif
     require(lua_checkstack(L, 1000) == 1, "same state can retry growth");
@@ -231,7 +232,8 @@ static void exercise_growth(lua_State *L, Alloc *a, int failat)
 #if LUA_COMPAT_TAILCALL_COUNT
   require(mref(L->tailcalls, int)[oldsize-1] == 123, "growth preserves counts");
 #if LUA_COMPAT_FRAMELIMIT
-  require(mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
+  require(mref(L->tailcalls, int)[-3] == 7 &&
+          mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
           mref(L->tailcalls, int)[-1] == 37, "growth preserves frame budget");
 #endif
   for (i = oldsize; i < L->stacksize; i++)
@@ -294,6 +296,7 @@ static void shrink_case(int failat)
   counts = mref(L->tailcalls, int);
   counts[oldsize/4] = 123;
 #if LUA_COMPAT_FRAMELIMIT
+  counts[-3] = 7;
   counts[-2] = LJ_FRAME_MAX;
   counts[-1] = 37;
 #endif
@@ -310,7 +313,8 @@ static void shrink_case(int failat)
 	  "reached requested shrink allocation");
   check_pointers(L);
 #if LUA_COMPAT_FRAMELIMIT
-  require(mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
+  require(mref(L->tailcalls, int)[-3] == 7 &&
+          mref(L->tailcalls, int)[-2] == LJ_FRAME_MAX &&
           mref(L->tailcalls, int)[-1] == 37, "shrink preserves frame budget");
 #endif
   if (failat) {
@@ -347,7 +351,8 @@ static void check_initial_counts(lua_State *L)
   MSize i;
   require(tc != NULL, "initialized state owns counts");
 #if LUA_COMPAT_FRAMELIMIT
-  require(tc[-2] == LJ_FRAME_FIRST && tc[-1] == 0, "initial frame budget");
+  require(tc[-3] == 0 && tc[-2] == LJ_FRAME_FIRST && tc[-1] == 0,
+          "initial frame budget");
 #endif
   for (i = 0; i < L->stacksize; i++)
     require(tc[i] == 0, "initial counts cleared");

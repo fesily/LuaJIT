@@ -298,6 +298,12 @@
 |  mov [TMPR-4], ITYPEd
 |  cmp ITYPEd, [TMPR-8]
 |  ja ->vm_frame_slow
+|  test PCd, FRAME_TYPE
+|  jz >5
+|  add dword [TMPR-12], 1
+|  cmp dword [TMPR-12], LJ_FRAME_CMAX
+|  jae ->vm_frame_slow
+|5:
 |.endif
 |  ins_callt
 |.endmacro
@@ -1761,10 +1767,19 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp PC, RA
   |  jne <2
   |3:
+  |.if LUA_COMPAT_FRAMELIMIT
+  |  mov RB, RA
+  |  mov CARG1, SAVE_L
+  |  mov CARG2, TMP1
+  |  call extern lj_ds_resume
+  |  test eax, eax
+  |  jnz >3
+  |  mov RA, RB
+  |.endif
   |  mov CARG2, RA
   |  mov CARG1, TMP1
   |  call ->vm_resume			// (lua_State *L, TValue *base, 0, 0)
-  |
+  |3:
   |  mov L:RB, SAVE_L
   |  mov L:PC, TMP1
   |  mov BASE, L:RB->base
@@ -2686,15 +2701,18 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RDd, -LUA_ERRERR; jae >9	// Check for error from exit.
   |  mov L:RB, SAVE_L
 #if LUA_COMPAT_FRAMELIMIT
-  |  // Both direct links to the interpreter and snapshot exits can add
-  |  // frames. Bound their depth by slots/2. Above this range the guard
-  |  // in lj_record_call prevents compiled calls, so keep the exact budget.
+  |  // Direct links and snapshot exits can materialize frames. Bound
+  |  // both depths by slots/2, plus any C entries in the resuming thread.
   |  mov ITYPE, BASE
   |  sub ITYPE, L:RB->stack
   |  shr ITYPE, 4
+  |  mov TMPR, L:RB->tailcalls
+  |  mov RAd, L:RB->ccallbase
+  |  add RAd, ITYPEd
+  |  mov [TMPR-12], RAd
+  |  // rec_frame_guard excludes compiled calls above this range.
   |  cmp ITYPEd, LJ_FRAME_FIRST
   |  ja >8
-  |  mov TMPR, L:RB->tailcalls
   |  mov [TMPR-4], ITYPEd
   |8:
 #endif
@@ -4512,6 +4530,29 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov LFUNC:RB, [RA-16]
     |  checktp_nc LFUNC:RB, LJ_TFUNC, ->vmeta_call
     |->BC_CALLT_Z:
+    |.if LUA_COMPAT_FRAMELIMIT
+    |  // Check the transient callee before replacing the caller.
+    |  mov L:TMPR, SAVE_L
+    |  mov TMPR, L:TMPR->tailcalls
+    |  mov ITYPEd, [TMPR-4]
+    |  cmp ITYPEd, [TMPR-8]
+    |  jb >4
+    |  mov L:TMPR, SAVE_L
+    |  mov L:TMPR->base, BASE
+    |  lea ITYPE, [RA+NARGS:RD*8-8]
+    |  mov L:TMPR->top, ITYPE
+    |  mov TMP1d, NARGS:RDd
+    |  mov SAVE_PC, PC
+    |  mov CARG1, L:TMPR
+    |  call extern lj_ds_tailcheck
+    |  mov L:TMPR, SAVE_L
+    |  mov BASE, L:TMPR->base
+    |  mov NARGS:RDd, TMP1d
+    |  movzx RAd, PC_RA
+    |  lea RA, [BASE+RA*8+16]
+    |  mov KBASE, BASE
+    |4:
+    |.endif
     |  mov TMPR, RB
     |  cleartp TMPR
     |  cmp byte LFUNC:TMPR->ffid, 0	// FF_LUA == 0 (lj_obj.h:496)
@@ -4528,6 +4569,11 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  jmp >9
     |6:
     |.if JIT
+#if LUAJIT_ENABLE_LUA51COMPAT
+    |  // Library calls need the caller for argument errors in both modes.
+    |  cmp byte LFUNC:TMPR->ffid, FF_C
+    |  ja ->BC_CALLT_CFRAME
+#endif
     |  // Select by the Lua caller before its frame is overwritten.
     |  test dword [DISPATCH+DISPATCH_J(flags)], JIT_F_ON
     |  jz ->BC_CALLT_CFRAME

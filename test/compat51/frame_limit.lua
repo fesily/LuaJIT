@@ -39,6 +39,84 @@ end
 assert(pcall(vararg, 19995, true))
 overflow(pcall(vararg, 19996, true))
 
+-- PUC allocates a temporary CallInfo even when it replaces a Lua frame.
+-- Check the exact failing instruction for both Lua and C tail calls.
+local function leaf() return 0 end
+local function tail_lua(n)
+  if n == 0 then return leaf() end
+  return tail_lua(n-1) + 1
+end
+local function tail_c(n)
+  if n == 0 then return string.len("") end
+  return tail_c(n-1) + 1
+end
+for _, fn in ipairs({tail_lua, tail_c}) do
+  assert(pcall(fn, 19994))
+  local ok, msg = pcall(fn, 19995)
+  local line = debug.getinfo(fn, "S").linedefined + 1
+  assert(not ok and msg:find(":" .. line .. ": stack overflow", 1, true), msg)
+end
+
+-- Each nested protected call re-enters the VM. In the CLI two entries
+-- precede the outer pcall. Error handling still has room at the limit.
+local function nested(n)
+  if n == 0 then return 0 end
+  local ok, result = pcall(nested, n-1)
+  if not ok or type(result) ~= "number" then return result end
+  return result + 1
+end
+local remaining
+local function caught(e) return "caught " .. e end
+local function xnested()
+  if remaining == 0 then return 0 end
+  remaining = remaining - 1
+  local ok, result = xpcall(xnested, caught)
+  if not ok or type(result) ~= "number" then return result end
+  return result + 1
+end
+for _, n in ipairs({196, 197, 220, 196}) do
+  local ok, result = pcall(nested, n)
+  assert(ok and result == (n == 196 and n or "C stack overflow"), result)
+  remaining = n
+  ok, result = pcall(xnested)
+  assert(ok and result == (n == 196 and n or "caught C stack overflow"), result)
+end
+
+-- Metamethods also re-enter through luaD_call, from a Lua source line.
+local function index(t, n)
+  if n == 0 then return 0 end
+  return t[n-1] + 1
+end
+local object = setmetatable({}, {__index = index})
+local function lookup(n) return object[n] end
+assert(pcall(lookup, 195))
+local ok, msg = pcall(lookup, 196)
+local line = debug.getinfo(index, "S").linedefined + 2
+assert(not ok and msg:find(":" .. line .. ": C stack overflow", 1, true), msg)
+
+-- A resumed thread inherits the resumer's C depth, even after a yield.
+-- The second resume comes through an extra pcall, the third does not.
+local co = coroutine.create(function()
+  for i = 1, 3 do coroutine.yield(nested(196)) end
+end)
+local function resume() return coroutine.resume(co) end
+local ok1, result = resume()
+assert(ok1 and result == 196)
+local outer, inner, value = pcall(resume)
+assert(outer and inner and value == "C stack overflow", value)
+ok1, result = resume()
+assert(ok1 and result == 196)
+
+-- Unlike luaD_call, lua_resume tests before adding its own entry.
+local function chain(n)
+  if n == 0 then return 0 end
+  local ok, result = coroutine.resume(coroutine.create(chain), n-1)
+  if not ok or type(result) ~= "number" then return result end
+  return result + 1
+end
+assert(chain(198) == 198)
+assert(chain(199) == "C stack overflow")
+
 -- The unentered protected callee must never supply a PC to the debugger.
 local function handler(err)
   assert(debug.getinfo(1, "f").func == handler)
@@ -60,9 +138,22 @@ for i = 1, 2 do
 end
 
 -- A traceback and a failing error handler must both unwind cleanly.
-local ok, msg = xpcall(function() return recurse(20500) end, debug.traceback)
+ok, msg = xpcall(function() return recurse(20500) end, debug.traceback)
 overflow(ok, msg)
 assert(msg:find("stack traceback", 1, true) and msg:find("...", 1, true))
+-- The temporary CallInfo capacity must survive a live-stack recount.
+local function recover(err)
+  for i = 1, 205 do
+    local success, n = pcall(recurse, 1)
+    assert(success and n == 1)
+  end
+  return "caught " .. err
+end
+ok, msg = xpcall(function() return recurse(20500) end, recover)
+local recurse_line = debug.getinfo(recurse, "S").linedefined + 2
+assert(not ok and msg:find("caught ", 1, true) and
+  msg:find(":" .. recurse_line .. ": stack overflow", 1, true), msg)
+overflow(pcall(recurse, 19996))
 ok, msg = xpcall(function() return recurse(20500) end, function() error("handler") end)
 assert(not ok and msg:find("error in error handling", 1, true), msg)
 assert(recurse(2) == 2)
