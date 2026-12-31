@@ -1005,6 +1005,11 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_OPT_STRING_PATTERNS LJ_DS
 #endif
 
+/* Store encodable stitched frame constants as x64 immediates. */
+#ifndef LJ_OPT_STITCH_IMM
+#define LJ_OPT_STITCH_IMM 0
+#endif
+
 #ifndef LJ_UNPACK_PATCH
 #define LJ_UNPACK_PATCH LUAJIT_ENABLE_LUA51COMPAT
 #endif

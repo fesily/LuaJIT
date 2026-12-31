@@ -73,6 +73,11 @@ if(DEFINED LJ_OPT_TABLE_REMOVE)
   list(APPEND CMAKE_REQUIRED_DEFINITIONS -DLJ_OPT_TABLE_REMOVE=${_lj_remove})
 endif()
 
+option(LJ_OPT_STITCH_IMM "Store stitched frame constants as x64 GC64 immediates." OFF)
+if(LJ_OPT_STITCH_IMM)
+  add_definitions(-DLJ_OPT_STITCH_IMM=1)
+endif()
+
 IF(LUAJIT_DISABLE_FFI)
   ADD_DEFINITIONS(-DLUAJIT_DISABLE_FFI)
 ENDIF()
@@ -393,6 +398,10 @@ check_c_source_compiles([=[
 #endif
 int main(void) { return 0; }
 ]=] LJ_HAS_JITUTIL)
+if(LJ_OPT_STITCH_IMM)
+  unset(LJ_GC64_1 CACHE)
+  LJ_TEST_ARCH_VALUE(LJ_GC64 1)
+endif()
 
 unset(LUA_COMPAT_ARG51_ON CACHE)
 check_c_source_compiles([=[
@@ -1105,6 +1114,10 @@ function(add_luajit_variant)
   if(LJ_HASJIT_1)
     add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_jit_off
       COMMAND ${LJVAR_EXE_TARGET} -joff "${pattern_test}")
+    if(LJ_OPT_STITCH_IMM AND LJ_TARGET_X64 AND LJ_GC64_1 AND LJ_HAS_JITUTIL)
+      add_test(NAME ${LJVAR_EXE_TARGET}_stitch_imm
+        COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/stitch_imm.lua")
+    endif()
     if(LJ_OPT_STRING_PATTERNS_ON AND LJ_HAS_JITUTIL)
       add_test(NAME ${LJVAR_EXE_TARGET}_string_patterns_ir
         COMMAND ${LJVAR_EXE_TARGET} "${LUAJIT_DIR}/test/test_jit_string_patterns.lua"
