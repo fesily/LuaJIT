@@ -1,6 +1,8 @@
 -- Check both the initial and post-overflow PUC 5.1 CallInfo limits.
 if arg[1] == "jit" then
   assert(jit.status())
+  -- Match a host that disables compilation for this chunk and its children.
+  jit.off(true, true)
   jit.opt.start("hotloop=5")
 end
 
@@ -182,4 +184,51 @@ local function deep(n)
   return deep(n-1) + a+b+c+d+e+f+g+h
 end
 assert(deep(7000) == 7000*36)
+
+if arg[1] == "jit" then
+  -- A separately loaded function can still record a loop above 150 stack
+  -- slots. Keeping the caller interpreted must not inhibit this trace.
+  local hot = assert(loadstring([[
+    local function inc(i) return i+1 end
+    local obj = setmetatable({}, {__index = function(_, i) return i+1 end})
+    return function()
+      local sum = 0
+      for i = 1, 1000 do
+        local ok, v = pcall(inc, i)
+        sum = sum + v + obj[i]
+      end
+      return sum
+    end
+  ]], "@frame_limit_hot.lua"))()
+  local function outer(n)
+    if n == 0 then return hot() end
+    return outer(n-1) + 1
+  end
+  local recorded = false
+  local function observe(event, _, fn)
+    if event == "stop" and fn == hot then recorded = true end
+  end
+  local attached, why = pcall(jit.attach, observe, "trace")
+  assert(outer(100) == 1003100)
+  if attached then
+    jit.attach(observe)
+    assert(recorded, "ordinary loop failed to compile under interpreted callers")
+  else
+    assert(why:find("vmevent API disabled", 1, true), why)
+  end
+
+  -- A deep trace can exit above the first frame limit. The next interpreted
+  -- call must see the materialized frames, even after a previous overflow.
+  local from_trace = assert(loadstring([[
+    local leaf = ...
+    local function dive(n)
+      if n == 0 then return leaf() + 1 end
+      return dive(n-1) + 1
+    end
+    return dive
+  ]], "@frame_limit_exit.lua"))(leaf)
+  assert(pcall(from_trace, 19994))
+  overflow(pcall(from_trace, 19995))
+  assert(recurse(2) == 2)
+end
 print("frame_limit: ok")

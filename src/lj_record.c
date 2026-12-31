@@ -828,29 +828,6 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
   return kfunc;
 }
 
-#if LUA_COMPAT_FRAMELIMIT
-/* Every physical GC64 frame needs at least two slots. Leave room for
-** the entire trace. Deep calls execute in the interpreter, which checks
-** both PUC limits against the actual live frames. */
-static void rec_frame_guard(jit_State *J, int capacity)
-{
-  int inherited = capacity == LJ_FRAME_CMAX ? J->L->ccallbase : 0;
-  int limit = 2*(capacity - inherited) - LJ_MAX_JSLOTS;
-  TRef thread, stack, end;
-  if (J->L->base - tvref(J->L->stack) >= limit)
-    lj_trace_err(J, LJ_TRERR_STACKOV);
-  thread = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
-  if (capacity == LJ_FRAME_CMAX) {
-    /* The same trace can run after a resume from a deeper caller. */
-    TRef base = emitir(IRT(IR_FLOAD, IRT_INT), thread, IRFL_THREAD_CCALLBASE);
-    emitir(IRTGI(IR_EQ), base, lj_ir_kint(J, inherited));
-  }
-  stack = emitir(IRT(IR_FLOAD, IRT_PGC), thread, IRFL_THREAD_STACK);
-  end = emitir(IRT(IR_ADD, IRT_PGC), stack, lj_ir_kint(J, limit*sizeof(TValue)));
-  emitir(IRTG(IR_ULT, IRT_PGC), REF_BASE, end);
-}
-#endif
-
 /* Record call setup. */
 static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
@@ -858,10 +835,6 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   TValue *functv = &J->L->base[func];
   TRef kfunc, *fbase = &J->base[func];
   ptrdiff_t i;
-#if LUA_COMPAT_FRAMELIMIT
-  int protected_call = J->fn->c.ffid == FF_pcall || J->fn->c.ffid == FF_xpcall;
-  rec_frame_guard(J, protected_call ? LJ_FRAME_CMAX : LJ_FRAME_FIRST);
-#endif
   (void)getslot(J, func); /* Ensure func has a reference. */
   for (i = 1; i <= nargs; i++)
     (void)getslot(J, func+LJ_FR2+i);  /* Ensure all args have a reference. */
@@ -1101,9 +1074,6 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 static BCReg rec_mm_prep(jit_State *J, ASMFunction cont)
 {
   BCReg s, top = cont == lj_cont_cat ? J->maxslot : curr_proto(J->L)->framesize;
-#if LUA_COMPAT_FRAMELIMIT
-  rec_frame_guard(J, LJ_FRAME_CMAX);
-#endif
 #if LJ_FR2
   J->base[top] = lj_ir_k64(J, IR_KNUM, u64ptr(contptr(cont)));
   J->base[top+1] = TREF_CONT;

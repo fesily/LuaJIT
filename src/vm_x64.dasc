@@ -2701,8 +2701,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RDd, -LUA_ERRERR; jae >9	// Check for error from exit.
   |  mov L:RB, SAVE_L
 #if LUA_COMPAT_FRAMELIMIT
-  |  // Direct links and snapshot exits can materialize frames. Bound
-  |  // both depths by slots/2, plus any C entries in the resuming thread.
+  |  // A trace can materialize frames at any stack depth. Refresh both
+  |  // upper bounds even above the first limit so the next interpreter
+  |  // call can recount live frames. GC64 uses at least two slots per frame.
   |  mov ITYPE, BASE
   |  sub ITYPE, L:RB->stack
   |  shr ITYPE, 4
@@ -2710,11 +2711,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov RAd, L:RB->ccallbase
   |  add RAd, ITYPEd
   |  mov [TMPR-12], RAd
-  |  // rec_frame_guard excludes compiled calls above this range.
-  |  cmp ITYPEd, LJ_FRAME_FIRST
-  |  ja >8
   |  mov [TMPR-4], ITYPEd
-  |8:
 #endif
   |  mov MULTRES, RDd
   |  mov LFUNC:KBASE, [BASE-16]
