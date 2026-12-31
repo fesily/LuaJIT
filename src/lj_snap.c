@@ -21,6 +21,7 @@
 #include "lj_trace.h"
 #include "lj_snap.h"
 #include "lj_target.h"
+#include "lj_vm.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #include "lj_cdata.h"
@@ -1028,6 +1029,17 @@ const BCIns *lj_snap_restore(jit_State *J, void *exptr)
   }
 #if LJ_FR2
   L->base += (map[nent+LJ_BE] & 0xff);
+#if LUA_COMPAT_FRAMELIMIT
+  /* Only the frames materialized above the trace base are new. A trace
+  ** cannot return through an inherited protected call or continuation. */
+  {
+    TValue *f;
+    for (f = L->base-1; f > frame+LJ_FR2; f = frame_prev(f))
+      if (frame_ispcall(f) ||
+          (frame_iscont(f) && frame_contf(f) != lj_cont_stitch))
+        frame_cdepth(L)++;
+  }
+#endif
 #endif
   lj_assertJ(map + nent == flinks, "inconsistent frames in snapshot");
 

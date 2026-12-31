@@ -125,6 +125,20 @@ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
     }
     if (frame <= tvref(L->stack)+LJ_FR2)
       break;
+#if LUA_COMPAT_FRAMELIMIT
+    /* Pop entries only during cleanup. A yield keeps the live frames.
+    ** Rejected calls and synthetic continuations have no entry to pop. */
+    if (errcode && errcode != LUA_YIELD && frame_gc(frame) != obj2gco(L)) {
+      if (frame_isc(frame) || frame_ispcall(frame))
+        frame_cdepth(L)--;
+      else if (frame_iscont(frame) && !frame_iscont_fficb(frame)
+#if LJ_HASJIT
+               && frame_contf(frame) != lj_cont_stitch
+#endif
+      )
+        frame_cdepth(L)--;
+    }
+#endif
     switch (frame_typep(frame)) {
     case FRAME_LUA:  /* Lua frame. */
     case FRAME_LUAP:
@@ -780,11 +794,10 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_throw(lua_State *L, int errcode)
   global_State *g = G(L);
   lj_trace_abort(g);
 #if LUA_COMPAT_FRAMELIMIT
-  /* Normal unwinds only reduce depth. A throwing trace may have
-  ** materialized additional frames, so force a recount on the next call. */
+  /* A throwing trace may have materialized additional frames.
+  ** Force a CallInfo recount on the next call. */
   if ((L->status == LUA_ERRERR || (LJ_HASJIT && tvref(g->jit_base))) &&
       mref(L->tailcalls, int) != NULL) {
-    mref(L->tailcalls, int)[-3] = LJ_FRAME_CMAX;
     mref(L->tailcalls, int)[-1] = LJ_FRAME_MAX;
   }
 #endif
@@ -844,7 +857,7 @@ LJ_NOINLINE void lj_err_mem(lua_State *L)
     if (LJ_UNLIKELY(L->top > tvref(L->maxstack))) {
       /* The current Lua frame violates the stack. Replace it with a dummy. */
       L->top = L->base;
-      setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+      frame_hide(L, L->base-1);
     }
   }
   setstrV(L, L->top++, lj_err_str(L, LJ_ERR_ERRMEM));
@@ -1045,6 +1058,9 @@ LJ_NOINLINE void lj_err_callermsg(lua_State *L, const char *msg)
 	/* Remove frame for FFI metamethods. */
 	if (frame_func(frame)->c.ffid >= FF_ffi_meta___index &&
 	    frame_func(frame)->c.ffid <= FF_ffi_meta___tostring) {
+#if LUA_COMPAT_FRAMELIMIT
+	  frame_cdepth(L)--;
+#endif
 	  L->base = pframe+1;
 	  L->top = frame;
 	  setcframe_pc(cframe_raw(L->cframe), frame_contpc(frame));

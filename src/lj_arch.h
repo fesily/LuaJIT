@@ -1245,7 +1245,7 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
 #define LJ_FRAME_FIRST 16383
 #define LJ_FRAME_MAX 19999
 #define LJ_FRAME_CMAX 200  /* LUAI_MAXCCALLS in PUC 5.1. */
-/* tailcalls[-3] C entry bound, [-2] CallInfo capacity, [-1] depth bound. */
+/* tailcalls[-3] live C depth, [-2] CallInfo capacity, [-1] depth bound. */
 #define LJ_FRAME_META 3
 #undef LUAI_MAXSTACK
 #define LUAI_MAXSTACK 4500000

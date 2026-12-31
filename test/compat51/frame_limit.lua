@@ -109,6 +109,45 @@ assert(outer and inner and value == "C stack overflow", value)
 ok1, result = resume()
 assert(ok1 and result == 196)
 
+-- Completed calls, failed calls and callback unwinds must give back their
+-- entries. At the CLI boundary a single leaked entry changes this result.
+local function worker()
+  while true do coroutine.yield(nested(196)) end
+end
+local poll = coroutine.wrap(worker)
+local function throw() error("abort", 0) end
+local function callback() return poll() end
+local function fail() return string.gsub("x", "x", throw) end
+local function noop() end
+for i = 1, 10 do
+  assert(pcall(noop))
+  assert(not pcall(false))
+  assert(not pcall(fail))
+end
+assert(poll() == 196)
+assert(string.gsub("x", "x", callback) == "C stack overflow")
+assert(poll() == 196)
+-- A fast function redispatches its existing protected frame to __tostring.
+local printable = setmetatable({}, {__tostring = callback})
+local success, text = pcall(tostring, printable)
+assert(success and text == "C stack overflow", text)
+assert(poll() == 196)
+
+-- LuaJIT permits a yield across pcall. Keep that suspended entry while
+-- replacing the resumer's contribution on each switch.
+local suspended = coroutine.wrap(function()
+  local function body()
+    for i = 1, 3 do coroutine.yield(nested(195)) end
+  end
+  assert(pcall(body))
+  return nested(196)
+end)
+assert(suspended() == 195)
+success, text = pcall(suspended)
+assert(success and text == "C stack overflow", text)
+assert(suspended() == 195)
+assert(suspended() == 196)
+
 -- Unlike luaD_call, lua_resume tests before adding its own entry.
 local function chain(n)
   if n == 0 then return 0 end
@@ -215,6 +254,33 @@ if arg[1] == "jit" then
     assert(recorded, "ordinary loop failed to compile under interpreted callers")
   else
     assert(why:find("vmevent API disabled", 1, true), why)
+  end
+
+  -- Exit a separate module's trace with a live pcall or __index above
+  -- the trace base. The blacklisted poll must inherit that entry exactly once.
+  local protected_exit, meta_exit = assert(loadstring([[
+    local poll = ...
+    local function step(i)
+      if i % 10 == 0 then return poll() end
+      return i+1
+    end
+    local obj = setmetatable({}, {__index = function(_, i) return step(i) end})
+    return function()
+      local ok, v
+      for i = 1, 300 do ok, v = pcall(step, i) end
+      assert(ok)
+      return v
+    end, function()
+      local v
+      for i = 1, 300 do v = obj[i] end
+      return v
+    end
+  ]], "@frame_limit_resume.lua"))(poll)
+  for i = 1, 6 do
+    assert(protected_exit() == "C stack overflow")
+    assert(poll() == 196)
+    assert(meta_exit() == "C stack overflow")
+    assert(poll() == 196)
   end
 
   -- A deep trace can exit above the first frame limit. The next interpreted

@@ -2840,6 +2840,28 @@ static void asm_stack_restore(ASMState *as, SnapShot *snap)
   SnapEntry *flinks = &as->T->snapmap[snap_nextofs(as->T, snap)-1-LJ_FR2];
 #endif
   MSize n, nent = snap->nent;
+#if LUA_COMPAT_FRAMELIMIT
+  /* A trace tail restores its last snapshot without lj_snap_restore.
+  ** GC64 frame links are constants. Exclude the base and the synthetic
+  ** continuation used for stitching. Emit nothing for plain Lua frames. */
+  int reentries = 0;
+  for (n = 0; n < nent; n++) {
+    SnapEntry sn = map[n];
+    if (snap_isframe(sn) && snap_slot(sn) > LJ_FR2) {
+      cTValue *f = ir_knum(IR(snap_ref(sn)));
+      if (frame_ispcall(f) || frame_iscont(f)) reentries++;
+    }
+  }
+  if (as->T->linktype == LJ_TRLINK_STITCH) reentries--;
+  lj_assertA(reentries >= 0, "missing stitch frame");
+  if (reentries) {
+    Reg tmp = ra_scratch(as, rset_exclude(RSET_GPR, RID_BASE));
+    emit_gmroi(as, XG_ARITHi(XOg_ADD), tmp, -3*(int32_t)sizeof(int), reentries);
+    emit_rmro(as, XO_MOV, tmp|REX_64, tmp, offsetof(lua_State, tailcalls));
+    emit_getgl(as, tmp, cur_L);
+    checkmclim(as);
+  }
+#endif
   /* Store the value of all modified slots to the Lua stack. */
   for (n = 0; n < nent; n++) {
     SnapEntry sn = map[n];

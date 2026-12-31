@@ -110,6 +110,20 @@ enum { LJ_CONT_TAILCALL, LJ_CONT_FFI_CALLBACK };  /* Special continuations. */
 #define frame_prev(f)		(frame_islua(f)?frame_prevl(f):frame_prevd(f))
 /* Note: this macro does not skip over FRAME_VARG. */
 
+#if LUA_COMPAT_FRAMELIMIT
+/* Live re-entries, including the depth inherited at the last resume. */
+#define frame_cdepth(L) (mref((L)->tailcalls, int)[-3])
+#endif
+
+/* Discard a live function on overflow, leaving its link for unwinding. */
+static LJ_AINLINE void frame_hide(lua_State *L, TValue *f)
+{
+#if LUA_COMPAT_FRAMELIMIT
+  if (!frame_islua(f) && !frame_isvarg(f)) frame_cdepth(L)--;
+#endif
+  setframe_gc(f - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+}
+
 #if LUA_COMPAT_TAILCALL_COUNT
 #define frame_tc_idx(L, f)	((MSize)((f) - tvref((L)->stack)))
 #define frame_tailcalls_raw(L, f) \

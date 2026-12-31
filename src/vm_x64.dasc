@@ -291,19 +291,19 @@
 |  mov dword [TMPR+ITYPE*4], 0
 |.endif
 |.if LUA_COMPAT_FRAMELIMIT
-|  // All calls count. Returns can only lower the real depth. Recount
-|  // when the conservative upper bound exhausts the current capacity.
+|  // Keep the CallInfo upper bound but balance C re-entries exactly.
+|  // Charge both before either limit can take the slow path.
 |  mov ITYPEd, [TMPR-4]
 |  add ITYPEd, 1
 |  mov [TMPR-4], ITYPEd
-|  cmp ITYPEd, [TMPR-8]
-|  ja ->vm_frame_slow
 |  test PCd, FRAME_TYPE
 |  jz >5
 |  add dword [TMPR-12], 1
 |  cmp dword [TMPR-12], LJ_FRAME_CMAX
 |  jae ->vm_frame_slow
 |5:
+|  cmp ITYPEd, [TMPR-8]
+|  ja ->vm_frame_slow
 |.endif
 |  ins_callt
 |.endmacro
@@ -533,6 +533,31 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |->vm_return:
   |  // BASE = base, RA = resultofs, RD = nresults+1 (= MULTRES), PC = return
+  |.if LUA_COMPAT_FRAMELIMIT
+  |  // Only non-Lua returns reach here. Synthetic continuations do not
+  |  // have a matching ins_call. Ordinary Lua returns stay untouched.
+  |  mov TMPRd, PCd
+  |  and TMPRd, FRAME_TYPEP
+  |  cmp TMPRd, FRAME_CONT
+  |  jne >7
+  |.if FFI
+  |  cmp aword [BASE-32], LJ_CONT_FFI_CALLBACK
+  |  jbe >8
+  |.endif
+  |  lea TMPR, [->cont_hook]
+  |  cmp [BASE-32], TMPR
+  |  je >8
+  |.if JIT
+  |  lea TMPR, [->cont_stitch]
+  |  cmp [BASE-32], TMPR
+  |  je >8
+  |.endif
+  |7:
+  |  mov L:TMPR, SAVE_L
+  |  mov TMPR, L:TMPR->tailcalls
+  |  sub dword [TMPR-12], 1
+  |8:
+  |.endif
   |  xor PC, FRAME_C
   |  test PCd, FRAME_TYPE
   |  jnz ->vm_returnp
@@ -2398,6 +2423,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  lea BASE, [BASE+RB*8-16]		// base = base - (RB+2)*8
   |  jmp ->vm_call_dispatch		// Resolve again for tailcall.
   |3:
+  |.if LUA_COMPAT_FRAMELIMIT
+  |  // The replacement reuses this entry. Dispatch will charge it again.
+  |  mov L:TMPR, SAVE_L
+  |  mov TMPR, L:TMPR->tailcalls
+  |  sub dword [TMPR-12], 1
+  |.endif
   |  mov RB, PC
   |  and RB, -8
   |  sub BASE, RB
@@ -2701,16 +2732,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RDd, -LUA_ERRERR; jae >9	// Check for error from exit.
   |  mov L:RB, SAVE_L
 #if LUA_COMPAT_FRAMELIMIT
-  |  // A trace can materialize frames at any stack depth. Refresh both
-  |  // upper bounds even above the first limit so the next interpreter
-  |  // call can recount live frames. GC64 uses at least two slots per frame.
+  |  // Refresh the CallInfo bound only. Snapshot restoration already
+  |  // accounted for C re-entries. GC64 uses at least two slots per frame.
   |  mov ITYPE, BASE
   |  sub ITYPE, L:RB->stack
   |  shr ITYPE, 4
   |  mov TMPR, L:RB->tailcalls
-  |  mov RAd, L:RB->ccallbase
-  |  add RAd, ITYPEd
-  |  mov [TMPR-12], RAd
   |  mov [TMPR-4], ITYPEd
 #endif
   |  mov MULTRES, RDd

@@ -194,7 +194,7 @@ void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need)
 	** dummy. This can happen when BC_IFUNCF is trying to grow the stack.
 	*/
 	L->top = L->base;
-	setframe_gc(L->base - 1 - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+	frame_hide(L, L->base-1);
       }
     }
     if (L->stacksize <= LJ_STACK_MAXEX) {
@@ -223,38 +223,25 @@ void LJ_FASTCALL lj_state_growstack1(lua_State *L)
 }
 
 #if LUA_COMPAT_FRAMELIMIT
-/* Reconcile both upper bounds with live frames. A Lua call of a C
-** function uses a CallInfo, but only re-entry (e.g. pcall, a callback
-** or a metamethod) consumes another luaD_call in PUC 5.1. */
+/* Only the CallInfo count is an upper bound. */
 static void frame_recount(lua_State *L)
 {
-  int *tc = mref(L->tailcalls, int);
   TValue *frame, *bot = tvref(L->stack) + LJ_FR2;
-  int depth = 0, cdepth = L->ccallbase;
-  for (frame = L->base-1; frame > bot; frame = frame_prev(frame)) {
-    if (frame_isvarg(frame) || frame_gc(frame) == obj2gco(L))
-      continue;
-    depth++;
-    if (!frame_islua(frame)) {
-#if LJ_HASJIT
-      if (frame_iscont(frame) && frame_contf(frame) == lj_cont_stitch)
-	continue;
-#endif
-      cdepth++;
-    }
-  }
-  tc[-3] = cdepth;
-  tc[-1] = depth;
+  int depth = 0;
+  for (frame = L->base-1; frame > bot; frame = frame_prev(frame))
+    if (!frame_isvarg(frame) && frame_gc(frame) != obj2gco(L))
+      depth++;
+  mref(L->tailcalls, int)[-1] = depth;
 }
 
 /* PUC's auxresume calls lua_setlevel on every resume, including after a
-** yield. Only the C entry depth is inherited. The value stack is local. */
+** yield. Replace only the inherited depth. Suspended frames, including
+** the coroutine's own resume entry, stay live across the switch. */
 static void frame_setlevel(lua_State *from, lua_State *to)
 {
-  frame_recount(from);
-  to->ccallbase = mref(from->tailcalls, int)[-3];
-  mref(to->tailcalls, int)[-3] = to->base == tvref(to->stack) + 1 + LJ_FR2 ?
-    to->ccallbase : LJ_FRAME_CMAX;
+  int depth = frame_cdepth(from);
+  frame_cdepth(to) += depth - to->ccallbase;
+  to->ccallbase = depth;
 }
 
 LUA_API void lua_setlevel(lua_State *from, lua_State *to)
@@ -298,7 +285,7 @@ LJ_FUNCA void lj_ds_frame_slow(lua_State *L)
   int *tc = mref(L->tailcalls, int);
   TValue *frame = L->base-1;
   int coverflow;
-  frame_recount(L);
+  if (tc[-1] > tc[-2]) frame_recount(L);
   /* luaD_call reserves an extra eighth for the error handler. */
   coverflow = !frame_islua(frame) && tc[-3] == LJ_FRAME_CMAX &&
     L->status != LUA_ERRERR &&
@@ -311,10 +298,11 @@ LJ_FUNCA void lj_ds_frame_slow(lua_State *L)
     if (frame_islua(frame)) {
       L->base = frame_prevl(frame) + 1;
     } else if (frame_iscont(frame) && !frame_iscont_fficb(frame)) {
+      tc[-3]--;
       setcframe_pc(cframe_raw(L->cframe), frame_contpc(frame));
       L->base = frame_prevd(frame) + 1;
     } else {
-      setframe_gc(frame - LJ_FR2, obj2gco(L), LJ_TTHREAD);
+      frame_hide(L, frame);
     }
     if (coverflow)
       lj_err_msg(L, LJ_ERR_CSTKOV);
@@ -578,6 +566,9 @@ LUA_API void lua_close(lua_State *L)
     hook_enter(g);
     L->status = LUA_OK;
     L->base = L->top = tvref(L->stack) + 1 + LJ_FR2;
+#if LUA_COMPAT_FRAMELIMIT
+    frame_cdepth(L) = L->ccallbase = 0;
+#endif
     L->cframe = NULL;
     if (lj_vm_cpcall(L, NULL, NULL, cpfinalize) == LUA_OK) {
       if (++i >= 10) break;

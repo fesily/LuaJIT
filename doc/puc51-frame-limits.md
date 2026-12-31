@@ -13,10 +13,13 @@ When a call overflows, the handler runs with the doubled capacity. The
 VM trims it after unwinding enough frames to fit the normal limit.
 
 C re-entry has a separate limit of 200, including protected calls,
-callbacks and metamethods. Resuming a coroutine transfers the resumer's
-C depth while leaving the coroutine's Lua frame budget independent.
+callbacks and metamethods. The interpreter counts live entries on calls,
+returns and error unwinds. Each resume replaces the previous resumer's
+contribution in constant time. This preserves suspended entries and keeps
+each coroutine's Lua frame budget independent.
 
 Compiled calls can cross a limit without raising an error inside the trace.
-On return to the interpreter, the VM refreshes both depth bounds from the
-restored stack, including the inherited C depth for C re-entry. Near either
-limit the interpreter recounts live frames before reporting an overflow.
+Snapshot restoration adds the newly materialized protected calls and
+metamethod continuations to the C depth. The interpreter refreshes the
+CallInfo upper bound on trace exit and recounts live frames when that
+bound runs out of room.
