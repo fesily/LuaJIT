@@ -538,9 +538,13 @@ void lj_tab_rehash_bykeys(lua_State *L, GCtab *t, GCtab *kt)
   t->hmask = tmp->hmask;
 #endif
   setmref(t->node, noderef(tmp->node));
+#if LJ_GC64
   setmref(t->freetop, noderef(tmp->freetop));
-  setmref(tmp->node, nilNode);
   setmref(tmp->freetop, nilNode);
+#else
+  /* Non-GC64 stores freetop in node[0]; transferring the node array keeps it. */
+#endif
+  setmref(tmp->node, nilNode);
   tmp->hmask = 0;
 #if LJ_OPT_HASH_COLO
   if (tab_inlinehash(t, oldnode)) return;

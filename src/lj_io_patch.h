@@ -34,7 +34,7 @@ LJ_IO_PATCH_STORAGE int (*lj_feof)(FILE* _Stream) LJ_IO_PATCH_DATA(feof);
 LJ_IO_PATCH_STORAGE int (*lj_fseeko)(FILE *__stream, off_t __off, int __whence) LJ_IO_PATCH_DATA(fseeko);
 LJ_IO_PATCH_STORAGE off_t (*lj_ftello)(FILE *_Stream) LJ_IO_PATCH_DATA(ftello);
 #elif LJ_TARGET_POSIX
-LJ_IO_PATCH_STORAGE int (*lj_fseeko)(FILE *__stream, __off_t __off, int __whence) LJ_IO_PATCH_DATA(fseeko);
+LJ_IO_PATCH_STORAGE int (*lj_fseeko)(FILE *__stream, __off64_t __off, int __whence) LJ_IO_PATCH_DATA(fseeko);
 LJ_IO_PATCH_STORAGE __off64_t (*lj_ftello)(FILE *_Stream) LJ_IO_PATCH_DATA(ftello);
 #elif _MSC_VER >= 1400
 LJ_IO_PATCH_STORAGE int (*lj_fseeki64)(
