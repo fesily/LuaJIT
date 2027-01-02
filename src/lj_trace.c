@@ -22,6 +22,7 @@
 #include "lj_iropt.h"
 #include "lj_mcode.h"
 #include "lj_trace.h"
+#include "lj_bbv.h"
 #include "lj_snap.h"
 #include "lj_gdbjit.h"
 #include "lj_record.h"
@@ -308,6 +309,11 @@ void lj_trace_initstate(global_State *g)
   jit_State *J = G2J(g);
   TValue *tv;
 
+  /* Embedders may select an engine before opening the jit library. */
+#define JIT_PARAMINIT(len, name, value)	J->param[JIT_P_##name] = (value);
+  JIT_PARAMDEF(JIT_PARAMINIT)
+#undef JIT_PARAMINIT
+
   /* Initialize aligned SIMD constants. */
   tv = LJ_KSIMD(J, LJ_KSIMD_ABS);
   tv[0].u64 = U64x(7fffffff,ffffffff);
@@ -359,6 +365,7 @@ void lj_trace_initstate(global_State *g)
 void lj_trace_freestate(global_State *g)
 {
   jit_State *J = G2J(g);
+  lj_bbv_free(J);
 #ifdef LUA_USE_ASSERT
   {  /* This assumes all traces have already been freed. */
     ptrdiff_t i;

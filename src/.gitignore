@@ -1,7 +1,10 @@
 luajit
+bbv_api
 luajit.h
 luajit_relver.txt
 lj_bcdef.h
+lj_bbv_x64.h
+lj_bbv_arm64.h
 lj_ffdef.h
 lj_libdef.h
 lj_recdef.h

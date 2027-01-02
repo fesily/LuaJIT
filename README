@@ -14,3 +14,6 @@ Please point your favorite browser to:
 
  doc/luajit.html
 
+This branch also provides an opt-in basic block versioning JIT. Run
+src/luajit -jbbv program.lua to select it or make test-bbv to run its
+tests. See doc/ext_jit.html#jit_bbv and doc/bbv.md (in Chinese).

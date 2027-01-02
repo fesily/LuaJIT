@@ -24,6 +24,7 @@
 #endif
 #include "lj_frame.h"
 #include "lj_dispatch.h"
+#include "lj_bbv.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #include "lj_ccall.h"

@@ -58,6 +58,17 @@ LJ_ASMF void lj_vm_rethook(void);
 LJ_ASMF void lj_vm_callhook(void);
 LJ_ASMF void lj_vm_profhook(void);
 LJ_ASMF void lj_vm_IITERN(void);
+#if LJ_HASBBV
+LJ_ASMF void lj_vm_bbvfunc(void);
+LJ_ASMF void lj_vm_bbvfuncv(void);
+LJ_ASMF void lj_vm_bbvloop(void);
+LJ_ASMF char lj_vm_bbvedge[];
+LJ_ASMF char lj_vm_bbvcall[];
+LJ_ASMF char lj_vm_bbvret[];
+LJ_ASMF char lj_vm_bbvexit[];
+LJ_ASMF char lj_vm_bbvinterp[];
+LJ_ASMF char lj_vm_bbvslow[];
+#endif
 
 /* Trace exit handling. */
 LJ_ASMF char lj_vm_exit_handler[];

@@ -98,6 +98,18 @@ The following modes are defined:
 Turn the whole JIT compiler on or off or flush the whole cache of compiled code.
 </p>
 
+<h3 id="mode_bbv"><tt>luaJIT_setmode(L, 0, LUAJIT_MODE_BBV|flag)</tt></h3>
+<p>
+<tt>LUAJIT_MODE_ON</tt> selects and enables the
+<a href="ext_jit.html#jit_bbv">basic block versioning JIT</a> and
+discards existing traces when switching engines. Check the return value
+for an unavailable backend or a failed switch. The selection applies to
+the entire Lua state, including coroutines.
+<tt>LUAJIT_MODE_OFF</tt> releases the block cache and selects the trace
+JIT, preserving the global on/off setting. <tt>LUAJIT_MODE_FLUSH</tt>
+resets only the block cache and its counters.
+</p>
+
 <h3 id="mode_func"><tt>luaJIT_setmode(L, idx, LUAJIT_MODE_FUNC|flag)</tt><br>
 <tt>luaJIT_setmode(L, idx, LUAJIT_MODE_ALLFUNC|flag)</tt><br>
 <tt>luaJIT_setmode(L, idx, LUAJIT_MODE_ALLSUBFUNC|flag)</tt></h3>

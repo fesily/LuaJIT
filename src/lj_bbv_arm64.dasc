@@ -1,0 +1,850 @@
+|// AArch64 GC64 backend for lazy basic block versioning.
+|// See Copyright Notice in luajit.h
+|
+|.arch arm64
+|.section guards, loads, body, slow
+|.actionlist bbv_actions
+|
+|// Same register convention as vm_arm64.dasc. No native stack frame.
+|.define BASE, x19
+|.define KBASE, x20
+|.define PC, x21
+|.define GLREG, x22
+|.define TISNUM, x24
+|.define TISNUMhi, x25
+|.define TISNIL, x26
+|.define BSTATE, x12
+|.define LINK, x13
+|.define COUNT, x17			// VM's RB, saved on every exit.
+|
+|.macro bti_jump
+|.if BRANCH_TRACK
+|  bti j
+|.endif
+|.endmacro
+|.macro inc64, reg, offset
+|  ldr x11, [reg, #offset]
+|  add x11, x11, #1
+|  str x11, [reg, #offset]
+|.endmacro
+|
+#define Dst (c->B)
+#define BBV_FPREG(s)	((int)(s) + 16)
+
+/* Materialize an address or literal without a branch-range constraint. */
+static void bbv_imm(BBVCompiler *c, int reg, uint64_t bits)
+{
+  |  movz Rx(reg), #(uint16_t)bits
+  if ((uint16_t)(bits >> 16)) {
+    |  movk Rx(reg), #(uint16_t)(bits>>16), lsl #16
+  }
+  if ((uint16_t)(bits >> 32)) {
+    |  movk Rx(reg), #(uint16_t)(bits>>32), lsl #32
+  }
+  if (bits >> 48) {
+    |  movk Rx(reg), #(uint16_t)(bits>>48), lsl #48
+  }
+}
+
+static int bbv_fget(BBVCompiler *c, BCReg slot, uint8_t t, int tmp)
+{
+  unsigned mask = BBV_FPMASK(slot);
+  if (t == BBV_INT) {
+    |  ldr w8, [BASE, #8*slot]
+    |  scvtf Rd(tmp), w8
+  } else if (mask) {
+    BBVVersion *v = c->v;
+    tmp = BBV_FPREG(slot);
+    if (!(v->regout & mask)) {
+      if (!(c->written & mask) && v->in[slot] == BBV_NUM) {
+	v->regin |= mask;
+      } else {
+	|  ldr Rd(tmp), [BASE, #8*slot]
+      }
+      v->regout |= mask;
+    }
+  } else {
+    |  ldr Rd(tmp), [BASE, #8*slot]
+  }
+  return tmp;
+}
+
+static void bbv_fput(BBVCompiler *c, BCReg slot, int reg)
+{
+  unsigned mask = BBV_FPMASK(slot);
+  bbv_def(c, slot, BBV_NUM);
+  if (mask) {
+    c->v->regout |= mask;
+    if (reg != BBV_FPREG(slot)) {
+      |  fmov Rd(BBV_FPREG(slot)), Rd(reg)
+    }
+  }
+  |  str Rd(reg), [BASE, #8*slot]
+}
+
+static void bbv_begin(BBVCompiler *c)
+{
+  |.body
+  |=>BBV_FAST:
+  |  bti_jump
+  |  ldrb w8, [GLREG, #BBV_OFS(global_State, hookmask)]
+  |  cbnz w8, =>BBV_POLL
+  bbv_imm(c, 8, (uintptr_t)c->v);
+  |  inc64 x8, BBV_OFS(BBVVersion, hits)
+  |  add COUNT, COUNT, #1
+}
+
+static void bbv_guard(BBVCompiler *c, BCReg slot, uint8_t t, int label)
+{
+  |  ldr x8, [BASE, #8*slot]
+  if (t == BBV_NUM) {
+    |  cmp x8, TISNUM
+    |  bhs =>label
+  } else if (t == BBV_INT) {
+    |  cmp TISNUMhi, x8, lsr #32
+    |  bne =>label
+  } else {
+    |  asr x8, x8, #47
+    |  cmn x8, #(int)t+1
+    |  bne =>label
+  }
+}
+
+static void bbv_resume(BBVCompiler *c, const BCIns *pc, int slow)
+{
+  bbv_imm(c, 21, (uintptr_t)pc);
+  bbv_imm(c, 8, (uintptr_t)(slow ? lj_vm_bbvslow : lj_vm_bbvinterp));
+  |  br x8
+}
+
+static void bbv_fallback(BBVCompiler *c, const BCIns *pc)
+{
+  |  inc64 BSTATE, BBV_STAT(fallbacks)
+  bbv_resume(c, pc, 1);
+}
+
+static void bbv_jump(BBVCompiler *c, int n, const BCIns *pc)
+{
+  BBVLink *edge = &c->v->edge[n];
+  if (pc == c->start && bbv_implies(c->v, c->v, c->pt->framesize) &&
+      !(c->v->regin & ~c->v->regout)) {
+    c->v->self++;
+    |  b =>BBV_FAST
+    return;
+  }
+  bbv_linkinit(edge, pc, c->v);
+  bbv_imm(c, 13, (uintptr_t)edge);
+  |  ldr x8, [LINK, #BBV_OFS(BBVLink, dest.target)]
+  |  br x8
+}
+
+static void bbv_finish(BBVCompiler *c)
+{
+  BCReg i;
+  BBVVersion *v = c->v;
+  |.guards
+  if (v->nguard) {
+    |  bti_jump
+    for (i = 0; i < c->pt->framesize; i++)
+      if (v->in[i] != BBV_ANY) bbv_guard(c, i, v->in[i], BBV_MISS);
+  }
+  |.loads
+  |=>BBV_BODY:
+  if (v->regin) {
+    |  bti_jump
+    for (i = 0; i < BBV_FPSLOTS; i++) {
+      if (v->regin & (1u << i)) {
+	|  ldr Rd(BBV_FPREG(i)), [BASE, #8*i]
+      }
+    }
+  }
+  |.slow
+  if (v->nguard) {
+    |=>BBV_MISS:
+    |  inc64 BSTATE, BBV_STAT(misses)
+    bbv_imm(c, 13, (uintptr_t)&v->miss);
+    |  ldr x8, [LINK, #BBV_OFS(BBVLink, dest.target)]
+    |  br x8
+  }
+  |=>BBV_POLL:
+  |  str COUNT, [BSTATE, #BBV_STAT(executed)]
+  bbv_resume(c, c->start, 0);
+  for (i = 0; i < BBV_MAXINS; i++) {
+    if (c->exits[i]) {
+      |=>BBV_EXIT+i:
+      |  inc64 BSTATE, BBV_STAT(exits)
+      bbv_resume(c, c->start+i, 1);
+    }
+  }
+}
+
+static void bbv_constant(BBVCompiler *c, BCReg a, cTValue *tv)
+{
+  bbv_imm(c, 8, tv->u64);
+  |  str x8, [BASE, #8*a]
+  bbv_def(c, a, bbv_tag(tv));
+}
+
+static void bbv_move(BBVCompiler *c, BCReg a, BCReg d)
+{
+  |  ldr x8, [BASE, #8*d]
+  |  str x8, [BASE, #8*a]
+  bbv_def(c, a, bbv_type(c, d));
+}
+
+/* -- Arithmetic ---------------------------------------------------------- */
+
+static void bbv_fconst(BBVCompiler *c, BCReg k, uint8_t t, int reg)
+{
+  /* A comparison can address more constants than fit a scaled offset. */
+  if (k >= (t == BBV_INT ? 2048 : 4096)) {
+    bbv_imm(c, 8, proto_knumtv(c->pt, k)->u64);
+    if (t == BBV_INT) {
+      |  scvtf Rd(reg), w8
+    } else {
+      |  fmov Rd(reg), x8
+    }
+  } else if (t == BBV_INT) {
+    |  ldr w8, [KBASE, #8*k]
+    |  scvtf Rd(reg), w8
+  } else {
+    |  ldr Rd(reg), [KBASE, #8*k]
+  }
+}
+
+static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+{
+  int lhs, rhs, dst;
+  int kind = ((int)op - BC_ADDVN) / (BC_ADDNV - BC_ADDVN);
+  int arith = ((int)op - BC_ADDVN) % (BC_ADDNV - BC_ADDVN);
+  uint8_t left = bbv_number(c, b);
+  uint8_t right = kind == 2 ? bbv_number(c, k) :
+		  bbv_tag(proto_knumtv(c->pt, k));
+  if (!bbv_isnumber(left) || !bbv_isnumber(right)) return BBV_STOP;
+  if (left == BBV_INT && right == BBV_INT && arith != 3) {
+    int label = bbv_exitlabel(c);
+    if (kind == 1) {
+      |  ldr w8, [KBASE, #8*k]
+      |  ldr w9, [BASE, #8*b]
+    } else {
+      |  ldr w8, [BASE, #8*b]
+      if (kind == 2) {
+	|  ldr w9, [BASE, #8*k]
+      } else {
+	|  ldr w9, [KBASE, #8*k]
+      }
+    }
+    if (arith == 0) {
+      |  adds w8, w8, w9
+      |  bvs =>label
+    } else if (arith == 1) {
+      |  subs w8, w8, w9
+      |  bvs =>label
+    } else if (arith == 2) {
+      |  smull x8, w8, w9
+      |  cmp x8, x8, sxtw
+      |  bne =>label
+      |  mov w8, w8
+    } else {
+      |  cbz w9, =>label
+      |  sdiv w10, w8, w9
+      |  msub w8, w10, w9, w8
+      |  cbz w8, >1
+      |  eor w10, w8, w9
+      |  tbz w10, #31, >1
+      |  add w8, w8, w9
+      |1:
+    }
+    |  add x8, x8, TISNUM
+    |  str x8, [BASE, #8*a]
+    bbv_def(c, a, BBV_INT);
+    return BBV_NEXT;
+  }
+  if (kind == 1) {
+    bbv_fconst(c, k, right, 0);
+    lhs = 0;
+    rhs = bbv_fget(c, b, left, 1);
+  } else {
+    lhs = bbv_fget(c, b, left, 0);
+    if (kind == 2) {
+      rhs = bbv_fget(c, k, right, 1);
+    } else {
+      bbv_fconst(c, k, right, 1);
+      rhs = 1;
+    }
+  }
+  dst = a < BBV_FPSLOTS ? BBV_FPREG(a) : 0;
+  switch (arith) {
+  case 0:
+    |  fadd Rd(dst), Rd(lhs), Rd(rhs)
+    break;
+  case 1:
+    |  fsub Rd(dst), Rd(lhs), Rd(rhs)
+    break;
+  case 2:
+    |  fmul Rd(dst), Rd(lhs), Rd(rhs)
+    break;
+  case 3:
+    |  fdiv Rd(dst), Rd(lhs), Rd(rhs)
+    break;
+  default:  /* Match the VM's rounding, without a fused operation. */
+    |  fdiv d2, Rd(lhs), Rd(rhs)
+    |  frintm d2, d2
+    |  fmul d2, d2, Rd(rhs)
+    |  fsub Rd(dst), Rd(lhs), d2
+    break;
+  }
+  bbv_fput(c, a, dst);
+  return BBV_NEXT;
+}
+
+static int bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+{
+  if (!bbv_require(c, b, BBV_INT) ||
+      (op != BC_BNOT && !bbv_require(c, k, BBV_INT)))
+    return BBV_STOP;
+  |  ldr w8, [BASE, #8*b]
+  if (op != BC_BNOT) {
+    |  ldr w9, [BASE, #8*k]
+  }
+  switch (op) {
+  case BC_BNOT:
+    |  mvn w8, w8
+    break;
+  case BC_BAND:
+    |  and w8, w8, w9
+    break;
+  case BC_BOR:
+    |  orr w8, w8, w9
+    break;
+  case BC_BXOR:
+    |  eor w8, w8, w9
+    break;
+  case BC_BSHL:
+    |  lsl w8, w8, w9
+    break;
+  case BC_BSHR:
+    |  lsr w8, w8, w9
+    break;
+  default:
+    |  asr w8, w8, w9
+    break;
+  }
+  |  add x8, x8, TISNUM
+  |  str x8, [BASE, #8*a]
+  bbv_def(c, a, BBV_INT);
+  return BBV_NEXT;
+}
+
+/* -- Branches ------------------------------------------------------------ */
+
+static void bbv_branchlabel(BBVCompiler *c, int label)
+{
+  |=>label:
+}
+
+static void bbv_truth(BBVCompiler *c, BCReg d, int invert)
+{
+  |  ldr x8, [BASE, #8*d]
+  |  asr x8, x8, #47
+  |  cmn x8, #-LJ_TISTRUECOND
+  if (invert) {
+    |  blo =>BBV_FALL
+  } else {
+    |  bhs =>BBV_FALL
+  }
+}
+
+static void bbv_order(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
+		      BCOp op)
+{
+  int lhs = bbv_fget(c, a, x, 0);
+  int rhs = bbv_fget(c, d, y, 1);
+  |  fcmp Rd(lhs), Rd(rhs)
+  /* Unordered is neither less-than nor less-than-or-equal. */
+  switch (op) {
+  case BC_ISLT:
+    |  bhs =>BBV_FALL
+    break;
+  case BC_ISGE:
+    |  blo =>BBV_FALL
+    break;
+  case BC_ISLE:
+    |  bhi =>BBV_FALL
+    break;
+  default:
+    |  bls =>BBV_FALL
+    break;
+  }
+}
+
+static void bbv_numeq(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
+		      int literal, int invert)
+{
+  int lhs = bbv_fget(c, a, x, 0), rhs = 1;
+  if (literal)
+    bbv_fconst(c, d, y, 1);
+  else
+    rhs = bbv_fget(c, d, y, 1);
+  |  fcmp Rd(lhs), Rd(rhs)
+  if (invert) {
+    |  beq =>BBV_FALL
+  } else {
+    |  bne =>BBV_FALL
+  }
+}
+
+static void bbv_checkcdata(BBVCompiler *c, BCReg a)
+{
+  int label = bbv_exitlabel(c);
+  |  ldr x8, [BASE, #8*a]
+  |  asr x8, x8, #47
+  |  cmn x8, #-LJ_TCDATA
+  |  beq =>label
+}
+
+static void bbv_raweq(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int invert)
+{
+  if (tv) {
+    bbv_imm(c, 8, tv->u64);
+  } else {
+    |  ldr x8, [BASE, #8*d]
+  }
+  |  ldr x9, [BASE, #8*a]
+  |  cmp x8, x9
+  if (invert) {
+    |  beq =>BBV_FALL
+  } else {
+    |  bne =>BBV_FALL
+  }
+}
+
+static void bbv_for(BBVCompiler *c, BCReg a, uint8_t t, int loop)
+{
+  if (t == BBV_INT) {
+    |  ldr x8, [BASE, #8*a]
+    |  ldr w9, [BASE, #8*a+8]
+    |  ldr w10, [BASE, #8*a+16]
+    if (loop) {
+      int label = bbv_exitlabel(c);
+      |  adds w8, w8, w10
+      |  bvs =>label
+      |  add x8, x8, TISNUM
+      |  str x8, [BASE, #8*a]
+    }
+    |  str x8, [BASE, #8*a+24]
+    |  tbnz w10, #31, >1
+    |  cmp w8, w9
+    |  bgt =>BBV_FALL
+    |  b =>BBV_TAKEN
+    |1:
+    |  cmp w9, w8
+    |  bgt =>BBV_FALL
+    bbv_def(c, a+FORL_EXT, t);
+  } else {
+    int idx = bbv_fget(c, a+FORL_IDX, t, 0);
+    int stop = bbv_fget(c, a+FORL_STOP, t, 1);
+    if (loop) {
+      int step = bbv_fget(c, a+FORL_STEP, t, 2);
+      |  fadd Rd(idx), Rd(idx), Rd(step)
+      bbv_fput(c, a+FORL_IDX, idx);
+    }
+    bbv_fput(c, a+FORL_EXT, idx);
+    |  ldr x8, [BASE, #8*a+16]
+    |  tbnz x8, #63, >1
+    |  fcmp Rd(idx), Rd(stop)
+    |  bhi =>BBV_FALL
+    |  b =>BBV_TAKEN
+    |1:
+    |  fcmp Rd(stop), Rd(idx)
+    |  bhi =>BBV_FALL
+  }
+}
+
+static void bbv_iter(BBVCompiler *c, BCReg a)
+{
+  |  ldr x8, [BASE, #8*a]
+  |  cmp x8, TISNIL
+  |  beq =>BBV_FALL
+  |  str x8, [BASE, #8*a-8]
+}
+
+static void bbv_itercall(BBVCompiler *c, BCReg a)
+{
+  |  add x8, BASE, #8*a
+  |  ldr x9, [x8, #-24]
+  |  ldp x10, x11, [x8, #-16]
+  |  str x9, [x8]
+  |  stp x10, x11, [x8, #16]
+}
+
+static void bbv_itern(BBVCompiler *c, BCReg a)
+{
+  int label = bbv_exitlabel(c);
+  bbv_imm(c, 21, (uintptr_t)c->pc);
+  |  ldrb w8, [PC]
+  |  cmp w8, #BC_ITERN
+  |  bne =>label
+  |  ldr w8, [BASE, #8*a-4]
+  bbv_imm(c, 9, LJ_KEYINDEX);
+  |  cmp w8, w9
+  |  bne =>label
+  |  ldr x8, [BASE, #8*a-16]
+  |  and x8, x8, #LJ_GCVMASK
+  |  ldr w9, [BASE, #8*a-8]
+  |  ldr w10, [x8, #BBV_OFS(GCtab, asize)]
+  |  ldr x14, [x8, #BBV_OFS(GCtab, array)]
+  |1:
+  |  cmp w9, w10
+  |  bhs >3
+  |  ldr x11, [x14, x9, lsl #3]
+  |  cmp x11, TISNIL
+  |  bne >2
+  |  add w9, w9, #1
+  |  b <1
+  |2:
+  |  add x15, x9, TISNUM
+  |  b >5
+  |3:
+  |  sub w15, w9, w10
+  |  ldr w11, [x8, #BBV_OFS(GCtab, hmask)]
+  |  cmp w15, w11
+  |  bhi =>BBV_FALL
+  |  ldr x14, [x8, #BBV_OFS(GCtab, node)]
+  |  mov x11, #sizeof(Node)
+  |  madd x14, x15, x11, x14
+  |  ldr x11, [x14, #BBV_OFS(Node, val)]
+  |  cmp x11, TISNIL
+  |  bne >4
+  |  add w9, w9, #1
+  |  b <3
+  |4:
+  |  ldr x15, [x14, #BBV_OFS(Node, key)]
+  |5:
+  |  add w9, w9, #1
+  |  str w9, [BASE, #8*a-8]
+  |  str x15, [BASE, #8*a]
+  |  str x11, [BASE, #8*a+8]
+}
+
+/* -- Table access -------------------------------------------------------- */
+
+/* x8 holds the table. x10 holds the address of its value slot. */
+static void bbv_tabbase(BBVCompiler *c, BCReg b, int global)
+{
+  if (global) {
+    |  ldr x8, [BASE, #-16]
+    |  and x8, x8, #LJ_GCVMASK
+    |  ldr x8, [x8, #BBV_OFS(GCfuncL, env)]
+  } else {
+    |  ldr x8, [BASE, #8*b]
+    |  and x8, x8, #LJ_GCVMASK
+  }
+}
+
+static void bbv_hash(BBVCompiler *c, BCReg k, int field, int store, int label)
+{
+  if (field) {
+    GCobj *s = proto_kgc(c->pt, ~(ptrdiff_t)k);
+    TValue tv;
+    setgcVraw(&tv, s, LJ_TSTR);
+    bbv_imm(c, 9, tv.u64);
+    bbv_imm(c, 10, gco2str(s)->sid);
+  } else {
+    |  ldr x9, [BASE, #8*k]
+    |  and x10, x9, #LJ_GCVMASK
+    |  ldr w10, [x10, #BBV_OFS(GCstr, sid)]
+  }
+  |  ldr w11, [x8, #BBV_OFS(GCtab, hmask)]
+  |  ldr x14, [x8, #BBV_OFS(GCtab, node)]
+  |  and w10, w10, w11
+  |  mov x11, #sizeof(Node)
+  |  madd x10, x10, x11, x14
+  |1:
+  |  ldr x11, [x10, #BBV_OFS(Node, key)]
+  |  cmp x11, x9
+  |  beq >2
+  |  ldr x10, [x10, #BBV_OFS(Node, next)]
+  |  cbnz x10, <1
+  if (store) {
+    |  b =>label
+  } else {
+    |  add x10, GLREG, #BBV_OFS(global_State, nilnode.val)
+  }
+  |2:
+}
+
+static void bbv_array(BBVCompiler *c, BCReg k, uint8_t key, int literal,
+		      int store, int label)
+{
+  if (literal) {
+    |  mov w9, #(int)k
+  } else if (key == BBV_INT) {
+    |  ldr w9, [BASE, #8*k]
+  } else {
+    |  ldr d0, [BASE, #8*k]
+    |  fcvtzs w9, d0
+    |  scvtf d1, w9
+    |  fcmp d0, d1
+    |  bne =>label
+  }
+  |  ldr w11, [x8, #BBV_OFS(GCtab, asize)]
+  |  ldr x10, [x8, #BBV_OFS(GCtab, array)]
+  |  cmp w9, w11
+  if (store) {
+    |  bhs =>label
+  } else {
+    |  bhs >4
+  }
+  |  add x10, x10, x9, lsl #3
+  if (!store) {
+    |5:
+    |.slow
+    |4:
+    |  ldr w11, [x8, #BBV_OFS(GCtab, hmask)]
+    |  cbnz w11, =>label
+    |  add x10, GLREG, #BBV_OFS(global_State, nilnode.val)
+    |  b <5
+    |.body
+  }
+}
+
+static void bbv_metacheck(BBVCompiler *c, int mm, int label)
+{
+  |  ldr x11, [x10]
+  |  cmp x11, TISNIL
+  |  bne >3
+  |  ldr x11, [x8, #BBV_OFS(GCtab, metatable)]
+  |  cbz x11, >3
+  |  ldrb w11, [x11, #BBV_OFS(GCtab, nomm)]
+  |  tbz w11, #mm, =>label
+  |3:
+}
+
+static void bbv_barriercheck(BBVCompiler *c, int label)
+{
+  |  ldrb w11, [x8, #BBV_OFS(GCtab, marked)]
+  |  tst w11, #LJ_GC_BLACK
+  |  bne =>label
+}
+
+static void bbv_store(BBVCompiler *c, BCReg a, int stringkey)
+{
+  if (stringkey) {
+    |  strb wzr, [x8, #BBV_OFS(GCtab, nomm)]
+  }
+  |  ldr x9, [BASE, #8*a]
+  |  str x9, [x10]
+}
+
+static void bbv_load(BBVCompiler *c, BCReg a)
+{
+  |  ldr x9, [x10]
+  |  str x9, [BASE, #8*a]
+}
+
+/* -- Calls and returns --------------------------------------------------- */
+
+static void bbv_vararg(BBVCompiler *c, BCReg a, BCReg count, BCReg fixed)
+{
+  |  ldr x8, [BASE, #-8]
+  |  add x9, BASE, #8*fixed+FRAME_VARG
+  |  sub x9, x9, x8
+  |  sub x10, BASE, #16
+  |  add x11, BASE, #8*a
+  |  mov w14, #(int)count
+  |1:
+  |  mov x8, TISNIL
+  |  cmp x9, x10
+  |  bhs >2
+  |  ldr x8, [x9], #8
+  |2:
+  |  str x8, [x11], #8
+  |  subs w14, w14, #1
+  |  bne <1
+}
+
+static void bbv_call(BBVCompiler *c, BCOp op, BCReg a, BCReg nargs)
+{
+  |  mov x28, #8*nargs
+  if (op == BC_CALLM || op == BC_CALLMT) {
+    |  ldr w8, [sp, #CFRAME_OFS_MULTRES]
+    |  add x28, x28, x8
+  }
+  |  sub x28, x28, #8
+  |  ldr x9, [BASE, #8*a]
+  |  and x2, x9, #LJ_GCVMASK
+  if (op == BC_CALLT || op == BC_CALLMT) {
+    int label = bbv_exitlabel(c);
+    |  ldrb w8, [x2, #BBV_OFS(GCfuncL, ffid)]
+    |  cbnz w8, =>label			// Fast functions may need the caller's KBASE.
+    |  inc64 BSTATE, BBV_STAT(tailcalls)
+    |  str x9, [BASE, #-16]
+    if (op == BC_CALLT && nargs <= 9) {
+      BCReg i;
+      for (i = 1; i < nargs; i++) {
+	|  ldr x8, [BASE, #8*(a+i+1)]
+	|  str x8, [BASE, #8*(i-1)]
+      }
+    } else {
+      |  cbz x28, >2
+      |  add x10, BASE, #8*a+16
+      |  mov x9, #0
+      |1:
+      |  ldr x8, [x10, x9]
+      |  str x8, [BASE, x9]
+      |  add x9, x9, #8
+      |  cmp x9, x28
+      |  blo <1
+      |2:
+    }
+  } else {
+    bbv_imm(c, 13, (uintptr_t)&c->v->edge[0]);
+    |  str LINK, [BSTATE, #BBV_OFS(BBVState, ret)]
+    |  add BASE, BASE, #8*a+16
+    bbv_imm(c, 21, (uintptr_t)(c->pc+1));
+    |  str PC, [BASE, #-8]
+  }
+  |  ldr PC, [x2, #BBV_OFS(GCfuncL, pc)]
+  bbv_imm(c, 8, (uintptr_t)lj_vm_bbvcall);
+  |  br x8
+}
+
+static void bbv_return(BBVCompiler *c, BCReg a, BCReg nres)
+{
+  BCReg i;
+  int label = bbv_exitlabel(c);
+  |  ldr PC, [BASE, #-8]
+  |  tst PC, #FRAME_TYPE
+  |  bne =>label
+  |  ldrb w8, [PC, #-1]
+  |  cmp w8, #(int)nres
+  |  bhi =>label
+  |  mov w8, #8*nres
+  |  str w8, [sp, #CFRAME_OFS_MULTRES]
+  for (i = 1; i < nres; i++) {
+    |  ldr x8, [BASE, #8*(a+i-1)]
+    |  str x8, [BASE, #8*(int)i-24]
+  }
+  bbv_imm(c, 8, (uintptr_t)lj_vm_bbvret);
+  |  br x8
+}
+
+/* -- Miscellaneous operations ------------------------------------------- */
+
+static void bbv_not(BBVCompiler *c, BCReg a, BCReg d)
+{
+  |  ldr x8, [BASE, #8*d]
+  |  asr x8, x8, #47
+  |  cmn x8, #-LJ_TISTRUECOND
+  |  cset x8, hs
+  |  add x8, x8, #1
+  |  mvn x8, x8, lsl #47
+  |  str x8, [BASE, #8*a]
+}
+
+static void bbv_neg(BBVCompiler *c, BCReg a, BCReg d, uint8_t t)
+{
+  if (t == BBV_INT) {
+    int label = bbv_exitlabel(c);
+    |  ldr w8, [BASE, #8*d]
+    |  negs w8, w8
+    |  bvs =>label
+    |  beq =>label
+    |  add x8, x8, TISNUM
+  } else {
+    |  ldr x8, [BASE, #8*d]
+    |  eor x8, x8, #U64x(80000000,00000000)
+  }
+  |  str x8, [BASE, #8*a]
+}
+
+static void bbv_strlen(BBVCompiler *c, BCReg a, BCReg d)
+{
+  |  ldr x8, [BASE, #8*d]
+  |  and x8, x8, #LJ_GCVMASK
+  |  ldr w8, [x8, #BBV_OFS(GCstr, len)]
+  |  add x8, x8, TISNUM
+  |  str x8, [BASE, #8*a]
+}
+
+static void bbv_tablen(BBVCompiler *c, BCReg a, BCReg d)
+{
+  int label = bbv_exitlabel(c);
+  |  ldr x8, [BASE, #8*d]
+  |  and x8, x8, #LJ_GCVMASK
+  if (LJ_52) {
+    |  ldr x9, [x8, #BBV_OFS(GCtab, metatable)]
+    |  cbnz x9, =>label
+  }
+  |  ldr w9, [x8, #BBV_OFS(GCtab, asize)]
+  |  cbz w9, >3
+  |  subs w9, w9, #1
+  |  beq >3
+  |  ldr x11, [x8, #BBV_OFS(GCtab, array)]
+  |  ldr x14, [x11, x9, lsl #3]
+  |  cmp x14, TISNIL
+  |  bne >3
+  |  mov w10, wzr
+  |1:
+  |  sub w14, w9, w10
+  |  cmp w14, #1
+  |  bls >2
+  |  add w14, w9, w10
+  |  lsr w14, w14, #1
+  |  ldr x15, [x11, x14, lsl #3]
+  |  cmp x15, TISNIL
+  |  csel w9, w14, w9, eq
+  |  csel w10, w14, w10, ne
+  |  b <1
+  |2:
+  |  mov w9, w10
+  |  b >4
+  |3:
+  |  ldr w10, [x8, #BBV_OFS(GCtab, hmask)]
+  |  cbnz w10, =>label
+  |4:
+  |  add x9, x9, TISNUM
+  |  str x9, [BASE, #8*a]
+}
+
+static void bbv_nil(BBVCompiler *c, BCReg a)
+{
+  |  str TISNIL, [BASE, #8*a]
+}
+
+static void bbv_uget(BBVCompiler *c, BCReg a, BCReg d)
+{
+  |  ldr x8, [BASE, #-16]
+  |  and x8, x8, #LJ_GCVMASK
+  |  ldr x8, [x8, #8*d+BBV_OFS(GCfuncL, uvptr)]
+  |  ldr x8, [x8, #BBV_OFS(GCupval, v)]
+  |  ldr x8, [x8]
+  |  str x8, [BASE, #8*a]
+}
+
+static void bbv_uset(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int gc)
+{
+  int label = bbv_exitlabel(c);
+  |  ldr x8, [BASE, #-16]
+  |  and x8, x8, #LJ_GCVMASK
+  |  ldr x8, [x8, #8*a+BBV_OFS(GCfuncL, uvptr)]
+  if (gc) {
+    |  ldrb w9, [x8, #BBV_OFS(GCupval, marked)]
+    |  tst w9, #LJ_GC_BLACK
+    |  bne =>label
+  }
+  |  ldr x8, [x8, #BBV_OFS(GCupval, v)]
+  |  sub x9, x8, BASE
+  |  cmp x9, #8*(int)c->pt->framesize
+  |  blo =>label
+  if (tv) {
+    bbv_imm(c, 9, tv->u64);
+  } else {
+    |  ldr x9, [BASE, #8*d]
+  }
+  |  str x9, [x8]
+}
+
+#undef BBV_FPREG
+#undef Dst

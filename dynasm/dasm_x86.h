@@ -45,18 +45,18 @@ enum {
 #define DASM_POS2BIAS(pos)	((pos)&0xff000000)
 #define DASM_SEC2POS(sec)	((sec)<<24)
 #define DASM_POS2SEC(pos)	((pos)>>24)
-#define DASM_POS2PTR(D, pos)	(D->sections[DASM_POS2SEC(pos)].rbuf + (pos))
+#define DASM_POS2PTR(D, pos) \
+  (D->sections[DASM_POS2SEC(pos)].buf + DASM_POS2IDX(pos))
 
 /* Action list type. */
 typedef const unsigned char *dasm_ActList;
 
 /* Per-section structure. */
 typedef struct dasm_Section {
-  int *rbuf;		/* Biased buffer pointer (negative section bias). */
-  int *buf;		/* True buffer pointer. */
+  int *buf;		/* Indexed only by section-local positions. */
   size_t bsize;		/* Buffer size in bytes. */
   int pos;		/* Biased buffer position. */
-  int epos;		/* End of biased buffer position - max single put. */
+  int epos;		/* Buffer capacity - max single put. */
   int ofs;		/* Byte offset into section. */
 } dasm_Section;
 
@@ -140,7 +140,6 @@ void dasm_setup(Dst_DECL, const void *actionlist)
   if (D->pclabels) memset((void *)D->pclabels, 0, D->pcsize);
   for (i = 0; i < D->maxsection; i++) {
     D->sections[i].pos = DASM_SEC2POS(i);
-    D->sections[i].rbuf = D->sections[i].buf - D->sections[i].pos;
     D->sections[i].ofs = 0;
   }
 }
@@ -165,17 +164,17 @@ void dasm_put(Dst_DECL, int start, ...)
   dasm_State *D = Dst_REF;
   dasm_ActList p = D->actionlist + start;
   dasm_Section *sec = D->section;
-  int pos = sec->pos, ofs = sec->ofs, mrm = -1;
+  int bias = DASM_POS2BIAS(sec->pos);
+  int pos = DASM_POS2IDX(sec->pos), ofs = sec->ofs, mrm = -1;
   int *b;
 
   if (pos >= sec->epos) {
     DASM_M_GROW(Dst, int, sec->buf, sec->bsize,
       sec->bsize + 2*DASM_MAXSECPOS*sizeof(int));
-    sec->rbuf = sec->buf - DASM_POS2BIAS(pos);
-    sec->epos = (int)sec->bsize/sizeof(int) - DASM_MAXSECPOS+DASM_POS2BIAS(pos);
+    sec->epos = (int)sec->bsize/sizeof(int) - DASM_MAXSECPOS;
   }
 
-  b = sec->rbuf;
+  b = sec->buf;
   b[pos++] = start;
 
   va_start(ap, start);
@@ -215,10 +214,11 @@ void dasm_put(Dst_DECL, int start, ...)
       switch (action) {
       case DASM_REL_LG:
       case DASM_IMM_LG:
-	n = *p++; pl = D->lglabels + n;
+	n = *p++;
+	pl = D->lglabels + (n <= 246 ? n : n-246);
 	/* Bkwd rel or global. */
 	if (n <= 246) { CK(n>=10||*pl<0, RANGE_LG); CKPL(lg, LG); goto putrel; }
-	pl -= 246; n = *pl;
+	n = *pl;
 	if (n < 0) n = 0;  /* Start new chain for fwd rel if label exists. */
 	goto linkrel;
       case DASM_REL_PC:
@@ -230,7 +230,7 @@ void dasm_put(Dst_DECL, int start, ...)
 	} else {
       linkrel:
 	  b[pos] = n;  /* Else link to rel chain, anchored at label. */
-	  *pl = pos;
+	  *pl = bias+pos;
 	}
 	pos++;
 	ofs += 4;  /* Maximum offset needed. */
@@ -244,8 +244,10 @@ void dasm_put(Dst_DECL, int start, ...)
       case DASM_LABEL_PC: pl = D->pclabels + va_arg(ap, int); CKPL(pc, PC);
       putlabel:
 	n = *pl;  /* n > 0: Collapse rel chain and replace with label pos. */
-	while (n > 0) { int *pb = DASM_POS2PTR(D, n); n = *pb; *pb = pos; }
-	*pl = -pos;  /* Label exists now. */
+	while (n > 0) {
+	  int *pb = DASM_POS2PTR(D, n); n = *pb; *pb = bias+pos;
+	}
+	*pl = -(bias+pos);  /* Label exists now. */
 	b[pos++] = ofs;  /* Store pass1 offset estimate. */
 	break;
       case DASM_ALIGN:
@@ -263,7 +265,7 @@ void dasm_put(Dst_DECL, int start, ...)
   }
 stop:
   va_end(ap);
-  sec->pos = pos;
+  sec->pos = bias+pos;
   sec->ofs = ofs;
 }
 #undef CK
@@ -297,9 +299,9 @@ int dasm_link(Dst_DECL, size_t *szp)
   /* Combine all code sections. No support for data sections (yet). */
   for (secnum = 0; secnum < D->maxsection; secnum++) {
     dasm_Section *sec = D->sections + secnum;
-    int *b = sec->rbuf;
-    int pos = DASM_SEC2POS(secnum);
-    int lastpos = sec->pos;
+    int *b = sec->buf;
+    int pos = 0;
+    int lastpos = DASM_POS2IDX(sec->pos);
 
     while (pos != lastpos) {
       dasm_ActList p = D->actionlist + b[pos++];
@@ -316,7 +318,7 @@ int dasm_link(Dst_DECL, size_t *szp)
 	    int lofs, lpos = b[pos];
 	    if (lpos < 0) goto noshrink;  /* Ext global? */
 	    lofs = *DASM_POS2PTR(D, lpos);
-	    if (lpos > pos) {  /* Fwd label: add cumulative section offsets. */
+	    if (lpos > DASM_SEC2POS(secnum)+pos) {  /* Fwd label. */
 	      int i;
 	      for (i = secnum; i < DASM_POS2SEC(lpos); i++)
 		lofs += D->sections[i].ofs;
@@ -398,7 +400,7 @@ int dasm_encode(Dst_DECL, void *buffer)
   for (secnum = 0; secnum < D->maxsection; secnum++) {
     dasm_Section *sec = D->sections + secnum;
     int *b = sec->buf;
-    int *endb = sec->rbuf + sec->pos;
+    int *endb = b ? b + DASM_POS2IDX(sec->pos) : NULL;
 
     while (b != endb) {
       dasm_ActList p = D->actionlist + *b++;

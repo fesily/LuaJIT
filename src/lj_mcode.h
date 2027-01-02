@@ -23,6 +23,12 @@ LJ_FUNC void lj_mcode_abort(jit_State *J);
 LJ_FUNC MCode *lj_mcode_patch(jit_State *J, MCode *ptr, int finish);
 LJ_FUNC_NORET void lj_mcode_limiterr(jit_State *J, size_t need);
 
+#if LJ_HASBBV
+LJ_FUNC MCode *lj_mcode_bbv_alloc(jit_State *J, size_t sz);
+LJ_FUNC int lj_mcode_bbv_protect(MCode *p, size_t sz, int write);
+LJ_FUNC void lj_mcode_bbv_free(MCode *p, size_t sz);
+#endif
+
 #define lj_mcode_commitbot(J, m)	(J->mcbot = (m))
 
 #endif

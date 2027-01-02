@@ -95,13 +95,14 @@ static void mcode_free(void *p, size_t sz)
   VirtualFree(p, 0, MEM_RELEASE);
 }
 
-static void mcode_setprot(jit_State *J, void *p, size_t sz, DWORD prot)
+static int mcode_trysetprot(void *p, size_t sz, int prot)
 {
 #if LUAJIT_SECURITY_MCODE != 0
   DWORD oprot;
-  if (!LJ_WIN_VPROTECT(p, sz, prot, &oprot)) mcode_protfail(J);
+  return LJ_WIN_VPROTECT(p, sz, (DWORD)prot, &oprot) != 0;
 #else
-  UNUSED(J); UNUSED(p); UNUSED(sz); UNUSED(prot);
+  UNUSED(p); UNUSED(sz); UNUSED(prot);
+  return 1;
 #endif
 }
 
@@ -147,18 +148,17 @@ static void mcode_free(void *p, size_t sz)
   munmap(p, sz);
 }
 
-static void mcode_setprot(jit_State *J, void *p, size_t sz, int prot)
+static int mcode_trysetprot(void *p, size_t sz, int prot)
 {
-#if LUAJIT_SECURITY_MCODE != 0
-#if MCMAP_CREATE
-  UNUSED(J); UNUSED(p); UNUSED(sz);
+#if LUAJIT_SECURITY_MCODE == 0
+  UNUSED(p); UNUSED(sz); UNUSED(prot);
+  return 1;
+#elif MCMAP_CREATE
+  UNUSED(p); UNUSED(sz);
   pthread_jit_write_protect_np((prot & PROT_EXEC));
-  return 0;
+  return 1;
 #else
-  if (mprotect(p, sz, prot)) mcode_protfail(J);
-#endif
-#else
-  UNUSED(J); UNUSED(p); UNUSED(sz); UNUSED(prot);
+  return mprotect(p, sz, prot) == 0;
 #endif
 }
 
@@ -167,6 +167,15 @@ static void mcode_setprot(jit_State *J, void *p, size_t sz, int prot)
 #error "Missing OS support for explicit placement of executable memory"
 
 #endif
+
+static void mcode_setprot(jit_State *J, void *p, size_t sz, int prot)
+{
+#if LUAJIT_SECURITY_MCODE != 0
+  if (!mcode_trysetprot(p, sz, prot)) mcode_protfail(J);
+#else
+  UNUSED(J); (void)mcode_trysetprot(p, sz, prot);
+#endif
+}
 
 #ifdef LUAJIT_MCODE_TEST
 /* Test wrapper for mcode allocation. DO NOT ENABLE in production! Try:
@@ -260,6 +269,27 @@ static void mcode_protect(jit_State *J, int prot)
 #endif
 
 /* -- MCode area allocation ----------------------------------------------- */
+
+#if LJ_HASBBV
+/* BBV leaf blocks have no branch range constraint, trace unwind frame or
+** trace error handler. Keep their page lifetime local to one prototype.
+*/
+MCode *lj_mcode_bbv_alloc(jit_State *J, size_t sz)
+{
+  UNUSED(J);
+  return (MCode *)mcode_alloc_at(0, sz, MCPROT_GEN);
+}
+
+int lj_mcode_bbv_protect(MCode *p, size_t sz, int write)
+{
+  return mcode_trysetprot(p, sz, write ? MCPROT_GEN : MCPROT_RUN);
+}
+
+void lj_mcode_bbv_free(MCode *p, size_t sz)
+{
+  mcode_free(p, sz);
+}
+#endif
 
 #ifdef LJ_TARGET_JUMPRANGE
 

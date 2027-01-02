@@ -167,9 +167,12 @@ amalg:
 	$(MAKE) -C src amalg
 	@echo "==== Successfully built LuaJIT $(MMVERSION) (amalgamation) ===="
 
+test-bbv:
+	$(MAKE) -C src test-bbv
+
 clean:
 	$(MAKE) -C src clean
 
-.PHONY: all install amalg clean
+.PHONY: all install amalg test-bbv clean
 
 ##############################################################################

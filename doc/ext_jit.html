@@ -152,6 +152,83 @@ Contains the target architecture name:
 "x86", "x64", "arm", "arm64", "arm64be", "ppc", "mips", "mipsel", "mips64", "mips64el", "mips64r6", "mips64r6el".
 </p>
 
+<h2 id="jit_bbv"><tt>jit.bbv.*</tt> &mdash; Basic block versioning</h2>
+<p>
+The default engine compiles traces. The optional BBV engine compiles a
+basic block as execution reaches it, specializes it for the observed
+types and links the successors lazily. A type mismatch can select a
+different version at the same bytecode position. Operations that require
+the VM resume at the original instruction with a normal Lua stack.
+Only one compiler is active per Lua state.
+</p>
+<p>
+BBV is available with the JIT and GC64 on x64 (POSIX or Windows) and
+little-endian ARM64 (POSIX without pointer authentication). Build with
+<tt>-DLUAJIT_DISABLE_BBV</tt> to omit it. The
+<a href="running.html#j_bbv"><tt>-jbbv</tt></a> option,
+<tt>require("jit.bbv")</tt> and the
+<a href="ext_c_api.html#mode_bbv">C API</a> use the same engine.
+</p>
+<pre class="code">
+local bbv = require("jit.bbv")
+bbv.on(1, 3)
+local function choose(x) if x then return 1 else return 0 end end
+choose(false)
+choose(42)
+choose("abc")
+for _, v in ipairs(bbv.versions(choose, 1)) do
+  print(v.pc, v.id, v.slots[0] or "generic", v.hits, v.size)
+end
+bbv.off()
+</pre>
+
+<h3 id="jit_bbv_on"><tt>jit.bbv.on([hotloop [,maxversions]])<br>
+jit.bbv.off()<br>
+jit.bbv.flush()<br>
+enabled, available = jit.bbv.status()</tt></h3>
+<p>
+<tt>on</tt> selects and enables BBV. Switching from trace mode flushes
+existing traces. <tt>hotloop</tt> is an approximate threshold for calls
+and loop entries. Values 0 and 1 trigger compilation immediately.
+Use -1 (the default) to inherit <tt>-Ohotloop</tt> or an integer through
+65535. <tt>maxversions</tt> limits versions per bytecode position to
+1&ndash;16 (default 4). The last slot is reserved for a generic version.
+Omitted arguments retain their previous settings. Changing either
+setting or <tt>-Omaxmcode</tt> clears the block cache.
+</p>
+<p>
+<tt>off</tt> frees the block cache and selects trace mode.
+<tt>flush</tt> clears BBV code and statistics without changing engines.
+<tt>jit.off()</tt> and <tt>jit.on()</tt> pause and resume the selected
+engine. Per-function controls also apply to BBV. <tt>status</tt> returns
+whether BBV is enabled and whether this build supports it. Selecting an
+unavailable backend raises an error. <tt>jit.status()</tt> includes
+<tt>"bbv"</tt> when BBV is selected.
+</p>
+
+<h3 id="jit_bbv_inspect"><tt>stats = jit.bbv.stats()<br>
+list = jit.bbv.versions(func [,pc])<br>
+code, addr, offset = jit.bbv.mcode(func, pc [,id])</tt></h3>
+<p>
+<tt>stats</tt> returns configuration, cumulative counters such as
+<tt>compiled</tt>, <tt>executed</tt>, <tt>misses</tt> and <tt>exits</tt>,
+and live cache sizes including <tt>versions</tt> and <tt>mapped</tt>
+(bytes). <tt>versions</tt> lists versions in bytecode and creation order.
+Each entry has a bytecode position <tt>pc</tt> as used by
+<tt>jit.util.funcbc</tt>, a one-based <tt>id</tt> within the position,
+a sparse <tt>slots</tt> table of input types indexed from zero,
+<tt>generic</tt>, <tt>hits</tt>, <tt>guards</tt> and a native code
+<tt>size</tt> in bytes.
+</p>
+<p>
+<tt>mcode</tt> returns a copy of the machine code, its address and the
+offset in bytes past the entry guards. The default version ID is 1.
+It returns no values if the version is absent or JIT introspection is
+disabled. Addresses are for disassembly only and may become invalid
+after cache eviction, garbage collection or a flush. BBV blocks have
+no trace numbers and do not appear in <tt>jit.util.traceinfo</tt>.
+</p>
+
 <h2 id="jit_opt"><tt>jit.opt.*</tt> &mdash; JIT compiler optimization control</h2>
 <p>
 This submodule provides the backend for the <tt>-O</tt> command line

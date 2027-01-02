@@ -698,6 +698,15 @@
 #define LJ_ABI_WIN		0
 #endif
 
+/* BBV code uses the native GC64 interpreter register convention. */
+#if LJ_HASJIT && LJ_GC64 && !defined(LUAJIT_DISABLE_BBV) && \
+    ((LJ_TARGET_X64 && (LJ_TARGET_POSIX || LJ_TARGET_WINDOWS)) || \
+     (LJ_TARGET_ARM64 && LJ_TARGET_POSIX && LJ_LE && !LJ_ABI_PAUTH))
+#define LJ_HASBBV		1
+#else
+#define LJ_HASBBV		0
+#endif
+
 #if LJ_TARGET_WINDOWS
 #if LJ_TARGET_UWP
 #define LJ_WIN_VALLOC	VirtualAllocFromApp

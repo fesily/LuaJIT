@@ -71,6 +71,7 @@
 #include "lj_ffrecord.c"
 #include "lj_asm.c"
 #include "lj_trace.c"
+#include "lj_bbv.c"
 #include "lj_gdbjit.c"
 #include "lj_alloc.c"
 

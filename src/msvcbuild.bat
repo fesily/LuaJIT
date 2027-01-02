@@ -69,6 +69,11 @@ if exist minilua.exe.manifest^
 @shift
 @set LJCOMPILE=%LJCOMPILE% /DLUAJIT_ENABLE_LUA52COMPAT
 :NOLUA52COMPAT
+@if "%DASC%" neq "vm_x64.dasc" goto :VM
+@set DASMFLAGS=%DASMFLAGS% -D BBV
+minilua %DASM% -LN %DASMFLAGS% -o lj_bbv_x64.h lj_bbv_x64.dasc
+@if errorlevel 1 goto :BAD
+:VM
 minilua %DASM% -LN %DASMFLAGS% -o host\buildvm_arch.h %DASC%
 @if errorlevel 1 goto :BAD
 
@@ -150,6 +155,7 @@ if exist luajit.exe.manifest^
 
 @del *.obj *.manifest minilua.exe buildvm.exe
 @del host\buildvm_arch.h
+@if exist lj_bbv_x64.h del lj_bbv_x64.h
 @del lj_bcdef.h lj_ffdef.h lj_libdef.h lj_recdef.h lj_folddef.h
 @echo.
 @echo === Successfully built LuaJIT for Windows/%LJARCH% ===

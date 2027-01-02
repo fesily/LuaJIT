@@ -32,6 +32,11 @@ Save or list bytecode. Run without arguments to get help on options.
 .BI "\-j " command
 Perform LuaJIT control command (optional space after \fB\-j\fR).
 .TP
+.BI "\-jbbv" "[=hotloop[,maxversions]]"
+Select the optional basic block versioning JIT. The default threshold
+follows \fB\-Ohotloop\fR and the default version limit is 4 per
+bytecode position. Use \fB\-jbbv=off\fR to return to the trace JIT.
+.TP
 .BI "\-O" [opt]
 Control LuaJIT optimizations.
 .TP

@@ -14,6 +14,7 @@
 
 /* General JIT engine flags. 4 bits. */
 #define JIT_F_ON		0x00000001
+#define JIT_F_BBV		0x00000002	/* Select BBV instead of tracing. */
 
 /* CPU-specific JIT engine flags. 12 bits. Flags and strings must match. */
 #define JIT_F_CPU		0x00000010
@@ -511,6 +512,10 @@ typedef struct jit_State {
   uintptr_t mcmin, mcmax;	/* Mcode allocation range. */
 
   TValue errinfo;	/* Additional info element for trace errors. */
+
+#if LJ_HASBBV
+  struct BBVState *bbv;  /* Lazily allocated block version cache. */
+#endif
 
 #if LJ_HASPROFILE
   GCproto *prev_pt;	/* Previous prototype. */

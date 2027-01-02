@@ -2373,6 +2373,150 @@ static void build_subroutines(BuildCtx *ctx)
   |  add NARGS:RDd, 1
   |  jmp RB
   |
+  |.if BBV
+  |// BBV blocks run on the interpreter frame. Keep BASE, KBASE, DISPATCH
+  |// and MULTRES live. PC is unbiased until we decode an interpreter op.
+  |.macro bbv_hotcount, reg, regd, hot
+  |  mov regd, PCd
+  |  shr regd, 1
+  |  and regd, HOTCOUNT_PCMASK
+  |  cmp word [DISPATCH+reg+GG_DISP2HOT], 0
+  |  je hot
+  |  sub word [DISPATCH+reg+GG_DISP2HOT], 1
+  |  jmp ->vm_bbvinterp
+  |.endmacro
+  |
+  |->vm_bbvcall:			// PC = callee header, RD = nargs+1.
+  |  endbr
+  |  mov [r9+BBV_OFS(BBVState, stats.executed)], RB
+  |  movzx r8d, byte [PC]
+  |  movzx RAd, byte [PC+1]
+  |  add PC, 4
+  |  cmp r8d, BC_FUNCF
+  |  jne >1
+  |  cmp byte [DISPATCH+DISPATCH_GL(hookmask)], 0
+  |  jne >1
+  |  mov r10, SAVE_L
+  |  lea r11, [BASE+RA*8]
+  |  cmp r11, L:r10->maxstack
+  |  ja >1				// Use normal header for growth or nil fill.
+  |  movzx r11d, byte [PC-4+PC2PROTO(numparams)]
+  |  cmp RDd, r11d
+  |  jbe >1
+  |  mov KBASE, [PC-4+PC2PROTO(k)]
+  |  bbv_hotcount r8, r8d, ->vm_bbvhot   // Keep the native count in RB.
+  |1:
+  |  mov OP, r8d
+  |  set_vmstate INTERP
+  |  jmp aword [DISPATCH+OP*8]
+  |
+  |->vm_bbvloop:
+  |  endbr
+  |  sub PC, 4
+  |->vm_bbvprobe:
+  |  bbv_hotcount RB, RBd, >3
+  |3:
+  |  cmp byte [DISPATCH+DISPATCH_GL(hookmask)], 0
+  |  jne ->vm_bbvinterp
+  |  mov r9, [DISPATCH+DISPATCH_J(bbv)]
+  |  mov dword [DISPATCH+DISPATCH_GL(vmstate)], 0  // Native, no trace number.
+  |  mov RB, [r9+BBV_OFS(BBVState, stats.executed)]  // Kept in RB across links.
+  |->vm_bbvhot:
+  |  inc qword [r9+BBV_OFS(BBVState, stats.entries)]
+  |  mov [r9+BBV_OFS(BBVState, origin)], PC
+  |  mov [r9+BBV_OFS(BBVState, entered)], RB
+  |  mov r8d, PCd
+  |  shr r8d, 2
+  |  and r8d, BBV_ROOTS-1
+  |  shl r8d, 4
+  |  cmp PC, [r9+r8+BBV_OFS(BBVRoot, pc)]
+  |  jne >4
+  |  jmp aword [r9+r8+BBV_OFS(BBVRoot, target)]
+  |4:
+  |  mov LFUNC:RB, [BASE-16]
+  |  cleartp LFUNC:RB
+  |  mov RB, LFUNC:RB->pc
+  |  test byte [RB+PC2PROTO(flags)], PROTO_NOJIT
+  |  jnz ->vm_bbvinterp
+  |  xor r10d, r10d
+  |  jmp >5
+  |
+  |->vm_bbvedge:			// First traversal or new input context.
+  |  endbr
+  |  mov [r9+BBV_OFS(BBVState, stats.executed)], RB
+  |  mov PC, [r10+BBV_OFS(BBVLink, dest.pc)]
+  |5:
+  |  mov L:RB, SAVE_L
+  |  mov L:RB->base, BASE
+  |  mov CARG3, r10
+  |  mov CARG2, PC
+  |  mov CARG1, L:RB
+  |  set_vmstate ASM
+  |  call extern lj_bbv_resolve		// (L, pc, link). No stack growth or GC.
+  |  mov BASE, L:RB->base
+  |  mov r9, [DISPATCH+DISPATCH_J(bbv)]
+  |  mov RB, [r9+BBV_OFS(BBVState, stats.executed)]
+  |  mov dword [DISPATCH+DISPATCH_GL(vmstate)], 0
+  |  jmp RD
+  |
+  |->vm_bbvret:				// Fixed Lua result slots already copied.
+  |  endbr
+  |  movzx RAd, PC_RA
+  |  neg RA
+  |  lea BASE, [BASE+RA*8-16]
+  |  mov LFUNC:KBASE, [BASE-16]
+  |  cleartp LFUNC:KBASE
+  |  mov KBASE, LFUNC:KBASE->pc
+  |  mov KBASE, [KBASE+PC2PROTO(k)]
+  |  mov r10, [r9+BBV_OFS(BBVState, ret)]
+  |  test r10, r10
+  |  jz >1
+  |  cmp PC, [r10+BBV_OFS(BBVLink, dest.pc)]
+  |  jne >1
+  |  inc qword [r9+BBV_OFS(BBVState, stats.returns)]
+  |  mov qword [r9+BBV_OFS(BBVState, origin)], 0
+  |  jmp aword [r10+BBV_OFS(BBVLink, dest.target)]
+  |1:
+  |  mov [r9+BBV_OFS(BBVState, stats.executed)], RB
+  |  set_vmstate INTERP
+  |  ins_next
+  |
+  |->vm_bbvexit:			// Previously resolved interpreter edge.
+  |  endbr
+  |  mov PC, [r10+BBV_OFS(BBVLink, dest.pc)]
+  |->vm_bbvslow:
+  |  endbr
+  |  mov [r9+BBV_OFS(BBVState, stats.executed)], RB
+  |  mov r8, [r9+BBV_OFS(BBVState, origin)]
+  |  test r8, r8
+  |  jz ->vm_bbvinterp
+  |  mov RA, RB
+  |  sub RA, [r9+BBV_OFS(BBVState, entered)]
+  |  cmp RA, 2
+  |  ja ->vm_bbvinterp
+  |  shr r8d, 2
+  |  and r8d, BBV_ROOTS-1
+  |  inc byte [r9+r8+BBV_OFS(BBVState, shortexit)]
+  |  test byte [r9+r8+BBV_OFS(BBVState, shortexit)], BBV_SHORT_LIMIT-1
+  |  jnz ->vm_bbvinterp
+  |  and r8d, HOTCOUNT_SIZE-1
+  |  mov word [DISPATCH+r8*2+GG_DISP2HOT], BBV_COOLDOWN
+  |  inc qword [r9+BBV_OFS(BBVState, stats.backoffs)]
+  |->vm_bbvinterp:
+  |  endbr
+  |  set_vmstate INTERP
+  |  mov RCd, [PC]
+  |  movzx RAd, RCH
+  |  movzx OP, RCL
+  |  add PC, 4
+  |  shr RCd, 16
+  |  test byte [DISPATCH+DISPATCH_GL(hookmask)], HOOK_EVENTMASK|HOOK_PROFILE
+  |  jnz >6				// Honor asynchronously installed hooks.
+  |  jmp aword [DISPATCH+OP*8+GG_DISP2STATIC]
+  |6:
+  |  jmp aword [DISPATCH+OP*8]
+  |.endif
+  |
   |->cont_stitch:			// Trace stitching.
   |.if JIT
   |  // BASE = base, RC = result, RB = mbase
@@ -4810,6 +4954,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 #endif
   case BC_IFUNCF:
+    |.macro funcf_header, dest
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
     |  mov KBASE, [PC-4+PC2PROTO(k)]
     |  mov L:RB, SAVE_L
@@ -4820,12 +4965,14 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp NARGS:RDd, RAd		// Check for missing parameters.
     |  jbe >3
     |2:
-    if (op == BC_JFUNCF) {
-      |  movzx RDd, PC_RD
-      |  jmp =>BC_JLOOP
-    } else {
-      |  ins_next
-    }
+    |.if "dest" == "trace"
+    |  movzx RDd, PC_RD
+    |  jmp =>BC_JLOOP
+    |.elif "dest" == "bbv"
+    |  jmp ->vm_bbvprobe
+    |.else
+    |  ins_next
+    |.endif
     |
     |3:  // Clear missing parameters.
     |  mov aword [BASE+NARGS:RD*8-8], LJ_TNIL
@@ -4833,6 +4980,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  cmp NARGS:RDd, RAd
     |  jbe <3
     |  jmp <2
+    |.endmacro
+    if (op == BC_JFUNCF) {
+      |  funcf_header trace
+    } else {
+      |  funcf_header interp
+      |.if BBV
+      |->vm_bbvfunc:
+      |  endbr
+      |  funcf_header bbv
+      |.endif
+    }
     break;
 
   case BC_JFUNCV:
@@ -4843,6 +5001,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;  /* NYI: compiled vararg functions. */
 
   case BC_IFUNCV:
+    |.macro funcv_header, dest
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
     |  lea RBd, [NARGS:RD*8+FRAME_VARG+8]
     |  lea RD, [BASE+NARGS:RD*8+8]
@@ -4870,13 +5029,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  sub RBd, 1
     |  jnz <1
     |2:
-    if (op == BC_JFUNCV) {
-      |  movzx RDd, PC_RD
-      |  jmp =>BC_JLOOP
-    } else {
-      |  mov KBASE, [PC-4+PC2PROTO(k)]
-      |  ins_next
-    }
+    |  mov KBASE, [PC-4+PC2PROTO(k)]
+    |.if "dest" == "bbv"
+    |  jmp ->vm_bbvprobe
+    |.else
+    |  ins_next
+    |.endif
     |
     |3:  // Clear missing parameters.
     |  mov aword [RD], LJ_TNIL
@@ -4884,6 +5042,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  sub RBd, 1
     |  jnz <3
     |  jmp <2
+    |.endmacro
+    |  funcv_header interp
+    |.if BBV
+    |->vm_bbvfuncv:
+    |  endbr
+    |  funcv_header bbv
+    |.endif
     break;
 
   case BC_FUNCC:

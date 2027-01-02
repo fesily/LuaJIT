@@ -85,6 +85,9 @@ static void print_usage(void)
   "  -l name   Require library " LUA_QL("name") ".\n"
   "  -b ...    Save or list bytecode.\n"
   "  -j cmd    Perform LuaJIT control command.\n"
+#if LJ_HASBBV
+  "  -jbbv[=hotloop[,maxversions]]  Select the basic block versioning JIT.\n"
+#endif
   "  -O[opt]   Control LuaJIT optimizations.\n"
   "  -i        Enter interactive mode after executing " LUA_QL("script") ".\n"
   "  -v        Show version information.\n"

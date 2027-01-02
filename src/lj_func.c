@@ -13,12 +13,14 @@
 #include "lj_gc.h"
 #include "lj_func.h"
 #include "lj_trace.h"
+#include "lj_bbv.h"
 #include "lj_vm.h"
 
 /* -- Prototypes ---------------------------------------------------------- */
 
 void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt)
 {
+  lj_bbv_flushproto(g, pt);
   lj_mem_free(g, pt, pt->sizept);
 }
 

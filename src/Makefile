@@ -103,6 +103,9 @@ XCFLAGS=
 # Disable the JIT compiler, i.e. turn LuaJIT into a pure interpreter.
 #XCFLAGS+= -DLUAJIT_DISABLE_JIT
 #
+# Omit the optional basic block versioning JIT.
+#XCFLAGS+= -DLUAJIT_DISABLE_BBV
+#
 # Some architectures (e.g. PPC) can use either single-number (1) or
 # dual-number (2) mode. Uncomment one of these lines to override the
 # default mode. Please see LJ_ARCH_NUMMODE in lj_arch.h for details.
@@ -417,6 +420,10 @@ endif
 ifneq (,$(findstring LJ_HASJIT 1,$(TARGET_TESTARCH)))
   DASM_AFLAGS+= -D JIT
 endif
+ifneq (,$(findstring LJ_HASBBV 1,$(TARGET_TESTARCH)))
+  DASM_AFLAGS+= -D BBV
+  BBV_HDR= lj_bbv_$(DASM_ARCH).h
+endif
 ifneq (,$(findstring LJ_HASFFI 1,$(TARGET_TESTARCH)))
   DASM_AFLAGS+= -D FFI
 endif
@@ -523,7 +530,7 @@ LJCORE_O= lj_assert.o lj_gc.o lj_err.o lj_char.o lj_bc.o lj_obj.o lj_buf.o \
 	  lj_ir.o lj_opt_mem.o lj_opt_fold.o lj_opt_narrow.o \
 	  lj_opt_dce.o lj_opt_loop.o lj_opt_split.o lj_opt_sink.o \
 	  lj_mcode.o lj_snap.o lj_record.o lj_crecord.o lj_ffrecord.o \
-	  lj_asm.o lj_trace.o lj_gdbjit.o \
+	  lj_asm.o lj_trace.o lj_bbv.o lj_gdbjit.o \
 	  lj_ctype.o lj_cdata.o lj_cconv.o lj_ccall.o lj_ccallback.o \
 	  lj_carith.o lj_clib.o lj_cparse.o \
 	  lj_lib.o lj_alloc.o lib_aux.o \
@@ -542,10 +549,10 @@ LUAJIT_T= luajit
 
 ALL_T= $(LUAJIT_T) $(LUAJIT_A) $(LUAJIT_SO) $(HOST_T)
 ALL_HDRGEN= lj_bcdef.h lj_ffdef.h lj_libdef.h lj_recdef.h lj_folddef.h \
-	    host/buildvm_arch.h luajit.h
+	    host/buildvm_arch.h luajit.h lj_bbv_x64.h lj_bbv_arm64.h
 ALL_GEN= $(LJVM_S) $(ALL_HDRGEN) luajit_relver.txt $(LIB_VMDEFP)
 WIN_RM= *.obj *.lib *.exp *.dll *.exe *.manifest *.pdb *.ilk
-ALL_RM= $(ALL_T) $(ALL_GEN) *.o host/*.o $(WIN_RM)
+ALL_RM= $(ALL_T) $(ALL_GEN) bbv_api *.o host/*.o $(WIN_RM)
 
 ##############################################################################
 # Build mode handling.
@@ -636,6 +643,18 @@ default all:	$(TARGET_T)
 amalg:
 	$(MAKE) all "LJCORE_O=ljamalg.o"
 
+BBV_TEST= bbv_api$(suffix $(LUAJIT_T))
+$(BBV_TEST): ../test/bbv_api.c luajit.h lua.h lauxlib.h lualib.h $(TARGET_O)
+	$(E) "CC        $@"
+	$(Q)$(TARGET_CC) $(TARGET_ACFLAGS) -I. -c -o bbv_api.o $<
+	$(Q)$(TARGET_LD) $(TARGET_ALDFLAGS) -o $@ bbv_api.o $(TARGET_O) $(TARGET_ALIBS)
+
+test-bbv: $(LUAJIT_T) $(BBV_TEST)
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv.lua
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_diff.lua
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_poly.lua
+	$(TEST_RUNNER) ./$(BBV_TEST)
+
 clean:
 	$(HOST_RM) $(ALL_RM)
 
@@ -657,7 +676,7 @@ depend:
 	  test -s $$file || $(HOST_RM) $$file; \
 	  done
 
-.PHONY: default all amalg clean libbc depend
+.PHONY: default all amalg test-bbv clean libbc depend
 
 ##############################################################################
 # Rules for generated files.
@@ -677,6 +696,12 @@ host/buildvm_arch.h: $(DASM_DASC) $(MINILUA_DEP) lj_arch.h lua.h luaconf.h
 	$(Q)$(DASM) $(DASM_FLAGS) -o $@ $(DASM_DASC)
 
 host/buildvm.o: $(DASM_DIR)/dasm_*.h
+
+lj_bbv_%.h: lj_bbv_%.dasc $(MINILUA_DEP) lj_arch.h lua.h luaconf.h
+	$(E) "DYNASM    $@"
+	$(Q)$(DASM) $(DASM_FLAGS) -o $@ $<
+
+lj_bbv.o ljamalg.o: $(BBV_HDR) $(DASM_DIR)/dasm_*.h
 
 $(BUILDVM_T): $(BUILDVM_O)
 	$(E) "HOSTLINK  $@"

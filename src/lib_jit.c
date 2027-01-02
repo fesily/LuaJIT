@@ -29,6 +29,7 @@
 #include "lj_target.h"
 #endif
 #include "lj_trace.h"
+#include "lj_bbv.h"
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
@@ -104,6 +105,7 @@ LJLIB_CF(jit_status)
   jit_State *J = L2J(L);
   L->top = L->base;
   setboolV(L->top++, (J->flags & JIT_F_ON) ? 1 : 0);
+  if (J->flags & JIT_F_BBV) setstrV(L, L->top++, lj_str_newlit(L, "bbv"));
   flagbits_to_strings(L, J->flags, JIT_F_CPU, JIT_F_CPUSTRING);
   flagbits_to_strings(L, J->flags, JIT_F_OPT, JIT_F_OPTSTRING);
   return (int)(L->top - L->base);
@@ -428,6 +430,201 @@ static int luaopen_jit_util(lua_State *L)
   return 1;
 }
 
+/* -- jit.bbv module ------------------------------------------------------ */
+
+#define LJLIB_MODULE_jit_bbv
+
+static int jit_bbv_enabled(lua_State *L)
+{
+#if LJ_HASBBV
+  return (L2J(L)->flags & (JIT_F_ON|JIT_F_BBV)) == (JIT_F_ON|JIT_F_BBV);
+#else
+  UNUSED(L);
+  return 0;
+#endif
+}
+
+LJLIB_CF(jit_bbv_status)
+{
+  setboolV(L->top++, jit_bbv_enabled(L));
+  setboolV(L->top++, LJ_HASBBV);
+  return 2;
+}
+
+LJLIB_CF(jit_bbv_off)
+{
+  luaJIT_setmode(L, 0, LUAJIT_MODE_BBV|LUAJIT_MODE_OFF);
+  return 0;
+}
+
+#if LJ_HASBBV
+static int32_t jit_bbv_option(lua_State *L, int arg, int32_t def,
+			      int32_t lo, int32_t hi, const char *msg)
+{
+  lua_Number n;
+  if (L->base+arg > L->top || tvisnil(L->base+arg-1)) return def;
+  n = lj_lib_checknum(L, arg);
+  if (!(n >= lo && n <= hi && n == (int32_t)n)) luaL_argerror(L, arg, msg);
+  return (int32_t)n;
+}
+#endif
+
+LJLIB_CF(jit_bbv_on)
+{
+#if LJ_HASBBV
+  jit_State *J = L2J(L);
+  int32_t hotloop = jit_bbv_option(L, 1, J->bbv ? J->bbv->hotloop : -1,
+				    -1, 65535, "hotloop out of range");
+  int32_t maxver = jit_bbv_option(L, 2, J->bbv ? J->bbv->maxversions :
+				   BBV_DEFAULTVERSIONS, 1, BBV_MAXVERSIONS,
+				   "maxversions out of range");
+  if (!luaJIT_setmode(L, 0, LUAJIT_MODE_BBV|LUAJIT_MODE_ON))
+    return luaL_error(L, "cannot activate the BBV JIT");
+  if (J->bbv->hotloop != hotloop || J->bbv->maxversions != maxver) {
+    J->bbv->hotloop = hotloop;
+    J->bbv->maxversions = (uint8_t)maxver;
+    lj_bbv_flushall(J);
+  }
+  return 0;
+#else
+  return luaL_error(L, "BBV JIT unavailable in this build");
+#endif
+}
+
+LJLIB_CF(jit_bbv_start)
+{
+  if (L->base < L->top && tvisstr(L->base)) {
+    GCstr *s = strV(L->base);
+    if (s->len == 3 && !memcmp(strdata(s), "off", 3))
+      return lj_cf_jit_bbv_off(L);
+    if (s->len == 2 && !memcmp(strdata(s), "on", 2)) lua_remove(L, 1);
+  }
+  return lj_cf_jit_bbv_on(L);
+}
+
+LJLIB_CF(jit_bbv_flush)
+{
+  luaJIT_setmode(L, 0, LUAJIT_MODE_BBV|LUAJIT_MODE_FLUSH);
+  return 0;
+}
+
+LJLIB_CF(jit_bbv_stats)
+{
+  GCtab *t;
+  lua_createtable(L, 0, 24);
+  t = tabV(L->top-1);
+  setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "enabled")), jit_bbv_enabled(L));
+  setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "available")), LJ_HASBBV);
+#if LJ_HASBBV
+  {
+    jit_State *J = L2J(L);
+    BBVState *B = J->bbv;
+    setintfield(L, t, "hotloop", B && B->hotloop >= 0 ? B->hotloop :
+		J->param[JIT_P_hotloop]);
+    setintfield(L, t, "maxversions", B ? B->maxversions : BBV_DEFAULTVERSIONS);
+    setintfield(L, t, "maxmcode", J->param[JIT_P_maxmcode]);
+#define BBV_STATFIELD(f) \
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, #f)), B ? (double)B->stats.f : 0)
+    BBV_STATFIELD(compiled);
+    BBV_STATFIELD(executed);
+    BBV_STATFIELD(entries);
+    BBV_STATFIELD(misses);
+    BBV_STATFIELD(exits);
+    BBV_STATFIELD(fallbacks);
+    BBV_STATFIELD(links);
+    BBV_STATFIELD(direct);
+    BBV_STATFIELD(reglinks);
+    BBV_STATFIELD(returns);
+    BBV_STATFIELD(deferred);
+    BBV_STATFIELD(backoffs);
+    BBV_STATFIELD(evictions);
+    BBV_STATFIELD(tailcalls);
+    BBV_STATFIELD(generic);
+    BBV_STATFIELD(failures);
+    BBV_STATFIELD(bytes);
+    BBV_STATFIELD(mapped);
+    BBV_STATFIELD(metadata);
+    BBV_STATFIELD(blocks);
+    BBV_STATFIELD(versions);
+    BBV_STATFIELD(protos);
+#undef BBV_STATFIELD
+  }
+#endif
+  return 1;
+}
+
+/* Return versions in bytecode and specialization order. Slot numbers and
+** PC offsets use the same numbering as jit.util.funcbc(). */
+LJLIB_CF(jit_bbv_versions)
+{
+#if LJ_HASBBV
+  GCproto *pt = lj_lib_checkLproto(L, 1, 0);
+  BCPos first = (BCPos)lj_lib_optint(L, 2, 0);
+  BCPos pc, end = first ? first+1 : pt->sizebc;
+  int32_t n = 0;
+  GCtab *list;
+  lua_createtable(L, 0, 0);
+  list = tabV(L->top-1);
+  for (pc = first ? first : 1; pc < end && pc < pt->sizebc; pc++) {
+    const BBVVersion *v;
+    int32_t id = 0;
+    for (v = lj_bbv_versions(L2J(L), pt, pc); v; v = v->next) {
+      GCtab *t = lj_tab_new(L, 0, 4);
+      GCtab *slots = lj_tab_new(L, 0, 2);
+      BCReg i;
+      n++;
+      settabV(L, lj_tab_setint(L, list, n), t);
+      setintfield(L, t, "pc", (int32_t)pc);
+      setintfield(L, t, "id", ++id);
+      setintfield(L, t, "nins", v->nins);
+      setintfield(L, t, "guards", v->nguard);
+      setintfield(L, t, "size", (int32_t)v->size);
+      setintfield(L, t, "regin", v->regin);
+      setintfield(L, t, "regout", v->regout);
+      setintfield(L, t, "carried", v->carried);
+      setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "hits")), (double)v->hits);
+      setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "generic")), v->generic);
+      setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "deferred")), v->deferred);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "slots")), slots);
+      for (i = 0; i < pt->framesize; i++) {
+	uint8_t tag = v->in[i];
+	if (tag != BBV_ANY) {
+	  const char *name = tag == BBV_INT ? "integer" :
+			     tag == ~LJ_TTRUE ? "true" :
+			     tag == ~LJ_TFALSE ? "false" : lj_obj_itypename[tag];
+	  setstrV(L, lj_tab_setint(L, slots, (int32_t)i), lj_str_newz(L, name));
+	}
+      }
+    }
+  }
+#else
+  lua_newtable(L);
+#endif
+  return 1;
+}
+
+LJLIB_CF(jit_bbv_mcode)
+{
+#if LJ_HASBBV && !defined(LUAJIT_DISABLE_JITUTIL)
+  GCproto *pt = lj_lib_checkLproto(L, 1, 0);
+  BCPos pc = (BCPos)lj_lib_checkint(L, 2);
+  int32_t id = lj_lib_optint(L, 3, 1);
+  const BBVVersion *v = lj_bbv_versions(L2J(L), pt, pc);
+  while (v && id > 1) { v = v->next; id--; }
+  if (v && id == 1) {
+    setstrV(L, L->top++, lj_str_new(L, (const char *)v->entry, v->size));
+    setintptrV(L->top++, (intptr_t)v->entry);
+    setintV(L->top++, (int32_t)((v->body - v->entry) * sizeof(MCode)));
+    return 3;
+  }
+#else
+  UNUSED(L);
+#endif
+  return 0;
+}
+
+#include "lj_libdef.h"
+
 /* -- jit.opt module ------------------------------------------------------ */
 
 #if LJ_HASJIT
@@ -500,6 +697,11 @@ static int jitopt_param(jit_State *J, const char *str)
 	n = (n + (LJ_PAGESIZE >> 10) - 1) & ~((LJ_PAGESIZE >> 10) - 1);
 	if (n > maxkb) n = maxkb;
       }
+#if LJ_HASBBV
+      if (i == JIT_P_maxmcode && J->param[i] != (int32_t)n &&
+	  (J->flags & JIT_F_BBV))
+	lj_bbv_flushall(J);
+#endif
       J->param[i] = (int32_t)n;
       if (i == JIT_P_hotloop)
 	lj_dispatch_init_hotcount(J2G(J));
@@ -635,14 +837,6 @@ static int luaopen_jit_profile(lua_State *L)
 /* -- JIT compiler initialization ----------------------------------------- */
 
 #if LJ_HASJIT
-/* Default values for JIT parameters. */
-static const int32_t jit_param_default[JIT_P__MAX+1] = {
-#define JIT_PARAMINIT(len, name, value)	(value),
-JIT_PARAMDEF(JIT_PARAMINIT)
-#undef JIT_PARAMINIT
-  0
-};
-
 #if LJ_TARGET_ARM && LJ_TARGET_LINUX
 #include <sys/utsname.h>
 #endif
@@ -734,8 +928,8 @@ static uint32_t jit_cpudetect(void)
 static void jit_init(lua_State *L)
 {
   jit_State *J = L2J(L);
-  J->flags = jit_cpudetect() | JIT_F_ON | JIT_F_OPT_DEFAULT;
-  memcpy(J->param, jit_param_default, sizeof(J->param));
+  J->flags = (J->flags & JIT_F_BBV) | jit_cpudetect() |
+	     JIT_F_ON | JIT_F_OPT_DEFAULT;
 #if LJ_TARGET_UNALIGNED
   G(L)->tmptv.u64 = U64x(0000504d,4d500000);
 #endif
@@ -759,6 +953,8 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lua_pushinteger(L, LUAJIT_VERSION_NUM);  /* Deprecated. */
   lua_pushliteral(L, LUAJIT_VERSION);
   LJ_LIB_REG(L, LUA_JITLIBNAME, jit);
+  LJ_LIB_REG(L, "jit.bbv", jit_bbv);
+  L->top--;
 #if LJ_HASPROFILE
   lj_lib_prereg(L, LUA_JITLIBNAME ".profile", luaopen_jit_profile,
 		tabref(L->env));

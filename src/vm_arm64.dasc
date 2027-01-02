@@ -1958,6 +1958,164 @@ static void build_subroutines(BuildCtx *ctx)
   |  and LFUNC:CARG3, CARG3, #LJ_GCVMASK
   |  br_auth CRET1
   |
+  |.if BBV
+  |// BBV uses the interpreter frame, x12 = BBVState, x13 = BBVLink.
+  |// PC is unbiased while entering a block or returning to the VM.
+  |.macro bbv_hotcount, hot
+  |  lsr TMP0, PC, #1
+  |  and TMP0, TMP0, #HOTCOUNT_PCMASK
+  |  add TMP0, TMP0, #GG_G2DISP+GG_DISP2HOT
+  |  ldrh TMP1w, [GL, TMP0]
+  |  cbz TMP1w, hot
+  |  sub TMP1w, TMP1w, #1
+  |  strh TMP1w, [GL, TMP0]
+  |  b ->vm_bbvinterp
+  |.endmacro
+  |
+  |->vm_bbvcall:			// PC = callee header, RC = nargs*8.
+  |  bti_jump
+  |  str RB, [x12, #BBV_OFS(BBVState, stats.executed)]
+  |  ldr INSw, [PC], #4
+  |  decode_RA RA, INS
+  |  and TMP2, INS, #255
+  |  add RA, BASE, RA, lsl #3
+  |  cmp TMP2, #BC_FUNCF
+  |  bne >1
+  |  ldrb TMP0w, GL->hookmask
+  |  cbnz TMP0w, >1
+  |  ldr TMP0, L->maxstack
+  |  ldrb TMP1w, [PC, #-4+PC2PROTO(numparams)]
+  |  cmp RA, TMP0
+  |  bhi >1				// Use normal header for growth or nil fill.
+  |  cmp NARGS8:RC, TMP1, lsl #3
+  |  blo >1
+  |  ldr KBASE, [PC, #-4+PC2PROTO(k)]
+  |  bbv_hotcount ->vm_bbvhot		// Keep the native count in RB.
+  |1:
+  |  add TMP1, GL, INS, uxtb #3
+  |  ldr TMP0, [TMP1, #GG_G2DISP]
+  |  st_vmstate ST_INTERP
+  |  br TMP0
+  |
+  |->vm_bbvloop:
+  |  bti_jump
+  |  sub PC, PC, #4
+  |->vm_bbvprobe:
+  |  bbv_hotcount >3
+  |3:
+  |  ldrb TMP0w, GL->hookmask
+  |  cbnz TMP0w, ->vm_bbvinterp
+  |  ldr x12, [GL, #GL_J(bbv)]
+  |  st_vmstate wzr
+  |  ldr RB, [x12, #BBV_OFS(BBVState, stats.executed)]  // Kept across links.
+  |->vm_bbvhot:
+  |  ldr TMP0, [x12, #BBV_OFS(BBVState, stats.entries)]
+  |  add TMP0, TMP0, #1
+  |  str TMP0, [x12, #BBV_OFS(BBVState, stats.entries)]
+  |  str PC, [x12, #BBV_OFS(BBVState, origin)]
+  |  str RB, [x12, #BBV_OFS(BBVState, entered)]
+  |  lsr TMP0, PC, #2
+  |  and TMP0, TMP0, #BBV_ROOTS-1
+  |  add TMP0, x12, TMP0, lsl #4
+  |  ldp TMP1, TMP2, [TMP0]
+  |  cmp PC, TMP1
+  |  bne >4
+  |  br TMP2
+  |4:
+  |  ldr TMP0, [BASE, FRAME_FUNC]
+  |  and TMP0, TMP0, #LJ_GCVMASK
+  |  ldr TMP0, LFUNC:TMP0->pc
+  |  ldrb TMP1w, [TMP0, #PC2PROTO(flags)]
+  |  tst TMP1w, #PROTO_NOJIT
+  |  bne ->vm_bbvinterp
+  |  mov x13, xzr
+  |  b >5
+  |
+  |->vm_bbvedge:
+  |  bti_jump
+  |  str RB, [x12, #BBV_OFS(BBVState, stats.executed)]
+  |  ldr PC, [x13, #BBV_OFS(BBVLink, dest.pc)]
+  |5:
+  |  str BASE, L->base
+  |  mov CARG1, L
+  |  mov CARG2, PC
+  |  mov CARG3, x13
+  |  mv_vmstate TMP0w, ASM
+  |  st_vmstate TMP0w
+  |  bl extern lj_bbv_resolve
+  |  ldr x12, [GL, #GL_J(bbv)]
+  |  ldr RB, [x12, #BBV_OFS(BBVState, stats.executed)]
+  |  st_vmstate wzr
+  |  br CRET1
+  |
+  |->vm_bbvret:				// Fixed Lua result slots already copied.
+  |  bti_jump
+  |  ldrb TMP0w, [PC, #-4+OFS_RA]
+  |  sub BASE, BASE, #16
+  |  sub BASE, BASE, TMP0, lsl #3
+  |  ldr TMP0, [BASE, FRAME_FUNC]
+  |  and TMP0, TMP0, #LJ_GCVMASK
+  |  ldr TMP0, LFUNC:TMP0->pc
+  |  ldr KBASE, [TMP0, #PC2PROTO(k)]
+  |  ldr x13, [x12, #BBV_OFS(BBVState, ret)]
+  |  cbz x13, >1
+  |  ldp TMP1, TMP2, [x13]
+  |  cmp PC, TMP1
+  |  bne >1
+  |  ldr TMP0, [x12, #BBV_OFS(BBVState, stats.returns)]
+  |  add TMP0, TMP0, #1
+  |  str TMP0, [x12, #BBV_OFS(BBVState, stats.returns)]
+  |  str xzr, [x12, #BBV_OFS(BBVState, origin)]
+  |  br TMP2
+  |1:
+  |  str RB, [x12, #BBV_OFS(BBVState, stats.executed)]
+  |  st_vmstate ST_INTERP
+  |  ins_next
+  |
+  |->vm_bbvexit:
+  |  bti_jump
+  |  ldr PC, [x13, #BBV_OFS(BBVLink, dest.pc)]
+  |->vm_bbvslow:
+  |  bti_jump
+  |  str RB, [x12, #BBV_OFS(BBVState, stats.executed)]
+  |  ldr TMP0, [x12, #BBV_OFS(BBVState, origin)]
+  |  cbz TMP0, ->vm_bbvinterp
+  |  ldr TMP2, [x12, #BBV_OFS(BBVState, entered)]
+  |  sub TMP1, RB, TMP2
+  |  cmp TMP1, #2
+  |  bhi ->vm_bbvinterp
+  |  lsr TMP0, TMP0, #2
+  |  and TMP0, TMP0, #BBV_ROOTS-1
+  |  add TMP1, x12, #BBV_OFS(BBVState, shortexit)
+  |  ldrb TMP2w, [TMP1, TMP0]
+  |  add TMP2w, TMP2w, #1
+  |  strb TMP2w, [TMP1, TMP0]
+  |  tst TMP2w, #BBV_SHORT_LIMIT-1
+  |  bne ->vm_bbvinterp
+  |  and TMP0, TMP0, #HOTCOUNT_SIZE-1
+  |  add TMP1, GL, #GG_G2DISP+GG_DISP2HOT
+  |  mov TMP2w, #BBV_COOLDOWN
+  |  strh TMP2w, [TMP1, TMP0, lsl #1]
+  |  ldr TMP0, [x12, #BBV_OFS(BBVState, stats.backoffs)]
+  |  add TMP0, TMP0, #1
+  |  str TMP0, [x12, #BBV_OFS(BBVState, stats.backoffs)]
+  |->vm_bbvinterp:
+  |  bti_jump
+  |  st_vmstate ST_INTERP
+  |  ldrb TMP0w, GL->hookmask
+  |  mov TMP1w, #(HOOK_EVENTMASK|HOOK_PROFILE)
+  |  tst TMP0w, TMP1w
+  |  bne >6
+  |  ldr INSw, [PC], #4
+  |  add TMP1, GL, INS, uxtb #3
+  |  decode_RA RA, INS
+  |  ldr TMP0, [TMP1, #GG_G2DISP+GG_DISP2STATIC]
+  |  decode_RD RC, INS
+  |  br TMP0
+  |6:
+  |  ins_next
+  |.endif
+  |
   |->cont_stitch:			// Trace stitching.
   |.if JIT
   |  // RA = resultptr, CARG4 = meta base
@@ -4042,6 +4200,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 #endif
   case BC_IFUNCF:
+    |.macro funcf_header, dest
     |  // BASE = new base, RA = BASE+framesize*8, CARG3 = LFUNC, RC = nargs*8
     |  ldr CARG1, L->maxstack
     |   ldrb TMP1w, [PC, #-4+PC2PROTO(numparams)]
@@ -4051,17 +4210,30 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |2:
     |  cmp NARGS8:RC, TMP1, lsl #3	// Check for missing parameters.
     |  blo >3
-    if (op == BC_JFUNCF) {
-      |  decode_RD RC, INS
-      |  b =>BC_JLOOP
-    } else {
-      |  ins_next
-    }
+    |.if "dest" == "trace"
+    |  decode_RD RC, INS
+    |  b =>BC_JLOOP
+    |.elif "dest" == "bbv"
+    |  b ->vm_bbvprobe
+    |.else
+    |  ins_next
+    |.endif
     |
     |3:  // Clear missing parameters.
     |  str TISNIL, [BASE, NARGS8:RC]
     |  add NARGS8:RC, NARGS8:RC, #8
     |  b <2
+    |.endmacro
+    if (op == BC_JFUNCF) {
+      |  funcf_header trace
+    } else {
+      |  funcf_header interp
+      |.if BBV
+      |->vm_bbvfunc:
+      |  bti_jump
+      |  funcf_header bbv
+      |.endif
+    }
     break;
 
   case BC_JFUNCV:
@@ -4072,6 +4244,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;  /* NYI: compiled vararg functions. */
 
   case BC_IFUNCV:
+    |.macro funcv_header, dest
     |  // BASE = new base, RA = BASE+framesize*8, CARG3 = LFUNC, RC = nargs*8
     |  ldr CARG1, L->maxstack
     |   movn TMP0, #~LJ_TFUNC
@@ -4099,13 +4272,24 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |   str TMP0, [TMP2], #8
     |  cbnz TMP1, <1
     |2:
+    |.if "dest" == "bbv"
+    |  b ->vm_bbvprobe
+    |.else
     |  ins_next
+    |.endif
     |
     |3:
     |  sub TMP1, TMP1, #1
     |   str TISNIL, [TMP2], #8
     |  cbz TMP1, <2
     |  b <3
+    |.endmacro
+    |  funcv_header interp
+    |.if BBV
+    |->vm_bbvfuncv:
+    |  bti_jump
+    |  funcv_header bbv
+    |.endif
     break;
 
   case BC_FUNCC:
