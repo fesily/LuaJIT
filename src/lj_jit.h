@@ -15,6 +15,8 @@
 /* General JIT engine flags. 4 bits. */
 #define JIT_F_ON		0x00000001
 #define JIT_F_BBV		0x00000002	/* Select BBV instead of tracing. */
+#define JIT_F_HYBRID		0x00000004	/* Trace first, BBV after blacklisting. */
+#define JIT_F_ANYBBV		(JIT_F_BBV|JIT_F_HYBRID)
 
 /* CPU-specific JIT engine flags. 12 bits. Flags and strings must match. */
 #define JIT_F_CPU		0x00000010

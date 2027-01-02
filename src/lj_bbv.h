@@ -66,6 +66,7 @@ typedef struct BBVStats {
 typedef struct BBVState {
   BBVRoot root[BBV_ROOTS];
   uint8_t shortexit[BBV_ROOTS];
+  uint16_t warm[BBV_ROOTS];	/* Never overwrite Trace's hotcount/penalty. */
   const BCIns *origin;
   uint64_t entered;
   BBVProto *proto[BBV_PROTOS];
@@ -82,6 +83,7 @@ typedef struct BBVState {
 LJ_FUNC int lj_bbv_init(lua_State *L);
 LJ_FUNC void lj_bbv_flushproto(global_State *g, GCproto *pt);
 LJ_FUNC void lj_bbv_flushall(jit_State *J);
+LJ_FUNC void lj_bbv_reclaim(jit_State *J, size_t need);
 LJ_FUNC void lj_bbv_free(jit_State *J);
 LJ_FUNC const BBVVersion *lj_bbv_versions(jit_State *J, GCproto *pt, BCPos pc);
 LJ_FUNCA MCode *lj_bbv_resolve(lua_State *L, const BCIns *pc, BBVLink *link);

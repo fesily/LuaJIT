@@ -93,8 +93,10 @@ void lj_dispatch_init_hotcount(global_State *g)
 #if LJ_HASBBV
   if (G2J(g)->flags & JIT_F_BBV) {
     int32_t n = G2J(g)->bbv->hotloop;
+    HotCount warm;
     if (n < 0) n = hotloop;
-    start = (HotCount)(n > 65535 ? 65535 : n > 0 ? n-1 : 0);
+    warm = (HotCount)(n > 65535 ? 65535 : n > 0 ? n-1 : 0);
+    for (i = 0; i < BBV_ROOTS; i++) G2J(g)->bbv->warm[i] = warm;
   }
 #endif
   for (i = 0; i < HOTCOUNT_SIZE; i++)
@@ -110,6 +112,8 @@ void lj_dispatch_init_hotcount(global_State *g)
 #define DISPMODE_JIT	0x10	/* JIT compiler on. */
 #define DISPMODE_REC	0x20	/* Recording active. */
 #define DISPMODE_PROF	0x40	/* Profiling active. */
+#define DISPMODE_HYBRID	0x80	/* BBV for blacklisted Trace roots only. */
+#define DISPMODE_BLOCKS	(DISPMODE_BBV|DISPMODE_HYBRID)
 
 /* Update dispatch table depending on various flags. */
 void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
@@ -123,10 +127,10 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   if ((G2J(g)->flags & (JIT_F_ON|JIT_F_BBV)) == JIT_F_ON)
     mode |= DISPMODE_JIT;
 #if LJ_HASBBV
-  if ((G2J(g)->flags & (JIT_F_ON|JIT_F_BBV)) == (JIT_F_ON|JIT_F_BBV) &&
+  if ((G2J(g)->flags & JIT_F_ON) && (G2J(g)->flags & JIT_F_ANYBBV) &&
       G2J(g)->state == LJ_TRACE_IDLE &&
       !(g->hookmask & (HOOK_EVENTMASK|HOOK_PROFILE)))
-    mode |= DISPMODE_BBV;
+    mode |= (G2J(g)->flags & JIT_F_HYBRID) ? DISPMODE_HYBRID : DISPMODE_BBV;
 #endif
   mode |= G2J(g)->state != LJ_TRACE_IDLE ?
 	    (DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL) : 0;
@@ -165,7 +169,7 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
     disp[GG_LEN_DDISP+BC_LOOP] = f_loop;
 
     /* Set dynamic instruction dispatch. */
-    if ((oldmode ^ mode) & (DISPMODE_PROF|DISPMODE_REC|DISPMODE_INS|DISPMODE_BBV)) {
+    if ((oldmode ^ mode) & (DISPMODE_PROF|DISPMODE_REC|DISPMODE_INS|DISPMODE_BLOCKS)) {
       /* Need to update the whole table. */
       if (!(mode & DISPMODE_INS)) {  /* No ins dispatch? */
 	/* Copy static dispatch table to dynamic dispatch table. */
@@ -206,7 +210,7 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
     }
 
     /* Set dynamic call dispatch. */
-    if ((oldmode ^ mode) & (DISPMODE_CALL|DISPMODE_BBV)) {
+    if ((oldmode ^ mode) & (DISPMODE_CALL|DISPMODE_BLOCKS)) {
       uint32_t i;
       if ((mode & DISPMODE_CALL) == 0) {  /* No call hooks? */
 	for (i = GG_LEN_SDISP; i < GG_LEN_DDISP; i++)
@@ -232,6 +236,11 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
       disp[BC_FUNCF] = disp[BC_IFUNCF] = lj_vm_bbvfunc;
       disp[BC_FUNCV] = disp[BC_IFUNCV] = lj_vm_bbvfuncv;
       if (!(oldmode & DISPMODE_BBV)) lj_dispatch_init_hotcount(g);
+    } else if (mode & DISPMODE_HYBRID) {
+      /* Only the I* opcodes installed by the recorder's penalty policy.
+      ** A user-disabled prototype is still rejected by the BBV probe. */
+      disp[BC_IFORL] = disp[BC_IITERL] = disp[BC_ILOOP] = lj_vm_bbvloop;
+      disp[BC_IFUNCF] = lj_vm_bbvfunc;
     }
 #endif
     /* Reset hotcounts for JIT off to on transition. */
@@ -254,6 +263,8 @@ static void setptmode(global_State *g, GCproto *pt, int mode)
 {
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
     pt->flags &= ~PROTO_NOJIT;
+    if ((G2J(g)->flags & JIT_F_HYBRID) && (pt->flags & PROTO_ILOOP))
+      lj_bbv_flushproto(g, pt);
     lj_trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
   } else {  /* Flush and/or disable JIT compilation. */
     if (!(mode & LUAJIT_MODE_FLUSH))
@@ -289,21 +300,24 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
     lj_err_caller(L, LJ_ERR_NOGCMM);
   switch (mm) {
 #if LJ_HASBBV
+  case LUAJIT_MODE_HYBRID:
   case LUAJIT_MODE_BBV: {
     jit_State *J = G2J(g);
+    uint32_t next = mm == LUAJIT_MODE_HYBRID ? JIT_F_HYBRID : JIT_F_BBV;
     if (mode & LUAJIT_MODE_FLUSH) {
       lj_bbv_flushall(J);
     } else if (mode & LUAJIT_MODE_ON) {
-      if (!(J->flags & JIT_F_BBV)) {
-	/* A J* bytecode may enter a trace even with hotcounting disabled. */
+      if (!(J->flags & next)) {
+	/* Only exclusive BBV must remove patched J* bytecodes. */
 	if ((g->hookmask & HOOK_VMEVENT) || tvref(g->jit_base) ||
-	    !lj_bbv_init(L) || lj_trace_flushall(L))
+	    !lj_bbv_init(L) || (next == JIT_F_BBV && lj_trace_flushall(L)))
 	  return 0;
-	J->flags |= JIT_F_BBV;
+	J->flags = (J->flags & ~(uint32_t)JIT_F_ANYBBV) | next;
+	lj_bbv_flushall(J);  /* Generated edges obey the selected policy. */
       }
       J->flags |= JIT_F_ON;
-    } else if (J->flags & JIT_F_BBV) {
-      J->flags &= ~(uint32_t)JIT_F_BBV;
+    } else if (J->flags & JIT_F_ANYBBV) {
+      J->flags &= ~(uint32_t)JIT_F_ANYBBV;
       lj_bbv_flushall(J);
     }
     lj_dispatch_update(g, 0);

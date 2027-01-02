@@ -1,6 +1,6 @@
 # LuaJIT v2.1 的基本块多版本 JIT
 
-BBV（Basic Block Versioning）按执行时遇到的类型为同一个基本块生成多个机器码版本。它与 Trace JIT 共用 Lua 虚拟机、栈、垃圾回收器及字节码格式。每个 Lua 全局状态只选择一个编译器，默认仍为 Trace JIT。
+BBV（Basic Block Versioning）按执行时遇到的类型为同一个基本块生成多个机器码版本。它与 Trace JIT 共用 Lua 虚拟机、栈、垃圾回收器及字节码格式。默认仍为 Trace JIT。可单独启用 BBV，也可试用 Trace 优先的混合模式。
 
 ## 构建和启用
 
@@ -14,6 +14,7 @@ make test-bbv
 ~~~
 
 - `-jbbv` 选用 BBV，首次开启时沿用 `-Ohotloop`（默认 56），每个字节码位置最多 4 个版本。
+- `-jbbv=hybrid` 保留 Trace，允许 BBV 接管 Trace 多次录制失败后列入黑名单的入口。
 - `-jbbv=16,4` 指定热点阈值和版本上限。`-jbbv=1` 适合检查短函数。`-jbbv=off` 切回 Trace JIT。
 - 需要启用 JIT 和 GC64。支持 x64（POSIX、Windows）和小端 ARM64（POSIX，不含使用指针认证的 arm64e）。机器码使用 DynASM 生成。其他架构继续使用原有引擎。
 - `make XCFLAGS=-DLUAJIT_DISABLE_BBV` 可以在构建时关闭 BBV。`jit.bbv.status()` 的第二个返回值说明当前构建是否包含此后端。
@@ -52,6 +53,20 @@ bbv.off()
 
 前两次调用只有未使用的第二个参数发生类型变化，复用同一版本。数值输入触发另一次编译。第三个版本是通用入口，可以同时处理字符串和 `nil`。在前两个专用版本中，入口检查通过后，编译器已经知道条件分支的方向。
 
+## 类型推导和机器码
+
+BBV 在扫描 LuaJIT 字节码时同步推导类型并调用 DynASM。它不生成 Trace 使用的 SSA 指令序列，也没有另一套独立的优化 IR。每个 `BBVVersion` 用 `in` 记录入口类型约束，用 `out` 记录当前已知的栈槽类型。普通专用版本在首次读取未改写的输入槽时观察实际类型，入口检查保证后续执行满足这一假设。
+
+例如 `local y = x + 1` 后接 `return y * 2`，输入为浮点数时，编译器从加法推导出 `y` 为浮点数，乘法可以复用此结论。对于 `t.x`，表的类型无法说明字段值的类型。编译器先把读取结果标记为未知，再在使用处检查，或拆分基本块观察新值。前驱出口的类型已经蕴含后继全部约束时，跳转可略过后继的入口检查。`guards` 只统计入口约束，不包含块内检查。
+
+## 混合模式（实验性）
+
+通过 `jit.bbv.hybrid()`、`-jbbv=hybrid` 或 C API 的 `LUAJIT_MODE_HYBRID | LUAJIT_MODE_ON` 选择混合模式。普通入口继续使用 Trace 的热点计数、录制和惩罚机制。已有 Trace 保留。录制器在多次失败后把入口改成 `IFORL`、`IITERL`、`ILOOP` 或 `IFUNCF` 时，VM 才在相应位置尝试 BBV。显式调用 `jit.off(f)` 的函数仍禁用编译。启用调试钩子或正在录制时，BBV 让出分派。
+
+两个编译器通过标准 Lua 栈帧和字节码 PC 交接。同一函数的不同循环可分别使用两种机器码。遇到普通循环入口或已编译的 Trace 入口时，BBV 把控制权交还 VM。发布根 Trace 或调用 `jit.on(f)` 恢复被禁用的入口时，对应原型的旧块缓存会失效。当前没有从 BBV 热边主动升层、改写 Trace 的侧出口或跨编译器直接跳转。
+
+`jit.bbv.stats().hybrid` 表示选中了混合模式。`mapped` 和 `trace_mapped` 分别统计 BBV 和 Trace 映射的机器码字节。Trace 优先使用 `maxmcode` 预算，必要时回收 BBV 原型。BBV 只从剩余额度分配新页。Trace 自身的分配规则仍适用，建议 `maxmcode` 不小于 `sizemcode`。
+
 ## 引擎控制
 
 `require("jit.bbv")` 与 `jit.bbv` 是同一张表。一个状态中的所有协程共享所选引擎和缓存。
@@ -59,14 +74,15 @@ bbv.off()
 | 接口 | 含义 |
 | --- | --- |
 | `bbv.on([hotloop [, maxversions]])` | 选择并开启 BBV。从 Trace 模式切换时先清除已有 Trace。若后端不可用或无法切换，抛出错误。 |
+| `bbv.hybrid()` | 开启混合模式。保留已有 Trace，切换模式时清除旧的 BBV 版本。 |
 | `bbv.off()` | 释放 BBV 代码，切回 Trace，保留全局开关状态。 |
 | `bbv.flush()` | 清除 BBV 代码、版本和计数，不改变当前选择。 |
 | `bbv.status()` | 返回 `enabled, available`。前者表示当前已选择且开启 BBV，后者表示构建支持。 |
-| `jit.off()` / `jit.on()` | 暂停或恢复当前选中的引擎。`jit.status()` 的附加字符串中有 `bbv` 即表示已选择 BBV。 |
+| `jit.off()` / `jit.on()` | 暂停或恢复当前选中的引擎。`jit.status()` 的附加字符串 `bbv` 表示单独使用 BBV，`hybrid` 表示混合模式。 |
 | `jit.off(f)` / `jit.on(f)` | 禁止或允许函数原型参与编译。禁止时释放对应版本。原有递归参数同样适用。 |
 | `jit.flush(f)` / `jit.flush()` | 分别清除指定原型的代码或清空所有编译缓存。`jit.flush(traceno)` 仍针对 Trace。 |
 
-`hotloop` 可取 -1 至 65535。-1 表示跟随 `jit.opt.start("hotloop=…")`，0 和 1 都会在首次探测时尝试编译。函数入口和循环入口使用虚拟机现有的散列计数器，阈值是近似值，计数可能因碰撞而提前或延后。`maxversions` 可取 1 至 16，包含最后一个通用版本。设为 1 即只使用通用入口。省略参数会沿用当前设置。改变任一设置或在 BBV 模式下改变 `maxmcode` 会清空块缓存。
+`hotloop` 可取 -1 至 65535。-1 表示跟随 `jit.opt.start("hotloop=…")`，0 和 1 都会在首次探测时尝试编译。BBV 使用独立的散列计数器，阈值是近似值，计数可能因碰撞而提前或延后。混合模式由 Trace 判断热度，BBV 无需再次预热。`maxversions` 可取 1 至 16，包含最后一个通用版本。设为 1 即只使用通用入口。省略参数会沿用当前设置。改变任一设置或在 BBV 模式下改变 `maxmcode` 会清空块缓存。
 
 C 宿主可以在打开标准库之前调用 `luaJIT_setmode`。此时还没有通过 `luaopen_jit` 探测的可选 CPU 指令集，依赖这些指令的操作会保守地回到虚拟机。
 
@@ -136,4 +152,12 @@ make test-bbv
 
 `test/bbv_api.c` 测试多状态隔离、提前启用、逐个内存分配失败点的恢复，以及 POSIX 上的异步中断。交叉编译时可通过 `TEST_RUNNER` 指定测试执行器。
 
-`test/bbv_bench.lua` 预热后分别测量解释器、BBV 和 Trace JIT，验证三者的计算结果相同，再打印每次迭代耗时的中位数。`interp/BBV` 大于 1 代表 BBV 在该用例中快于解释器。此测量不含冷启动编译时间。高频元方法和频繁退出可能抵消收益，选择引擎前应在目标负载上测量。
+`test/bbv_bench.lua` 对解释器、BBV、Trace 和混合模式校验结果并打印热运行中位数。`hybrid blocks` 统计混合模式计时期间实际执行的 BBV 块数。高频元方法和频繁退出可能抵消收益，选择引擎前应在目标负载上测量。
+
+`test/bbv_hybrid.lua` 降低录制上限以验证两种引擎交接、缓存失效和代码页淘汰。另可用默认录制上限运行下面的压力测试。它刻意生成一个含 4200 条加法的超长循环，结果只适用于这类录制失败的场景。
+
+~~~sh
+for mode in trace hybrid bbv; do
+  ./src/luajit test/bbv_hybrid_bench.lua "$mode" 25000 7
+done
+~~~

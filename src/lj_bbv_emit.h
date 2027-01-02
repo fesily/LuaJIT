@@ -141,6 +141,13 @@ static int bbv_emit(BBVCompiler *c)
   BCOp op = bc_op(ins);
   BCReg a = bc_a(ins), b = bc_b(ins), k = bc_c(ins), d = bc_d(ins);
   TValue tv;
+  /* A block entered at a blacklisted site must not run through an
+  ** ordinary backedge. Static VM dispatch charges Trace's hotcounter.
+  ** Patched J* sites already take the default exit below. */
+  if ((G2J(c->B->g)->flags & JIT_F_HYBRID) &&
+      (op == BC_FORI || op == BC_FORL || op == BC_ITERL ||
+       op == BC_ITERN || op == BC_LOOP))
+    return BBV_STOP;
   if (op <= BC_ISF) return bbv_test(c, op, a, d);
   if (op >= BC_ADDVN && op <= BC_MODVV) return bbv_arith(c, op, a, b, k);
   if (op >= BC_BNOT && op <= BC_BSAR)

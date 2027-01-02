@@ -527,6 +527,10 @@ static void trace_stop(jit_State *J)
     setbc_op(pc, (int)op+(int)BC_JLOOP-(int)BC_LOOP);
     setbc_d(pc, traceno);
   addroot:
+    /* A new J* may lie in the middle of a previously compiled BBV block.
+    ** Drop only versions of the patched prototype. */
+    if (J->flags & JIT_F_HYBRID)
+      lj_bbv_flushproto(J2G(J), pt);
     /* Add to root trace chain in prototype. */
     J->cur.nextroot = pt->trace;
     pt->trace = (TraceNo1)traceno;

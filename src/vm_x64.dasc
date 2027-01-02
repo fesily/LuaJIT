@@ -2379,10 +2379,10 @@ static void build_subroutines(BuildCtx *ctx)
   |.macro bbv_hotcount, reg, regd, hot
   |  mov regd, PCd
   |  shr regd, 1
-  |  and regd, HOTCOUNT_PCMASK
-  |  cmp word [DISPATCH+reg+GG_DISP2HOT], 0
+  |  and regd, (BBV_ROOTS-1)*2
+  |  cmp word [r9+reg+BBV_OFS(BBVState, warm)], 0
   |  je hot
-  |  sub word [DISPATCH+reg+GG_DISP2HOT], 1
+  |  sub word [r9+reg+BBV_OFS(BBVState, warm)], 1
   |  jmp ->vm_bbvinterp
   |.endmacro
   |
@@ -2394,6 +2394,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  add PC, 4
   |  cmp r8d, BC_FUNCF
   |  jne >1
+  |  test byte [DISPATCH+DISPATCH_J(flags)], JIT_F_HYBRID
+  |  jnz >1				// Preserve normal Trace call probes.
   |  cmp byte [DISPATCH+DISPATCH_GL(hookmask)], 0
   |  jne >1
   |  mov r10, SAVE_L
@@ -2414,11 +2416,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  endbr
   |  sub PC, 4
   |->vm_bbvprobe:
+  |  mov r9, [DISPATCH+DISPATCH_J(bbv)]
   |  bbv_hotcount RB, RBd, >3
   |3:
   |  cmp byte [DISPATCH+DISPATCH_GL(hookmask)], 0
   |  jne ->vm_bbvinterp
-  |  mov r9, [DISPATCH+DISPATCH_J(bbv)]
   |  mov dword [DISPATCH+DISPATCH_GL(vmstate)], 0  // Native, no trace number.
   |  mov RB, [r9+BBV_OFS(BBVState, stats.executed)]  // Kept in RB across links.
   |->vm_bbvhot:
@@ -2499,8 +2501,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  inc byte [r9+r8+BBV_OFS(BBVState, shortexit)]
   |  test byte [r9+r8+BBV_OFS(BBVState, shortexit)], BBV_SHORT_LIMIT-1
   |  jnz ->vm_bbvinterp
-  |  and r8d, HOTCOUNT_SIZE-1
-  |  mov word [DISPATCH+r8*2+GG_DISP2HOT], BBV_COOLDOWN
+  |  mov word [r9+r8*2+BBV_OFS(BBVState, warm)], BBV_COOLDOWN
   |  inc qword [r9+BBV_OFS(BBVState, stats.backoffs)]
   |->vm_bbvinterp:
   |  endbr

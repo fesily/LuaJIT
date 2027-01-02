@@ -159,7 +159,8 @@ basic block as execution reaches it, specializes it for the observed
 types and links the successors lazily. A type mismatch can select a
 different version at the same bytecode position. Operations that require
 the VM resume at the original instruction with a normal Lua stack.
-Only one compiler is active per Lua state.
+The experimental hybrid mode lets different loops in the same function
+use different compilers.
 </p>
 <p>
 BBV is available with the JIT and GC64 on x64 (POSIX or Windows) and
@@ -183,6 +184,7 @@ bbv.off()
 </pre>
 
 <h3 id="jit_bbv_on"><tt>jit.bbv.on([hotloop [,maxversions]])<br>
+jit.bbv.hybrid()<br>
 jit.bbv.off()<br>
 jit.bbv.flush()<br>
 enabled, available = jit.bbv.status()</tt></h3>
@@ -197,13 +199,22 @@ Omitted arguments retain their previous settings. Changing either
 setting or <tt>-Omaxmcode</tt> clears the block cache.
 </p>
 <p>
+<tt>hybrid</tt> keeps existing traces and enables BBV for loop and
+function entries blacklisted after repeated recording failures. Normal
+hot counters, root recording and side traces retain priority. Explicitly
+disabled functions stay disabled. Both engines hand control back to
+the VM at bytecode boundaries. The trace allocator has first claim on
+<tt>-Omaxmcode</tt>. The <tt>hybrid</tt> flag in <tt>stats()</tt> identifies
+this mode. <tt>trace_mapped</tt> counts bytes mapped by the trace compiler.
+</p>
+<p>
 <tt>off</tt> frees the block cache and selects trace mode.
 <tt>flush</tt> clears BBV code and statistics without changing engines.
 <tt>jit.off()</tt> and <tt>jit.on()</tt> pause and resume the selected
 engine. Per-function controls also apply to BBV. <tt>status</tt> returns
 whether BBV is enabled and whether this build supports it. Selecting an
 unavailable backend raises an error. <tt>jit.status()</tt> includes
-<tt>"bbv"</tt> when BBV is selected.
+<tt>"bbv"</tt> in exclusive mode or <tt>"hybrid"</tt> in hybrid mode.
 </p>
 
 <h3 id="jit_bbv_inspect"><tt>stats = jit.bbv.stats()<br>

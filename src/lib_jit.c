@@ -106,6 +106,7 @@ LJLIB_CF(jit_status)
   L->top = L->base;
   setboolV(L->top++, (J->flags & JIT_F_ON) ? 1 : 0);
   if (J->flags & JIT_F_BBV) setstrV(L, L->top++, lj_str_newlit(L, "bbv"));
+  if (J->flags & JIT_F_HYBRID) setstrV(L, L->top++, lj_str_newlit(L, "hybrid"));
   flagbits_to_strings(L, J->flags, JIT_F_CPU, JIT_F_CPUSTRING);
   flagbits_to_strings(L, J->flags, JIT_F_OPT, JIT_F_OPTSTRING);
   return (int)(L->top - L->base);
@@ -437,7 +438,7 @@ static int luaopen_jit_util(lua_State *L)
 static int jit_bbv_enabled(lua_State *L)
 {
 #if LJ_HASBBV
-  return (L2J(L)->flags & (JIT_F_ON|JIT_F_BBV)) == (JIT_F_ON|JIT_F_BBV);
+  return (L2J(L)->flags & JIT_F_ON) && (L2J(L)->flags & JIT_F_ANYBBV);
 #else
   UNUSED(L);
   return 0;
@@ -491,12 +492,21 @@ LJLIB_CF(jit_bbv_on)
 #endif
 }
 
+LJLIB_CF(jit_bbv_hybrid)
+{
+  if (!luaJIT_setmode(L, 0, LUAJIT_MODE_HYBRID|LUAJIT_MODE_ON))
+    return luaL_error(L, "cannot activate the hybrid JIT");
+  return 0;
+}
+
 LJLIB_CF(jit_bbv_start)
 {
   if (L->base < L->top && tvisstr(L->base)) {
     GCstr *s = strV(L->base);
     if (s->len == 3 && !memcmp(strdata(s), "off", 3))
       return lj_cf_jit_bbv_off(L);
+    if (s->len == 6 && !memcmp(strdata(s), "hybrid", 6))
+      return lj_cf_jit_bbv_hybrid(L);
     if (s->len == 2 && !memcmp(strdata(s), "on", 2)) lua_remove(L, 1);
   }
   return lj_cf_jit_bbv_on(L);
@@ -519,7 +529,12 @@ LJLIB_CF(jit_bbv_stats)
   {
     jit_State *J = L2J(L);
     BBVState *B = J->bbv;
-    setintfield(L, t, "hotloop", B && B->hotloop >= 0 ? B->hotloop :
+    setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "hybrid")),
+	     (J->flags & JIT_F_HYBRID) != 0);
+    setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "trace_mapped")),
+	    (double)J->szallmcarea);
+    setintfield(L, t, "hotloop", !(J->flags & JIT_F_HYBRID) &&
+		B && B->hotloop >= 0 ? B->hotloop :
 		J->param[JIT_P_hotloop]);
     setintfield(L, t, "maxversions", B ? B->maxversions : BBV_DEFAULTVERSIONS);
     setintfield(L, t, "maxmcode", J->param[JIT_P_maxmcode]);
@@ -699,7 +714,7 @@ static int jitopt_param(jit_State *J, const char *str)
       }
 #if LJ_HASBBV
       if (i == JIT_P_maxmcode && J->param[i] != (int32_t)n &&
-	  (J->flags & JIT_F_BBV))
+	  (J->flags & JIT_F_ANYBBV))
 	lj_bbv_flushall(J);
 #endif
       J->param[i] = (int32_t)n;
@@ -928,7 +943,7 @@ static uint32_t jit_cpudetect(void)
 static void jit_init(lua_State *L)
 {
   jit_State *J = L2J(L);
-  J->flags = (J->flags & JIT_F_BBV) | jit_cpudetect() |
+  J->flags = (J->flags & JIT_F_ANYBBV) | jit_cpudetect() |
 	     JIT_F_ON | JIT_F_OPT_DEFAULT;
 #if LJ_TARGET_UNALIGNED
   G(L)->tmptv.u64 = U64x(0000504d,4d500000);

@@ -70,10 +70,12 @@ local function measure(fn, mode, expected)
   jit.flush()
   if mode == "interp" then jit.off()
   elseif mode == "bbv" then bbv.on(16, 4)
+  elseif mode == "hybrid" then bbv.hybrid()
   else jit.on() end
   fn(10000)
   fn(n)
   collectgarbage()
+  local blocks = mode == "hybrid" and bbv.stats().executed or 0
   local times = {}
   for i=1,trials do
     local start = os.clock()
@@ -88,18 +90,21 @@ local function measure(fn, mode, expected)
   end
   table.sort(times)
   local mid = math.floor((trials+1)/2)
-  return (times[mid] + times[trials+1-mid])/2, expected
+  return (times[mid] + times[trials+1-mid])/2, expected,
+         mode == "hybrid" and (bbv.stats().executed - blocks) or 0
 end
 jit.off(measure)
 
 print(("%s %s %s   %d iterations   median of %d trials   ns/iteration")
       :format(jit.version, jit.os, jit.arch, n, trials))
-print(("%-14s %10s %10s %10s %12s"):format("kernel", "interp", "BBV", "trace", "interp/BBV"))
+print(("%-14s %10s %10s %10s %10s %12s %14s")
+      :format("kernel", "interp", "BBV", "trace", "hybrid", "interp/BBV", "hybrid blocks"))
 for _, case in ipairs(cases) do
   local name, fn = case[1], case[2]
   local interp, expected = measure(fn, "interp")
   local native = measure(fn, "bbv", expected)
   local trace = measure(fn, "trace", expected)
-  print(("%-14s %10.2f %10.2f %10.2f %11.2fx")
-        :format(name, interp, native, trace, interp/native))
+  local hybrid, _, blocks = measure(fn, "hybrid", expected)
+  print(("%-14s %10.2f %10.2f %10.2f %10.2f %11.2fx %14.0f")
+        :format(name, interp, native, trace, hybrid, interp/native, blocks))
 end

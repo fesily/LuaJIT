@@ -186,7 +186,7 @@ static void bbv_removeproto(BBVState *B, GCproto *pt, int cool)
   for (i = 0; i < BBV_ROOTS; i++) {
     const BCIns *pc = B->root[i].pc;
     if ((uintptr_t)pc - (uintptr_t)proto_bc(pt) < pt->sizebc * sizeof(BCIns)) {
-      if (cool) hotcount_set(G2GG(B->g), pc, BBV_COOLDOWN);
+      if (cool) B->warm[i] = BBV_COOLDOWN;
       B->root[i].pc = NULL;
       B->root[i].target = NULL;
       B->shortexit[i] = 0;
@@ -215,6 +215,7 @@ void lj_bbv_flushall(jit_State *J)
     }
     memset(B->root, 0, sizeof(B->root));
     memset(B->shortexit, 0, sizeof(B->shortexit));
+    memset(B->warm, 0, sizeof(B->warm));
     B->origin = NULL;
     memset(&B->stats, 0, sizeof(B->stats));
     if (J->flags & JIT_F_BBV) lj_dispatch_init_hotcount(J2G(J));
@@ -438,6 +439,23 @@ static void bbv_evict(BBVState *B, BBVProto *keep)
   }
 }
 
+/* Trace gets first claim on maxmcode. Its allocator may need space before
+** publishing a new trace. Both allocators run outside native BBV blocks. */
+static size_t bbv_budget(jit_State *J)
+{
+  size_t limit = (size_t)J->param[JIT_P_maxmcode] << 10;
+  size_t used = (J->flags & JIT_F_HYBRID) ? J->szallmcarea : 0;
+  return limit > used ? limit - used : 0;
+}
+
+void lj_bbv_reclaim(jit_State *J, size_t need)
+{
+  size_t left = bbv_budget(J);
+  left = left > need ? left - need : 0;
+  while (J->bbv->stats.mapped > left)
+    bbv_evict(J->bbv, NULL);
+}
+
 /* Nothing executes on this state's code pages inside the resolver. Toggle
 ** only the current page. All subsequent relinking writes data, not code. */
 static BBVPage *bbv_reserve(BBVState *B, BBVProto *P, size_t size)
@@ -448,7 +466,7 @@ static BBVPage *bbv_reserve(BBVState *B, BBVProto *P, size_t size)
     if (!lj_mcode_bbv_protect(page->code, page->size, 1)) return NULL;
   } else {
     size_t sz = (size + LJ_PAGESIZE-1) & ~(size_t)(LJ_PAGESIZE-1);
-    size_t limit = (size_t)J->param[JIT_P_maxmcode] << 10;
+    size_t limit = bbv_budget(J);
     if (P->mapped + sz > limit) return NULL;
     while (B->stats.mapped + sz > limit) bbv_evict(B, P);
     page = (BBVPage *)bbv_new(B, sizeof(*page));
@@ -602,7 +620,7 @@ static MCode *bbv_resolve(lua_State *L, const BCIns *pc, BBVLink *link)
   if (!P && !(*pp = P = bbv_newproto(B, pt))) {
     /* Without a weak prototype entry we cannot cache a negative result. */
     B->stats.failures++;
-    hotcount_set(L2GG(L), pc, BBV_COOLDOWN);
+    B->warm[BBV_PCHASH(pc)] = BBV_COOLDOWN;
     return (MCode *)lj_vm_bbvinterp;
   }
   root = &B->root[BBV_PCHASH(pc)];

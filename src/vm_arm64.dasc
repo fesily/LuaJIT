@@ -1963,12 +1963,12 @@ static void build_subroutines(BuildCtx *ctx)
   |// PC is unbiased while entering a block or returning to the VM.
   |.macro bbv_hotcount, hot
   |  lsr TMP0, PC, #1
-  |  and TMP0, TMP0, #HOTCOUNT_PCMASK
-  |  add TMP0, TMP0, #GG_G2DISP+GG_DISP2HOT
-  |  ldrh TMP1w, [GL, TMP0]
+  |  and TMP0, TMP0, #(BBV_ROOTS-1)*2
+  |  add TMP0, x12, TMP0
+  |  ldrh TMP1w, [TMP0, #BBV_OFS(BBVState, warm)]
   |  cbz TMP1w, hot
   |  sub TMP1w, TMP1w, #1
-  |  strh TMP1w, [GL, TMP0]
+  |  strh TMP1w, [TMP0, #BBV_OFS(BBVState, warm)]
   |  b ->vm_bbvinterp
   |.endmacro
   |
@@ -1981,6 +1981,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  add RA, BASE, RA, lsl #3
   |  cmp TMP2, #BC_FUNCF
   |  bne >1
+  |  ldr TMP0w, [GL, #GL_J(flags)]
+  |  tst TMP0w, #JIT_F_HYBRID
+  |  bne >1				// Preserve normal Trace call probes.
   |  ldrb TMP0w, GL->hookmask
   |  cbnz TMP0w, >1
   |  ldr TMP0, L->maxstack
@@ -2001,11 +2004,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  bti_jump
   |  sub PC, PC, #4
   |->vm_bbvprobe:
+  |  ldr x12, [GL, #GL_J(bbv)]
   |  bbv_hotcount >3
   |3:
   |  ldrb TMP0w, GL->hookmask
   |  cbnz TMP0w, ->vm_bbvinterp
-  |  ldr x12, [GL, #GL_J(bbv)]
   |  st_vmstate wzr
   |  ldr RB, [x12, #BBV_OFS(BBVState, stats.executed)]  // Kept across links.
   |->vm_bbvhot:
@@ -2092,10 +2095,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  strb TMP2w, [TMP1, TMP0]
   |  tst TMP2w, #BBV_SHORT_LIMIT-1
   |  bne ->vm_bbvinterp
-  |  and TMP0, TMP0, #HOTCOUNT_SIZE-1
-  |  add TMP1, GL, #GG_G2DISP+GG_DISP2HOT
+  |  add TMP1, x12, TMP0, lsl #1
   |  mov TMP2w, #BBV_COOLDOWN
-  |  strh TMP2w, [TMP1, TMP0, lsl #1]
+  |  strh TMP2w, [TMP1, #BBV_OFS(BBVState, warm)]
   |  ldr TMP0, [x12, #BBV_OFS(BBVState, stats.backoffs)]
   |  add TMP0, TMP0, #1
   |  str TMP0, [x12, #BBV_OFS(BBVState, stats.backoffs)]

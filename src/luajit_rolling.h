@@ -49,6 +49,7 @@ enum {
 
   LUAJIT_MODE_TRACE,		/* Flush a compiled trace. */
   LUAJIT_MODE_BBV,		/* Select, deselect or flush the BBV backend. */
+  LUAJIT_MODE_HYBRID,		/* Keep tracing, use BBV for blacklisted roots. */
 
   LUAJIT_MODE_WRAPCFUNC = 0x10,	/* Set wrapper mode for C function calls. */
 
