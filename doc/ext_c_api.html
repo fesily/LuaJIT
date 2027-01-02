@@ -108,9 +108,13 @@ the entire Lua state, including coroutines.
 <tt>LUAJIT_MODE_OFF</tt> releases the block cache and selects the trace
 JIT, preserving the global on/off setting. <tt>LUAJIT_MODE_FLUSH</tt>
 resets only the block cache and its counters.
-Use <tt>LUAJIT_MODE_HYBRID | LUAJIT_MODE_ON</tt> for experimental
-trace-first dispatch with BBV at blacklisted roots. This preserves
-existing traces. The off and flush flags have the same effect as for BBV.
+</p>
+<p>
+Use <tt>LUAJIT_MODE_TIERED | LUAJIT_MODE_ON</tt> to run BBV on warm
+entries and let the trace compiler take over hot code. Use
+<tt>LUAJIT_MODE_HYBRID | LUAJIT_MODE_ON</tt> for trace-first dispatch
+with BBV at blacklisted roots. Both experimental modes preserve existing
+traces. The off and flush flags have the same effect as for BBV.
 </p>
 
 <h3 id="mode_func"><tt>luaJIT_setmode(L, idx, LUAJIT_MODE_FUNC|flag)</tt><br>

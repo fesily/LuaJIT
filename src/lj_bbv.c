@@ -3,9 +3,9 @@
 ** See Copyright Notice in luajit.h
 **
 ** An ordinary interpreter frame is the calling convention between blocks.
-** Generated code never holds the only copy of a live value at a branch or
-** an exit. There are no calls to Lua, GC points or pending native returns
-** while a version is running. In particular, only the VM can call resolve.
+** Dirty numeric values may stay in registers across compatible links.
+** Each observable exit restores the frame before leaving.
+** Only the VM can call resolve, grow the Lua stack or run the collector.
 */
 
 #define lj_bbv_c
@@ -15,14 +15,18 @@
 #if LJ_HASBBV
 
 #include "lj_bc.h"
+#include "lj_bbv_ir.h"
 #include "lj_dispatch.h"
 #include "lj_frame.h"
 #include "lj_gc.h"
 #include "lj_mcode.h"
 #include "lj_vm.h"
 
-#define BBV_MAXINS	32	/* Also bounds latency of an asynchronous hook. */
 #define BBV_BLOCKS	32
+/* A completed straight-line prefix can amortize a VM handoff by itself.
+** Only count shorter explicit fallbacks toward the short-exit cooldown.
+** Failed guards may have executed just one instruction in a long block. */
+#define BBV_LONG_PREFIX	12
 #define BBV_PCHASH(pc)	((u32ptr(pc)>>2) & (BBV_ROOTS-1))
 #define BBV_PTHASH(pt)	((u32ptr(pt)>>4) & (BBV_PROTOS-1))
 
@@ -164,6 +168,7 @@ static void bbv_freeproto(BBVState *B, BBVProto *P)
 	BBVVersion *vn = v->next;
 	B->stats.bytes -= v->size;
 	B->stats.versions--;
+	if (v->ir) bbv_delete(B, v->ir, v->nins*sizeof(BBVIRIns));
 	bbv_delete(B, v, BBV_VERSIZE(P->pt));
 	v = vn;
       }
@@ -201,6 +206,68 @@ void lj_bbv_flushproto(global_State *g, GCproto *pt)
   if (B && B->stats.protos) bbv_removeproto(B, pt, 0);
 }
 
+/* A terminal side trace already restores the VM frame. Only add a BBV
+** probe if the exit has some work to amortize it: a table access or at
+** least four straight-line operations before the next control transfer.
+** A synthetic return PC, a call or a MULTRES consumer is not eligible. */
+int lj_bbv_canside(const jit_State *J, const BCIns *pc)
+{
+  GCproto *pt = J->pt;
+  unsigned i;
+  if (!pt || (pt->flags & PROTO_NOJIT) ||
+      (uintptr_t)pc - (uintptr_t)proto_bc(pt) >= pt->sizebc * sizeof(BCIns))
+    return 0;
+  for (i = 0; i < 4; i++, pc++) {
+    BCOp op;
+    if (pc >= proto_bc(pt) + pt->sizebc) return 0;
+    op = bc_op(*pc);
+    if ((op >= BC_MOV && op <= BC_MODVV) ||
+	(op >= BC_KSTR && op <= BC_USETP)) continue;
+    return (op >= BC_GGET && op <= BC_TSETB) || op == BC_TSETR;
+  }
+  return 1;
+}
+
+/* A newly patched J* instruction can be in the middle of a BBV block.
+** Count a promotion only if a published version covered this root (or
+** the first real instruction after a function header). */
+void lj_bbv_traceroot(jit_State *J, GCproto *pt, const BCIns *pc)
+{
+  BBVState *B = J->bbv;
+  BBVProto *P = *bbv_proto(B, pt);
+  if (!P) return;
+  if (J->flags & JIT_F_TIERED) {
+    BCPos pos = proto_bcpos(pt, pc);
+    BCPos i;
+    if (!pos) pos = 1;
+    for (i = 0; i < BBV_MAXINS && i < pos; i++) {
+      BBVBlock *b = *bbv_block(P, pos-i);
+      if (b) {
+	BBVVersion *v;
+	for (v = b->first; v; v = v->next) {
+	  if (v->nins > i && v->hits) {
+	    B->stats.promotions++;
+	    goto done;
+	  }
+	}
+      }
+    }
+  }
+done:
+  bbv_removeproto(B, pt, 0);
+}
+
+void lj_bbv_initwarm(jit_State *J)
+{
+  BBVState *B = J->bbv;
+  int32_t n = (J->flags & JIT_F_TIERED) ? B->tierwarm :
+	      (J->flags & JIT_F_BBV) ? B->hotloop : 0;
+  uint32_t i;
+  if (n < 0) n = J->param[JIT_P_hotloop];
+  for (i = 0; i < BBV_ROOTS; i++)
+    B->warm[i] = (uint16_t)(n > 65535 ? 65535 : n > 0 ? n-1 : 0);
+}
+
 void lj_bbv_flushall(jit_State *J)
 {
   BBVState *B = J->bbv;
@@ -215,10 +282,9 @@ void lj_bbv_flushall(jit_State *J)
     }
     memset(B->root, 0, sizeof(B->root));
     memset(B->shortexit, 0, sizeof(B->shortexit));
-    memset(B->warm, 0, sizeof(B->warm));
     B->origin = NULL;
     memset(&B->stats, 0, sizeof(B->stats));
-    if (J->flags & JIT_F_BBV) lj_dispatch_init_hotcount(J2G(J));
+    lj_bbv_initwarm(J);  /* Do not reset Trace's penalties on a BBV flush. */
   }
 }
 
@@ -263,11 +329,28 @@ typedef struct BBVCompiler {
   GCproto *pt;
   BBVVersion *v;
   const BCIns *start, *pc;
-  uint16_t written;
-  uint8_t exits[BBV_MAXINS];
+  const BCIns *target[2];
+  BBVIRIns ir[BBV_MAXINS];
+  uint8_t reg[LJ_MAX_SLOTS];	/* Register index plus one, or zero. */
+  uint8_t weight[LJ_MAX_SLOTS];
+#if BBV_NGP
+  uint8_t iweight[LJ_MAX_SLOTS];
+#endif
+  uint8_t carry[16];		/* Bound optional extra guards per version. */
+  uint8_t kreg[BBV_MAXINS];	/* Register plus one for an invariant constant. */
+  struct { uint8_t k, t, reg; } pool[BBV_NFP];
+  BBVRegSet dirty, written, stackreq, firstdef;
+  BBVRegSet live, forward;	/* Live slots and incoming values to preserve. */
+  uint8_t level, accum;		/* Stack level and a loop accumulator hint. */
+  struct {
+    BBVRegSet dirty, written;
+    uint8_t used, hot;
+  } exits[BBV_MAXINS];
 } BBVCompiler;
 
-enum { BBV_BODY, BBV_FAST, BBV_MISS, BBV_POLL, BBV_TAKEN, BBV_FALL, BBV_EXIT };
+enum { BBV_BODY, BBV_FAST, BBV_MISS, BBV_POLL, BBV_TAKEN, BBV_FALL, BBV_SYNC,
+       BBV_EXIT,
+       BBV_HOT = BBV_EXIT + BBV_MAXINS };
 enum { BBV_STOP, BBV_NEXT, BBV_END };
 
 static uint8_t bbv_tag(cTValue *tv)
@@ -296,11 +379,25 @@ static uint8_t bbv_type(BBVCompiler *c, BCReg slot)
   return t;
 }
 
-static int bbv_exitlabel(BBVCompiler *c)
+static int bbv_snapshot(BBVCompiler *c, int hot)
 {
   int i = (int)(c->pc - c->start);
-  c->exits[i] = 1;
-  return BBV_EXIT + i;
+  if (!c->exits[i].used && !c->exits[i].hot) {
+    c->exits[i].dirty = c->dirty;
+    c->exits[i].written = c->written;
+    c->v->nsnap++;
+  }
+  if (hot) c->exits[i].hot = 1;
+  else c->exits[i].used = 1;
+  return (hot ? BBV_HOT : BBV_EXIT) + i;
+}
+
+#define bbv_exitlabel(c)	bbv_snapshot((c), 0)
+
+/* Match the VM's biased PC and 16-bit hotcounter layout. */
+static int bbv_hotoffset(const BCIns *pc)
+{
+  return (int)((u32ptr(pc+1) >> 1) & HOTCOUNT_PCMASK);
 }
 
 static void bbv_linkinit(BBVLink *link, const BCIns *pc, BBVVersion *from)
@@ -308,6 +405,14 @@ static void bbv_linkinit(BBVLink *link, const BCIns *pc, BBVVersion *from)
   link->dest.pc = pc;
   link->dest.target = (MCode *)lj_vm_bbvedge;
   link->from = from;
+}
+
+/* Normal targets need the full Lua frame. Keep the native store sequence
+** in the link until the resolver has proved a register-only edge safe. */
+static void bbv_linktarget(BBVLink *link, MCode *target)
+{
+  if (link->fallback) link->fallback = target;
+  else link->dest.target = target;
 }
 
 /* A predecessor may bypass the entire guard chain if its outgoing facts
@@ -320,24 +425,7 @@ static int bbv_implies(BBVVersion *from, BBVVersion *v, BCReg n)
   return 1;
 }
 
-/* A small prefix of numeric slots has a fixed register assignment. The
-** frame is authoritative. A direct edge may bypass the loads only when
-** the predecessor has already materialized every requested register. */
-/* xmm6..xmm15 are nonvolatile on Windows. */
-#define BBV_FPSLOTS	(LJ_ABI_WIN ? 3 : 13)
-#define BBV_FPMASK(s)	((s) < BBV_FPSLOTS ? (1u << (s)) : 0)
 #define BBV_STAT(field) BBV_OFS(BBVState, stats.field)
-
-static void bbv_guard(BBVCompiler *c, BCReg slot, uint8_t t, int label);
-
-static void bbv_def(BBVCompiler *c, BCReg slot, uint8_t t)
-{
-  unsigned mask = BBV_FPMASK(slot);
-  lj_assertG_(c->B->g, slot < c->pt->framesize, "bad BBV output slot %d", slot);
-  c->written |= mask;
-  c->v->regout &= ~mask;
-  c->v->out[slot] = t;
-}
 
 /* For unknown values (e.g. a freshly loaded table field), check the tag
 ** at the consuming instruction. A successful check refines the context. */
@@ -345,7 +433,10 @@ static int bbv_require(BBVCompiler *c, BCReg slot, uint8_t want)
 {
   uint8_t t = bbv_type(c, slot);
   if (t == BBV_ANY) {
-    bbv_guard(c, slot, want, bbv_exitlabel(c));
+    BBVIRIns *ir = &c->ir[c->v->nins];
+    lj_assertG_(c->B->g, ir->ncheck < 3, "too many operand guards");
+    ir->check[ir->ncheck][0] = (uint8_t)slot;
+    ir->check[ir->ncheck++][1] = want;
     c->v->out[slot] = want;
     return 1;
   }
@@ -378,6 +469,18 @@ static int bbv_isnumber(uint8_t t)
   return t == BBV_NUM || t == BBV_INT;
 }
 
+/* A patched bytecode returns control to the trace without cooling a
+** successful block. Let the VM perform the actual entry and its checks. */
+static int bbv_tracetarget(const BCIns *pc)
+{
+  BCOp op = bc_op(*pc);
+  return op == BC_JFORI || op == BC_JFORL ||
+	 op == BC_JITERL || op == BC_JLOOP;
+}
+
+#include "lj_bbv_record.h"
+#include "lj_bbv_reg.h"
+
 /* Backend entry points are deliberately private to this translation unit. */
 #if LJ_TARGET_X64
 #include "lj_bbv_x64.h"
@@ -397,10 +500,11 @@ int lj_bbv_init(lua_State *L)
   memset(B, 0, sizeof(*B));
   B->g = G(L);
   B->maxversions = BBV_DEFAULTVERSIONS;
+  B->tierwarm = BBV_TIERWARM;
   B->hotloop = -1;
   dasm_init(B, DASM_MAXSECTION);
   if (!B->oom) dasm_setupglobal(B, NULL, 0);
-  if (!B->oom) dasm_growpc(B, BBV_EXIT + BBV_MAXINS);
+  if (!B->oom) dasm_growpc(B, BBV_HOT + BBV_MAXINS);
   if (B->oom) {
     if (B->D) dasm_free(B);
     lj_mem_freet(G(L), B);
@@ -444,7 +548,7 @@ static void bbv_evict(BBVState *B, BBVProto *keep)
 static size_t bbv_budget(jit_State *J)
 {
   size_t limit = (size_t)J->param[JIT_P_maxmcode] << 10;
-  size_t used = (J->flags & JIT_F_HYBRID) ? J->szallmcarea : 0;
+  size_t used = (J->flags & JIT_F_COMBINED) ? J->szallmcarea : 0;
   return limit > used ? limit - used : 0;
 }
 
@@ -496,13 +600,58 @@ static BBVPage *bbv_reserve(BBVState *B, BBVProto *P, size_t size)
 
 enum { BBV_OK, BBV_INTERP, BBV_FAILED, BBV_INVALID };
 
-/* Keep loop invariants and accumulators live across intervening branches.
-** The jump's stack level excludes dead temporaries. These facts are part
-** of the entry guards, so a different predecessor can safely reuse this
-** version. Only the first version gets optional constraints. */
-static void bbv_carry(BBVCompiler *c, const BBVVersion *from)
+/* Only add facts about untouched slots. Optional facts become ordinary
+** entry guards and must be checked on every other incoming path. */
+static void bbv_keep(BBVCompiler *c, BCReg i, uint8_t t)
 {
   BBVVersion *v = c->v;
+  if (v->out[i] != BBV_UNSEEN || t >= BBV_ANY ||
+      v->ncarry == sizeof(c->carry)) return;
+  lj_assertG_(c->B->g, bbv_tag(c->base+i) == t, "bad carried type");
+  v->in[i] = v->out[i] = t;
+  v->nguard++;
+  if (i < 16) v->carried |= (uint16_t)(1u << i);
+  c->carry[v->ncarry++] = (uint8_t)i;
+  if (t == BBV_NUM) c->weight[i] = 1;
+#if BBV_NGP
+  if (t == BBV_INT) c->iweight[i] = 1;
+#endif
+}
+
+/* The first compiled backedge may have no native predecessor yet. Look
+** ahead to a numeric loop test or one accumulator update. This is only
+** a hint for guard selection, never a proof or an extra emitted block. */
+static void bbv_loophint(BBVCompiler *c, BCOp op)
+{
+  const BCIns *pc = c->target[0];
+  BCReg n = c->level;
+  if (!pc || pc >= c->start || pc < proto_bc(c->pt)+1) return;
+  if (op == BC_JMP && bc_op(*pc) <= BC_ISGT) {
+    BCReg a = bc_a(*pc), d = bc_d(*pc);
+    if (a < n && c->v->out[a] == BBV_UNSEEN && tvisnumber(c->base+a))
+      bbv_keep(c, a, bbv_tag(c->base+a));
+    if (d < n && c->v->out[d] == BBV_UNSEEN && tvisnumber(c->base+d))
+      bbv_keep(c, d, bbv_tag(c->base+d));
+  } else if (op == BC_FORL || op == BC_IFORL) {
+    unsigned i;
+    n = bc_a(*c->pc);
+    for (i = 0; i < BBV_MAXINS && pc < c->start; i++, pc++) {
+      BCIns ins = *pc;
+      BCOp arith = bc_op(ins);
+      BCReg a = bc_a(ins);
+      if (arith >= BC_ADDVN && arith <= BC_MODVV && a < n &&
+	  (a == bc_b(ins) || (arith >= BC_ADDVV && a == bc_c(ins))) &&
+	  c->v->out[a] == BBV_UNSEEN && tvisnumber(c->base+a)) {
+	bbv_keep(c, a, bbv_tag(c->base+a));
+	c->accum = (uint8_t)a;
+	break;
+      }
+    }
+  }
+}
+
+static void bbv_carry(BBVCompiler *c, const BBVVersion *from)
+{
   BCIns ins = *c->pc;
   BCOp op = bc_op(ins);
   BCReg i, n;
@@ -518,31 +667,23 @@ static void bbv_carry(BBVCompiler *c, const BBVVersion *from)
   else
     return;
   if (n > c->pt->framesize) n = c->pt->framesize;
-  for (i = 0; i < n && i < BBV_FPSLOTS; i++) {
-    uint8_t t = from->out[i];
-    if (v->out[i] == BBV_UNSEEN && bbv_isnumber(t)) {
-      unsigned mask = BBV_FPMASK(i);
-      lj_assertG_(c->B->g, bbv_tag(c->base+i) == t, "bad carried type");
-      v->in[i] = v->out[i] = t;
-      v->nguard++;
-      v->carried |= mask;
-      if (t == BBV_NUM) {
-	v->regin |= mask;
-	v->regout |= mask;
-      }
-    }
-  }
+  c->level = (uint8_t)n;
+  bbv_loophint(c, op);
+  if (from)
+    for (i = 0; i < n; i++) bbv_keep(c, i, from->out[i]);
 }
 
 static int bbv_compile(BBVState *B, BBVProto *P, BBVVersion *v,
-		       const TValue *base, const BCIns *pc, BBVVersion *from)
+		       const TValue *base, const BCIns *pc, BBVVersion *from,
+		       int first)
 {
   BBVCompiler c;
   BBVPage *page;
-  int body, fast, status = BBV_NEXT;
+  int body, fast, sync = 0, status = BBV_NEXT;
   size_t size;
   memset(&c, 0, sizeof(c));
   c.B = B;
+  c.accum = NO_REG;
   c.base = base;
   c.pt = P->pt;
   c.v = v;
@@ -552,46 +693,62 @@ static int bbv_compile(BBVState *B, BBVProto *P, BBVVersion *v,
   memset(v->in, BBV_ANY, c.pt->framesize);
   memset(v->out, BBV_UNSEEN, c.pt->framesize);
   bbv_linkinit(&v->miss, pc, v);
-  B->oom = 0;
-  dasm_setup(B, bbv_actions);
-  bbv_begin(&c);
   for (; v->nins < BBV_MAXINS; c.pc++) {
     BCPos pos = proto_bcpos(c.pt, c.pc);
     if (pos >= c.pt->sizebc) return BBV_FAILED;
     if (c.pc != pc && (P->targets[pos >> 3] & (1u << (pos & 7)))) break;
-    status = bbv_emit(&c);
+    status = bbv_record(&c);
     if (status == BBV_STOP) {
       if (!v->nins && !v->nguard) return BBV_INTERP;
-      if (v->deferred)
-	bbv_jump(&c, 0, c.pc);
-      else
-	bbv_fallback(&c, c.pc);
       break;
     }
     v->nins++;
     if (status == BBV_END) break;
   }
-  if (status == BBV_NEXT) bbv_jump(&c, 0, c.pc);
-  if (from && !v->generic && !v->self && status != BBV_STOP &&
-      c.pc < proto_bc(c.pt) + c.pt->sizebc)
+  if (first && !v->generic && status != BBV_STOP &&
+      c.pc < proto_bc(c.pt) + c.pt->sizebc &&
+      c.target[0] != pc && c.target[1] != pc)
     bbv_carry(&c, from);
-  bbv_finish(&c);
+  bbv_optloads(&c);
+  bbv_allocate(&c, from);
+  B->oom = 0;
+  dasm_setup(B, bbv_actions);
+  bbv_emit(&c, status);
   if (B->oom || dasm_checkstep(B, -1) || dasm_link(B, &size) || !size)
     return BBV_FAILED;
   body = dasm_getpclabel(B, BBV_BODY);
   fast = dasm_getpclabel(B, BBV_FAST);
   if (body < 0 || fast < body || (size_t)fast >= size) return BBV_FAILED;
+  if (v->pending) {
+    sync = dasm_getpclabel(B, BBV_SYNC);
+    if (sync < 0 || (size_t)sync >= size) return BBV_FAILED;
+  }
   page = bbv_reserve(B, P, size);
   if (!page) return BBV_FAILED;
   v->entry = page->code + page->used / sizeof(MCode);
   v->body = v->entry + body / sizeof(MCode);
   v->fast = v->entry + fast / sizeof(MCode);
   v->size = (uint32_t)size;
+  if (v->pending) {
+    unsigned i;
+    for (i = 0; i < 2; i++) {
+      BBVLink *link = &v->edge[i];
+      if (link->from == v) {
+	link->fallback = link->dest.target;
+	link->dest.target = v->entry + sync / sizeof(MCode);
+      }
+    }
+  }
   status = dasm_encode(B, v->entry);
   lj_mcode_sync(v->entry, v->entry+size/sizeof(MCode));
   if (!lj_mcode_bbv_protect(page->code, page->size, 0)) return BBV_INVALID;
   if (status) return BBV_FAILED;
   page->used += (size + 15) & ~(size_t)15;
+  if (B->keepir && v->nins) {
+    size_t n = v->nins * sizeof(BBVIRIns);
+    v->ir = (BBVIRIns *)bbv_new(B, n);
+    if (v->ir) memcpy(v->ir, c.ir, n);
+  }
   return BBV_OK;
 }
 
@@ -644,7 +801,7 @@ static MCode *bbv_resolve(lua_State *L, const BCIns *pc, BBVLink *link)
     /* Reserve the final context for unspecialized input. */
     v->generic = b->count + 1 == B->maxversions;
     status = bbv_compile(B, P, v, L->base, pc,
-			 !b->first && link ? link->from : NULL);
+			 !b->first && link ? link->from : NULL, !b->first);
     if (status != BBV_OK) {
       bbv_delete(B, v, BBV_VERSIZE(pt));
       if (status == BBV_INVALID) {
@@ -666,6 +823,14 @@ static MCode *bbv_resolve(lua_State *L, const BCIns *pc, BBVLink *link)
     b->count++;
     B->stats.versions++;
     B->stats.compiled++;
+    B->stats.irins += v->nins;
+    B->stats.elided += v->nelide;
+    B->stats.snapshots += v->nsnap;
+    B->stats.loopregs += bbv_bitcount(v->loopregs);
+    B->stats.hoisted += v->nkreg;
+    B->stats.loadchecks += v->nloadcheck;
+    B->stats.reused += v->nreuse;
+    B->stats.carried += v->ncarry;
     B->stats.bytes += v->size;
     B->stats.generic += v->generic;
     B->stats.deferred += v->deferred;
@@ -679,19 +844,24 @@ static MCode *bbv_resolve(lua_State *L, const BCIns *pc, BBVLink *link)
   } else if (!link->from) {
     /* The callee may have modified open upvalues. Recheck all live-ins. */
     B->stats.links++;
-    link->dest.target = b->first->entry;
+    bbv_linktarget(link, b->first->entry);
   } else if (link != &link->from->miss) {
     B->stats.links++;
     if (bbv_implies(link->from, v, pt->framesize)) {
-      if (v->regin && !(v->regin & ~link->from->regout)) {
-	link->dest.target = v->fast;
+      if (v->regin && bbv_regs_match(link->from, v)) {
+	if (link->fallback && !(link->from->pending & ~v->accept)) {
+	  link->dest.target = v->fast;  /* Bypass the writeback sequence. */
+	  B->stats.forwarded++;
+	} else {
+	  bbv_linktarget(link, v->fast);
+	}
 	B->stats.reglinks++;
       } else {
-	link->dest.target = v->body;
+	bbv_linktarget(link, v->body);
       }
       B->stats.direct++;
     } else {
-      link->dest.target = b->first->entry;
+      bbv_linktarget(link, b->first->entry);
     }
   }
   return v->body;
@@ -702,9 +872,9 @@ interp:
   if (b && b->first) {
     b->last->miss.dest.target = (MCode *)lj_vm_bbvexit;
     if (link && (!link->from || link != &link->from->miss))
-      link->dest.target = b->first->entry;
+      bbv_linktarget(link, b->first->entry);
   } else if (link) {
-    link->dest.target = (MCode *)lj_vm_bbvexit;
+    bbv_linktarget(link, (MCode *)lj_vm_bbvexit);
   }
   if (!link) {
     root->pc = pc;

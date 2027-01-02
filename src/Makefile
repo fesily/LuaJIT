@@ -653,7 +653,10 @@ test-bbv: $(LUAJIT_T) $(BBV_TEST)
 	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv.lua
 	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_diff.lua
 	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_poly.lua
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_ir.lua
 	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_hybrid.lua
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_tiered.lua
+	$(TEST_RUNNER) ./$(LUAJIT_T) ../test/bbv_tier_diff.lua
 	$(TEST_RUNNER) ./$(BBV_TEST)
 
 clean:

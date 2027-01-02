@@ -1982,7 +1982,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp TMP2, #BC_FUNCF
   |  bne >1
   |  ldr TMP0w, [GL, #GL_J(flags)]
-  |  tst TMP0w, #JIT_F_HYBRID
+  |  tst TMP0w, #JIT_F_COMBINED
   |  bne >1				// Preserve normal Trace call probes.
   |  ldrb TMP0w, GL->hookmask
   |  cbnz TMP0w, >1
@@ -2264,8 +2264,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  ldrb RBw, [PC, # OFS_OP]
   |   ldr INSw, [PC], #4
   |    st_vmstate CARG4w
-  |  cmn CARG1w, #17			// Static dispatch?
+  |  cmn CARG1w, #-LJ_EXIT_STATIC	// Static dispatch or BBV side exit?
+  |.if BBV
+  |  ble >5
+  |.else
   |  beq >5
+  |.endif
   |  cmp RBw, #BC_FUNCC+2		// Fast function?
   |   add TMP1, GL, INS, uxtb #3
   |  bhs >4
@@ -2298,7 +2302,24 @@ static void build_subroutines(BuildCtx *ctx)
   |  ldr KBASE, [CARG3, #PC2PROTO(k)]
   |  b <2
   |
-  |5:  // Dispatch to static entry of original ins replaced by BC_JLOOP.
+  |5:
+  |.if BBV
+  |  beq >6
+  |  // LJ_EXIT_BBV. A retained trace can outlive the selected mode.
+  |  cmn CARG1w, #-LJ_EXIT_BBV
+  |  bne <2
+  |  ldrb TMP0w, GL->dispatchmode
+  |  str wzr, SAVE_MULTRES
+  |  cmp TMP0w, #(DISPMODE_TIERED+DISPMODE_JIT)
+  |  bne <2
+  |  ldr x12, [GL, #GL_J(bbv)]
+  |  ldr TMP0, [x12, #BBV_OFS(BBVState, stats.sideprobes)]
+  |  add TMP0, TMP0, #1
+  |  str TMP0, [x12, #BBV_OFS(BBVState, stats.sideprobes)]
+  |  b ->vm_bbvloop
+  |6:
+  |.endif
+  |  // Dispatch to static entry of original ins replaced by BC_JLOOP.
   |  ldr RA, [GL, #GL_J(trace)]
   |  decode_RD RC, INS
   |  ldr TRACE:RA, [RA, RC, lsl #3]
@@ -2445,6 +2466,7 @@ static void build_subroutines(BuildCtx *ctx)
   |->vm_ffi_callback:
   |.if FFI
   |.type CTSTATE, CTState, PC
+  |  bti_jump				// Callback stub enters with br x11.
   |  saveregs
   |  ldr CTSTATE, GL:x10->ctype_state
   |  mov GL, x10
@@ -4231,6 +4253,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  funcf_header interp
       |.if BBV
+      |->vm_bbvtierfunc:
+      |  bti_jump
+      |  hotcall
       |->vm_bbvfunc:
       |  bti_jump
       |  funcf_header bbv

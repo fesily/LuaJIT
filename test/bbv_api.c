@@ -67,6 +67,27 @@ static void bare_state_test(void)
   puts("ok - engine selected before opening the standard libraries");
 }
 
+static void tiered_state_test(void)
+{
+  lua_State *L = luaL_newstate();
+  check(L && luaJIT_setmode(L, 0, LUAJIT_MODE_TIERED|LUAJIT_MODE_ON));
+  luaL_openlibs(L);
+  run(L, "assert(jit.bbv.status() and jit.bbv.stats().tiered) "
+         "jit.opt.start('hotloop=56') "
+         "local s=0.5 for i=1,10000 do s=s+i end "
+         "local st=jit.bbv.stats() assert(s==50005000.5 and "
+         "st.executed>0 and st.handoffs>0 and st.promotions>0)");
+  check(luaJIT_setmode(L, 0, LUAJIT_MODE_TIERED|LUAJIT_MODE_FLUSH));
+  run(L, "local s=jit.bbv.stats() "
+         "assert(s.tiered and s.mapped==0 and s.trace_mapped>0)");
+  check(luaJIT_setmode(L, 0, LUAJIT_MODE_HYBRID|LUAJIT_MODE_ON));
+  run(L, "assert(jit.bbv.stats().hybrid and not jit.bbv.stats().tiered)");
+  check(luaJIT_setmode(L, 0, LUAJIT_MODE_HYBRID|LUAJIT_MODE_OFF));
+  run(L, "assert(jit.status() and not jit.bbv.status())");
+  lua_close(L);
+  puts("ok - tiered C API, promotion and independent flush");
+}
+
 typedef struct FailAlloc {
   int countdown, failed;
 } FailAlloc;
@@ -83,7 +104,7 @@ static void *fail_alloc(void *ud, void *p, size_t oldsize, size_t size)
   return realloc(p, size);
 }
 
-static void alloc_test(void)
+static void alloc_test(int keepir)
 {
   int i, failures = 0;
   for (i = 1; i < 80; i++) {
@@ -92,6 +113,7 @@ static void alloc_test(void)
     check(L);
     luaL_openlibs(L);
     check(lua_checkstack(L, 256));
+    if (keepir) run(L, "assert(jit.bbv.keepir(true))");
     run(L, "jit.opt.start('hotloop=1') "
            "function sum(n) local s=0 "
            "for i=1,n do if i%2==0 then s=s-i else s=s+i end end "
@@ -109,22 +131,29 @@ static void alloc_test(void)
     lua_settop(L, 0);
     check(mode(L, ON) && mode(L, FLUSH));
     run(L, "assert(sum(1000)==-500 and jit.bbv.stats().executed>0)");
+    if (keepir) run(L, "assert(jit.bbv.ir(sum, 1))");
     lua_close(L);
     if (!a.failed) break;
     failures++;
   }
   check(failures >= 10 && i < 80);
-  printf("ok - recovered from %d individual allocation failures\n", failures);
+  printf("ok - recovered from %d individual allocation failures%s\n",
+         failures, keepir ? " with IR retention" : "");
 }
 
 #ifndef _WIN32
 static lua_State *volatile running;
 static volatile sig_atomic_t fired;
+static int restored;
 
 static void interrupt_hook(lua_State *L, lua_Debug *ar)
 {
-  (void)ar;
+  const char *x, *y;
   lua_sethook(L, NULL, 0, 0);
+  x = lua_getlocal(L, ar, 1);
+  y = lua_getlocal(L, ar, 2);
+  restored = x && y && lua_tonumber(L, -2) > 10 &&
+	     lua_tonumber(L, -1) == 2*lua_tonumber(L, -2);
   luaL_error(L, "BBV interrupt");
 }
 
@@ -138,15 +167,18 @@ static void interrupt_signal(int sig)
   lua_sethook(running, interrupt_hook, LUA_MASKCOUNT, 1);
 }
 
-static void interrupt_test(void)
+static void interrupt_test(int linked)
 {
   struct sigaction sa;
   struct itimerval timer = {{3, 0}, {0, 30000}};
   lua_State *L = luaL_newstate();
   check(L);
   luaL_openlibs(L);
-  run(L, "jit.bbv.on(1)");
-  check(luaL_loadstring(L, "local x=0 while true do x=x+1 end") == 0);
+  fired = restored = 0;
+  run(L, "jit.bbv.on(8)");
+  check(luaL_loadstring(L, linked ?
+    "local x,y,n=0.75,1.5,1e300 while x<n do x=x+1 y=y+2 end" :
+    "local x,y=0.5,1.0 while true do x=x+1 y=x+x end") == 0);
   memset(&sa, 0, sizeof(sa));
   sigemptyset(&sa.sa_mask);
   sa.sa_handler = interrupt_signal;
@@ -156,12 +188,14 @@ static void interrupt_test(void)
   check(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
   memset(&timer, 0, sizeof(timer));
   check(setitimer(ITIMER_REAL, &timer, NULL) == 0);
-  check(fired && strstr(lua_tostring(L, -1), "BBV interrupt"));
+  check(fired && restored && strstr(lua_tostring(L, -1), "BBV interrupt"));
   lua_pop(L, 1);
+  if (linked) run(L, "assert(jit.bbv.stats().forwarded>0)");
   run(L, "assert(jit.bbv.stats().executed>10) "
          "local n=0 for i=1,100 do n=n+i end assert(n==5050)");
   lua_close(L);
-  puts("ok - asynchronous hook interrupted a native loop");
+  puts(linked ? "ok - asynchronous hook recovered linked blocks" :
+       "ok - asynchronous hook interrupted a native loop");
 }
 #endif
 
@@ -169,9 +203,12 @@ int main(void)
 {
   state_test();
   bare_state_test();
-  alloc_test();
+  tiered_state_test();
+  alloc_test(0);
+  alloc_test(1);
 #ifndef _WIN32
-  interrupt_test();
+  interrupt_test(0);
+  interrupt_test(1);
 #endif
   return 0;
 }

@@ -91,29 +91,12 @@ void lj_dispatch_init_hotcount(global_State *g)
   HotCount *hotcount = G2GG(g)->hotcount;
   uint32_t i;
 #if LJ_HASBBV
-  if (G2J(g)->flags & JIT_F_BBV) {
-    int32_t n = G2J(g)->bbv->hotloop;
-    HotCount warm;
-    if (n < 0) n = hotloop;
-    warm = (HotCount)(n > 65535 ? 65535 : n > 0 ? n-1 : 0);
-    for (i = 0; i < BBV_ROOTS; i++) G2J(g)->bbv->warm[i] = warm;
-  }
+  if (G2J(g)->flags & JIT_F_ANYBBV) lj_bbv_initwarm(G2J(g));
 #endif
   for (i = 0; i < HOTCOUNT_SIZE; i++)
     hotcount[i] = start;
 }
 #endif
-
-/* Internal dispatch mode bits. */
-#define DISPMODE_CALL	0x01	/* Override call dispatch. */
-#define DISPMODE_RET	0x02	/* Override return dispatch. */
-#define DISPMODE_INS	0x04	/* Override instruction dispatch. */
-#define DISPMODE_BBV	0x08	/* Basic block versioning dispatch. */
-#define DISPMODE_JIT	0x10	/* JIT compiler on. */
-#define DISPMODE_REC	0x20	/* Recording active. */
-#define DISPMODE_PROF	0x40	/* Profiling active. */
-#define DISPMODE_HYBRID	0x80	/* BBV for blacklisted Trace roots only. */
-#define DISPMODE_BLOCKS	(DISPMODE_BBV|DISPMODE_HYBRID)
 
 /* Update dispatch table depending on various flags. */
 void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
@@ -130,7 +113,8 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   if ((G2J(g)->flags & JIT_F_ON) && (G2J(g)->flags & JIT_F_ANYBBV) &&
       G2J(g)->state == LJ_TRACE_IDLE &&
       !(g->hookmask & (HOOK_EVENTMASK|HOOK_PROFILE)))
-    mode |= (G2J(g)->flags & JIT_F_HYBRID) ? DISPMODE_HYBRID : DISPMODE_BBV;
+    mode |= (G2J(g)->flags & JIT_F_TIERED) ? DISPMODE_TIERED :
+	    (G2J(g)->flags & JIT_F_HYBRID) ? DISPMODE_HYBRID : DISPMODE_BBV;
 #endif
   mode |= G2J(g)->state != LJ_TRACE_IDLE ?
 	    (DISPMODE_REC|DISPMODE_INS|DISPMODE_CALL) : 0;
@@ -227,15 +211,18 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
 
 #if LJ_HASJIT
 #if LJ_HASBBV
-    /* Keep static dispatch interpreter-only for precise BBV exits. */
+    /* Exits use static dispatch. In tiered mode it still hotcounts.
+    ** ITERN has its own recorder/despecialization path in combined modes. */
     if (mode & DISPMODE_BBV) {
+      int tiered = (mode & DISPMODE_BLOCKS) == DISPMODE_TIERED;
       disp[BC_FORL] = disp[BC_IFORL] = lj_vm_bbvloop;
       disp[BC_ITERL] = disp[BC_IITERL] = lj_vm_bbvloop;
-      disp[BC_ITERN] = lj_vm_bbvloop;
+      if (!tiered) disp[BC_ITERN] = lj_vm_bbvloop;
       disp[BC_LOOP] = disp[BC_ILOOP] = lj_vm_bbvloop;
-      disp[BC_FUNCF] = disp[BC_IFUNCF] = lj_vm_bbvfunc;
+      disp[BC_FUNCF] = tiered ? lj_vm_bbvtierfunc : lj_vm_bbvfunc;
+      disp[BC_IFUNCF] = lj_vm_bbvfunc;
       disp[BC_FUNCV] = disp[BC_IFUNCV] = lj_vm_bbvfuncv;
-      if (!(oldmode & DISPMODE_BBV)) lj_dispatch_init_hotcount(g);
+      if (!tiered && !(oldmode & DISPMODE_BBV)) lj_bbv_initwarm(G2J(g));
     } else if (mode & DISPMODE_HYBRID) {
       /* Only the I* opcodes installed by the recorder's penalty policy.
       ** A user-disabled prototype is still rejected by the BBV probe. */
@@ -263,7 +250,7 @@ static void setptmode(global_State *g, GCproto *pt, int mode)
 {
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
     pt->flags &= ~PROTO_NOJIT;
-    if ((G2J(g)->flags & JIT_F_HYBRID) && (pt->flags & PROTO_ILOOP))
+    if ((G2J(g)->flags & JIT_F_COMBINED) && (pt->flags & PROTO_ILOOP))
       lj_bbv_flushproto(g, pt);
     lj_trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
   } else {  /* Flush and/or disable JIT compilation. */
@@ -300,10 +287,12 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
     lj_err_caller(L, LJ_ERR_NOGCMM);
   switch (mm) {
 #if LJ_HASBBV
+  case LUAJIT_MODE_TIERED:
   case LUAJIT_MODE_HYBRID:
   case LUAJIT_MODE_BBV: {
     jit_State *J = G2J(g);
-    uint32_t next = mm == LUAJIT_MODE_HYBRID ? JIT_F_HYBRID : JIT_F_BBV;
+    uint32_t next = mm == LUAJIT_MODE_TIERED ? JIT_F_TIERED :
+		    mm == LUAJIT_MODE_HYBRID ? JIT_F_HYBRID : JIT_F_BBV;
     if (mode & LUAJIT_MODE_FLUSH) {
       lj_bbv_flushall(J);
     } else if (mode & LUAJIT_MODE_ON) {

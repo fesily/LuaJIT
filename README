@@ -14,6 +14,9 @@ Please point your favorite browser to:
 
  doc/luajit.html
 
-This branch also provides an opt-in basic block versioning JIT. Run
-src/luajit -jbbv program.lua to select it or make test-bbv to run its
-tests. See doc/ext_jit.html#jit_bbv and doc/bbv.md (in Chinese).
+This branch also provides an opt-in basic block versioning JIT (BBV).
+Run src/luajit -jbbv=tiered program.lua to compile warm blocks before
+tracing hot code. Use -jbbv=hybrid for BBV at blacklisted trace roots
+or -jbbv for BBV alone. The default engine still compiles traces.
+Run make test-bbv to check the backend. See doc/ext_jit.html#jit_bbv
+and doc/bbv.md (in Chinese).

@@ -37,6 +37,14 @@ Select the optional basic block versioning JIT. The default threshold
 follows \fB\-Ohotloop\fR and the default version limit is 4 per
 bytecode position. Use \fB\-jbbv=off\fR to return to the trace JIT.
 .TP
+.BI "\-jbbv=tiered" "[,warmup[,maxversions]]"
+Compile warm blocks with BBV and promote hot code to traces
+(experimental). The default warmup is 8 probes. The trace threshold
+still follows \fB\-Ohotloop\fR.
+.TP
+.B "\-jbbv=hybrid"
+Keep tracing and use BBV at blacklisted trace roots (experimental).
+.TP
 .BI "\-O" [opt]
 Control LuaJIT optimizations.
 .TP

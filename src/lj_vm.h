@@ -60,6 +60,7 @@ LJ_ASMF void lj_vm_profhook(void);
 LJ_ASMF void lj_vm_IITERN(void);
 #if LJ_HASBBV
 LJ_ASMF void lj_vm_bbvfunc(void);
+LJ_ASMF void lj_vm_bbvtierfunc(void);
 LJ_ASMF void lj_vm_bbvfuncv(void);
 LJ_ASMF void lj_vm_bbvloop(void);
 LJ_ASMF char lj_vm_bbvedge[];

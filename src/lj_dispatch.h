@@ -12,6 +12,23 @@
 #include "lj_jit.h"
 #endif
 
+/* Internal dispatch mode bits. */
+#define DISPMODE_CALL	0x01	/* Override call dispatch. */
+#define DISPMODE_RET	0x02	/* Override return dispatch. */
+#define DISPMODE_INS	0x04	/* Override instruction dispatch. */
+#define DISPMODE_BBV	0x08	/* Basic block versioning dispatch. */
+#define DISPMODE_JIT	0x10	/* JIT compiler on. */
+#define DISPMODE_REC	0x20	/* Recording active. */
+#define DISPMODE_PROF	0x40	/* Profiling active. */
+#define DISPMODE_HYBRID	0x80	/* BBV for blacklisted Trace roots only. */
+#define DISPMODE_BLOCKS	(DISPMODE_BBV|DISPMODE_HYBRID)
+#define DISPMODE_TIERED	DISPMODE_BLOCKS	/* Both dispatch bits set. */
+
+/* Non-error return codes below -LUA_ERRERR at the trace exit bridge.
+** Use the BBV marker only at a side exit with no MULTRES to restore. */
+#define LJ_EXIT_STATIC	(-17)
+#define LJ_EXIT_BBV	(LJ_EXIT_STATIC-1)
+
 #if LJ_TARGET_MIPS
 /* Need our own global offset table for the dreaded MIPS calling conventions. */
 

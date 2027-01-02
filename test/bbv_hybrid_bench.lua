@@ -1,5 +1,5 @@
 -- Run each mode in its own fresh process using the default recording limit:
---   src/luajit test/bbv_hybrid_bench.lua [trace|hybrid|bbv] [iterations] [trials]
+--   src/luajit test/bbv_hybrid_bench.lua [trace|hybrid|tiered|bbv] [iterations] [trials]
 -- Intentionally pathological: the second loop is too long to record.
 local mode = arg[1] or "hybrid"
 local n = tonumber(arg[2]) or 25000
@@ -20,8 +20,9 @@ local function observer(ev)
 end
 jit.off(observer)
 if mode == "hybrid" then b.hybrid()
+elseif mode == "tiered" then b.tiered()
 elseif mode == "bbv" then b.on()
-else assert(mode == "trace", "expected trace, hybrid or bbv") end
+else assert(mode == "trace", "expected trace, hybrid, tiered or bbv") end
 jit.attach(observer, "trace")
 assert(run(100000) == expected(100000))
 jit.attach(observer)
@@ -36,7 +37,7 @@ for i=1,trials do
   assert(result == expected(n))
 end
 local blocks = b.stats().executed-before
-if mode == "hybrid" then assert(trace and blocks > 0)
+if mode == "hybrid" or mode == "tiered" then assert(trace and blocks > 0)
 elseif mode == "trace" then assert(trace and blocks == 0)
 else assert(not trace and blocks > 0) end
 table.sort(times)

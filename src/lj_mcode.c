@@ -403,7 +403,7 @@ static void mcode_allocarea(jit_State *J)
   MCode *oldarea = J->mcarea;
   size_t sz = (size_t)J->param[JIT_P_sizemcode] << 10;
 #if LJ_HASBBV
-  if (J->flags & JIT_F_HYBRID) lj_bbv_reclaim(J, sz);
+  if (J->flags & JIT_F_COMBINED) lj_bbv_reclaim(J, sz);
 #endif
   J->mcarea = (MCode *)mcode_alloc(J, sz);
   J->szmcarea = sz;

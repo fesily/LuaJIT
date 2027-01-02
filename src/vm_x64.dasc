@@ -2394,7 +2394,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  add PC, 4
   |  cmp r8d, BC_FUNCF
   |  jne >1
-  |  test byte [DISPATCH+DISPATCH_J(flags)], JIT_F_HYBRID
+  |  test byte [DISPATCH+DISPATCH_J(flags)], JIT_F_COMBINED
   |  jnz >1				// Preserve normal Trace call probes.
   |  cmp byte [DISPATCH+DISPATCH_GL(hookmask)], 0
   |  jne >1
@@ -2687,8 +2687,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  movzx OP, RCL
   |  add PC, 4
   |  shr RCd, 16
-  |  cmp MULTRES, -17			// Static dispatch?
+  |  cmp MULTRES, LJ_EXIT_STATIC	// Static dispatch or BBV side exit?
+  |.if BBV
+  |  jle >5
+  |.else
   |  je >5
+  |.endif
   |  cmp OP, BC_FUNCF			// Function header?
   |  jb >3
   |  cmp OP, BC_FUNCC+2			// Fast function?
@@ -2711,7 +2715,21 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  jmp <2
   |
-  |5:  // Dispatch to static entry of original ins replaced by BC_JLOOP.
+  |5:
+  |.if BBV
+  |  je >6
+  |  // LJ_EXIT_BBV. A retained trace can outlive the selected mode.
+  |  cmp MULTRES, LJ_EXIT_BBV
+  |  jne <3
+  |  mov MULTRES, 0
+  |  cmp byte [DISPATCH+DISPATCH_GL(dispatchmode)], DISPMODE_TIERED+DISPMODE_JIT
+  |  jne <3
+  |  mov r9, [DISPATCH+DISPATCH_J(bbv)]
+  |  inc qword [r9+BBV_OFS(BBVState, stats.sideprobes)]
+  |  jmp ->vm_bbvloop
+  |6:
+  |.endif
+  |  // Dispatch to static entry of original ins replaced by BC_JLOOP.
   |  mov RA, [DISPATCH+DISPATCH_J(trace)]
   |  mov TRACE:RA, [RA+RD*8]
   |  mov RCd, TRACE:RA->startins
@@ -4987,6 +5005,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  funcf_header interp
       |.if BBV
+      |->vm_bbvtierfunc:
+      |  endbr
+      |  hotcall RBd
       |->vm_bbvfunc:
       |  endbr
       |  funcf_header bbv

@@ -27,6 +27,7 @@
 #include "lj_snap.h"
 #include "lj_asm.h"
 #include "lj_dispatch.h"
+#include "lj_bbv.h"
 #include "lj_vm.h"
 #include "lj_target.h"
 #include "lj_prng.h"
@@ -2161,9 +2162,20 @@ static void asm_tail_link(ASMState *as)
       mres -= (int32_t)(1 + LJ_FR2 + bc_a(*pc) + bc_c(*pc)); break;
     case BC_RETM: mres -= (int32_t)(bc_a(*pc) + bc_d(*pc)); break;
     case BC_TSETM: mres -= (int32_t)bc_a(*pc); break;
-    default: if (bc_op(*pc) < BC_FUNCF) mres = 0; break;
+    default:
+      if (bc_op(*pc) < BC_FUNCF) mres = 0;
+#if LJ_HASBBV
+      /* A terminal side trace created after maxside or tryside becomes
+      ** a BBV probe once its snapshot has been restored. Restrict this
+      ** to ordinary instructions at a real PC, with no MULTRES value.
+      ** Never put a pointer into the independently evictable BBV cache. */
+      if ((as->flags & JIT_F_TIERED) && as->T->root &&
+	  as->T->linktype == LJ_TRLINK_INTERP && lj_bbv_canside(as->J, pc))
+	mres = LJ_EXIT_BBV;
+#endif
+      break;
     }
-    ra_allockreg(as, mres, RID_RET);  /* Return MULTRES or 0. */
+    ra_allockreg(as, mres, RID_RET);  /* MULTRES or VM dispatch marker. */
   } else if (baseslot) {
     /* Save modified BASE for linking to trace with higher start frame. */
     emit_setgl(as, RID_BASE, jit_base);

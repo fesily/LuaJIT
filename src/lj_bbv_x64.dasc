@@ -40,21 +40,74 @@
 #define BBV_HOOKMASK (GG_DISP2G + BBV_OFS(global_State, hookmask))
 #define BBV_FPREG(s)	((int)(s) + 3)
 
+#define BBV_GPREG(i)	((int)(i) - BBV_NFP + 6)
+#define BBV_SLOTGP(s)	BBV_GPREG((int)c->reg[s]-1)
+#define BBV_SLOTREG(s)	BBV_FPREG((int)c->reg[s]-1)
+
+static void bbv_writeback(BBVCompiler *c, unsigned mask)
+{
+  unsigned i;
+  for (i = 0; mask; i++, mask >>= 1) {
+    if (mask & 1) {
+      BCReg slot = c->v->slots[i];
+      if (BBV_NGP && i >= BBV_NFP) {
+	|  mov [BASE+8*slot], Rq(BBV_GPREG(i))
+      } else {
+	|  movsd qword [BASE+8*slot], xmm(BBV_FPREG(i))
+      }
+    }
+  }
+}
+
+/* Keep the tag intact in a cached integer. An overflowing operation
+** must leave its sources untouched until the last guard succeeds. */
+static int bbv_iget(BBVCompiler *c, BCReg slot, int tmp)
+{
+  if (bbv_isgp(c, slot)) {
+    tmp = BBV_SLOTGP(slot);
+    if (!bbv_reload(c, slot, BBV_INT)) return tmp;
+  }
+  |  mov Rq(tmp), [BASE+8*slot]
+  return tmp;
+}
+
+static void bbv_itmp(BBVCompiler *c, BCReg slot, int tmp)
+{
+  int reg = bbv_iget(c, slot, tmp);
+  if (reg != tmp) {
+    |  mov Rq(tmp), Rq(reg)
+  }
+}
+
+static void bbv_iput(BBVCompiler *c, BCReg slot, int reg)
+{
+  bbv_kill(c, slot);
+  if (bbv_isgp(c, slot)) {
+    unsigned mask = bbv_mask(c, slot);
+    c->v->regout |= mask;
+    c->dirty |= mask;
+    if (reg != BBV_SLOTGP(slot)) {
+      |  mov Rq(BBV_SLOTGP(slot)), Rq(reg)
+    }
+  } else {
+    |  mov [BASE+8*slot], Rq(reg)
+  }
+}
+
 static int bbv_fget(BBVCompiler *c, BCReg slot, uint8_t t, int tmp)
 {
-  unsigned mask = BBV_FPMASK(slot);
   if (t == BBV_INT) {
-    |  cvtsi2sd xmm(tmp), dword [BASE+8*slot]
-  } else if (mask) {
-    BBVVersion *v = c->v;
-    tmp = BBV_FPREG(slot);
-    if (!(v->regout & mask)) {
-      if (!(c->written & mask) && v->in[slot] == BBV_NUM) {
-	v->regin |= mask;  /* Preload after the entry guards. */
-      } else {
-	|  movsd xmm(tmp), qword [BASE+8*slot]
-      }
-      v->regout |= mask;
+    if (bbv_isgp(c, slot)) {
+      int reg = bbv_iget(c, slot, 0);
+      |  cvtsi2sd xmm(tmp), Rd(reg)
+    } else {
+      |  cvtsi2sd xmm(tmp), dword [BASE+8*slot]
+    }
+  } else if (c->reg[slot]) {
+    lj_assertG_(c->B->g, !bbv_isgp(c, slot), "bad FP source");
+    tmp = BBV_SLOTREG(slot);
+    if (bbv_reload(c, slot, BBV_NUM)) {
+      |  movsd xmm(tmp), qword [BASE+8*slot]
     }
   } else {
     |  movsd xmm(tmp), qword [BASE+8*slot]
@@ -64,19 +117,21 @@ static int bbv_fget(BBVCompiler *c, BCReg slot, uint8_t t, int tmp)
 
 static void bbv_fput(BBVCompiler *c, BCReg slot, int reg)
 {
-  unsigned mask = BBV_FPMASK(slot);
-  bbv_def(c, slot, BBV_NUM);
+  unsigned mask = bbv_mask(c, slot);
+  lj_assertG_(c->B->g, !bbv_isgp(c, slot), "bad FP destination");
+  bbv_kill(c, slot);
   if (mask) {
     c->v->regout |= mask;
-    if (reg != BBV_FPREG(slot)) {
-      |  movaps xmm(BBV_FPREG(slot)), xmm(reg)
+    c->dirty |= mask;
+    if (reg != BBV_SLOTREG(slot)) {
+      |  movaps xmm(BBV_SLOTREG(slot)), xmm(reg)
     }
+  } else {
+    |  movsd qword [BASE+8*slot], xmm(reg)
   }
-  |  movsd qword [BASE+8*slot], xmm(reg)
 }
 
-/* The input constraints are discovered while emitting the body. DynASM
-** places the guard section before the body, even though we emit it last. */
+/* DynASM places the guard and preload sections before the body. */
 static void bbv_begin(BBVCompiler *c)
 {
   |.body
@@ -107,15 +162,24 @@ static void bbv_guard(BBVCompiler *c, BCReg slot, uint8_t t, int label)
 
 static void bbv_resume(BBVCompiler *c, const BCIns *pc, int slow)
 {
+  if (!slow) {  /* vm_bbvslow saves the counter itself. */
+    |  mov [B+BBV_STAT(executed)], COUNT
+  }
   |  mov64 PC, (uintptr_t)pc
   |  mov64 rax, (uintptr_t)(slow ? lj_vm_bbvslow : lj_vm_bbvinterp)
   |  jmp rax
 }
 
+static void bbv_trace(BBVCompiler *c, const BCIns *pc)
+{
+  |  inc qword [B+BBV_STAT(tracejoins)]
+  bbv_resume(c, pc, 0);
+}
+
 static void bbv_fallback(BBVCompiler *c, const BCIns *pc)
 {
   |  inc qword [B+BBV_STAT(fallbacks)]
-  bbv_resume(c, pc, 1);
+  bbv_resume(c, pc, c->v->nins < BBV_LONG_PREFIX);
 }
 
 /* An indirect jump through a writable link lets us add versions without
@@ -123,15 +187,34 @@ static void bbv_fallback(BBVCompiler *c, const BCIns *pc)
 static void bbv_jump(BBVCompiler *c, int n, const BCIns *pc)
 {
   BBVLink *edge = &c->v->edge[n];
-  if (pc == c->start && bbv_implies(c->v, c->v, c->pt->framesize) &&
-      !(c->v->regin & ~c->v->regout)) {
-    c->v->self++;
+  if (bbv_edge(c, pc)) {
     |  jmp =>BBV_FAST
+    return;
+  }
+  if (bbv_tracetarget(pc)) {
+    bbv_writeback(c, c->v->pending);
+    bbv_trace(c, pc);
     return;
   }
   bbv_linkinit(edge, pc, c->v);
   |  mov64 LINK, (uintptr_t)edge
   |  jmp qword [LINK+BBV_OFS(BBVLink, dest.target)]
+}
+
+/* Debit the same counter the interpreter would charge here, including
+** trace retry penalties. On an exit, undo this debit before dispatching
+** the original opcode. Its VM handler owns the actual recording call. */
+static void bbv_hotloop(BBVCompiler *c, int label)
+{
+  int ofs = GG_DISP2HOT + bbv_hotoffset(c->pc);
+  |  sub word [DISPATCH+ofs], HOTCOUNT_LOOP
+  |  jb =>label
+}
+
+static void bbv_refund(BBVCompiler *c, BCReg i)
+{
+  int ofs = GG_DISP2HOT + bbv_hotoffset(c->start+i);
+  |  add word [DISPATCH+ofs], HOTCOUNT_LOOP
 }
 
 static void bbv_finish(BBVCompiler *c)
@@ -146,11 +229,25 @@ static void bbv_finish(BBVCompiler *c)
   }
   |.loads
   |=>BBV_BODY:
-  if (v->regin) {
+  if (v->regin || v->nkreg) {
     |  endbr
-    for (i = 0; i < BBV_FPSLOTS; i++) {
+    for (i = 0; i < BBV_NREG; i++) {
       if (v->regin & (1u << i)) {
-	|  movsd xmm(BBV_FPREG(i)), qword [BASE+8*i]
+	BCReg slot = v->slots[i];
+	if (BBV_NGP && i >= BBV_NFP) {
+	  |  mov Rq(BBV_GPREG(i)), [BASE+8*slot]
+	} else {
+	  |  movsd xmm(BBV_FPREG(i)), qword [BASE+8*slot]
+	}
+      }
+    }
+    for (i = 0; i < v->nkreg; i++) {
+      int reg = BBV_FPREG(c->pool[i].reg);
+      BCReg k = c->pool[i].k;
+      if (c->pool[i].t == BBV_INT) {
+	|  cvtsi2sd xmm(reg), dword [KBASE+8*k]
+      } else {
+	|  movsd xmm(reg), qword [KBASE+8*k]
       }
     }
   }
@@ -161,12 +258,27 @@ static void bbv_finish(BBVCompiler *c)
     |  mov64 LINK, (uintptr_t)&v->miss
     |  jmp qword [LINK+BBV_OFS(BBVLink, dest.target)]
   }
+  if (v->pending) {
+    |=>BBV_SYNC:
+    |  endbr
+    bbv_writeback(c, v->pending);
+    |  jmp qword [LINK+BBV_OFS(BBVLink, fallback)]
+  }
   |=>BBV_POLL:
-  |  mov [B+BBV_STAT(executed)], COUNT
+  bbv_writeback(c, v->loopregs | v->accept);
   bbv_resume(c, c->start, 0);
   for (i = 0; i < BBV_MAXINS; i++) {
-    if (c->exits[i]) {
+    if (c->exits[i].hot) {
+      |=>BBV_HOT+i:
+      bbv_refund(c, i);
+      bbv_writeback(c, bbv_restore(c, i));
+      |  inc qword [B+BBV_STAT(handoffs)]
+      bbv_resume(c, c->start+i, 0);
+    }
+    if (c->exits[i].used) {
       |=>BBV_EXIT+i:
+      if (c->exits[i].hot) bbv_refund(c, i);
+      bbv_writeback(c, bbv_restore(c, i));
       |  inc qword [B+BBV_STAT(exits)]
       bbv_resume(c, c->start+i, 1);
     }
@@ -176,15 +288,31 @@ static void bbv_finish(BBVCompiler *c)
 static void bbv_constant(BBVCompiler *c, BCReg a, cTValue *tv)
 {
   |  mov64 rax, tv->u64
-  |  mov [BASE+8*a], rax
-  bbv_def(c, a, bbv_tag(tv));
+  if (c->reg[a] && bbv_tag(tv) == BBV_NUM) {
+    |  movq xmm(BBV_SLOTREG(a)), rax
+    bbv_fput(c, a, BBV_SLOTREG(a));
+  } else if (bbv_isgp(c, a) && bbv_tag(tv) == BBV_INT) {
+    bbv_iput(c, a, 0);
+  } else {
+    |  mov [BASE+8*a], rax
+    bbv_kill(c, a);
+  }
 }
 
-static void bbv_move(BBVCompiler *c, BCReg a, BCReg d)
+static void bbv_move(BBVCompiler *c, BCReg a, BCReg d, uint8_t t)
 {
+  if (a == d) return;
+  if (t == BBV_INT && (bbv_isgp(c, a) || bbv_isgp(c, d))) {
+    bbv_iput(c, a, bbv_iget(c, d, 0));
+    return;
+  }
+  if (t == BBV_NUM && (c->reg[a] || c->reg[d])) {
+    bbv_fput(c, a, bbv_fget(c, d, t, 0));
+    return;
+  }
   |  mov rax, [BASE+8*d]
   |  mov [BASE+8*a], rax
-  bbv_def(c, a, bbv_type(c, d));
+  bbv_kill(c, a);
 }
 
 /* -- Arithmetic ---------------------------------------------------------- */
@@ -197,55 +325,75 @@ static void bbv_move(BBVCompiler *c, BCReg a, BCReg d)
 ||}
 |.endmacro
 
-static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+static void bbv_modpow2(BBVCompiler *c, BCReg a, BCReg b, int32_t mask)
 {
+  int reg = c->reg[a] ? BBV_SLOTREG(a) : 0;
+  bbv_itmp(c, b, 1);
+  |  and ecx, mask
+  |  cvtsi2sd xmm(reg), ecx
+  bbv_fput(c, a, reg);
+}
+
+static void bbv_arith(BBVCompiler *c, const BBVIRIns *ir)
+{
+  BCReg a = ir->a, b = ir->b, k = ir->d;
   int lhs, rhs, dst;
-  int kind = ((int)op - BC_ADDVN) / (BC_ADDNV - BC_ADDVN);
-  int arith = ((int)op - BC_ADDVN) % (BC_ADDNV - BC_ADDVN);
-  uint8_t left = bbv_number(c, b);
-  uint8_t right = kind == 2 ? bbv_number(c, k) :
-		  bbv_tag(proto_knumtv(c->pt, k));
-  if (!bbv_isnumber(left) || !bbv_isnumber(right)) return BBV_STOP;
-  if (LJ_DUALNUM && left == BBV_INT && right == BBV_INT && arith < 3) {
+  int kind = ir->flags, arith = (int)ir->op - BIR_ADD;
+  int kr = c->kreg[ir - c->ir];
+  uint8_t left = ir->x, right = ir->y;
+  if (ir->t == BBV_INT) {
     int exitno = bbv_exitlabel(c);
-    if (kind == 1) {
-      |  mov eax, [KBASE+8*k]
-      |  mov ecx, [BASE+8*b]
-    } else {
-      |  mov eax, [BASE+8*b]
-      if (kind == 2) {
-	|  mov ecx, [BASE+8*k]
+    if (kind == BIR_VN) {
+      int32_t kint = intV(proto_knumtv(c->pt, k));
+      bbv_itmp(c, b, 0);
+      if (arith == 0) {
+	|  add eax, kint
+      } else if (arith == 1) {
+	|  sub eax, kint
       } else {
-	|  mov ecx, [KBASE+8*k]
+	|  imul eax, eax, kint
       }
-    }
-    if (arith == 0) {
-      |  add eax, ecx
-    } else if (arith == 1) {
-      |  sub eax, ecx
     } else {
-      |  imul eax, ecx
+      if (kind == BIR_NV) {
+	|  mov eax, intV(proto_knumtv(c->pt, k))
+	rhs = bbv_iget(c, b, 1);
+      } else {
+	bbv_itmp(c, b, 0);
+	rhs = bbv_iget(c, k, 1);
+      }
+      if (arith == 0) {
+	|  add eax, Rd(rhs)
+      } else if (arith == 1) {
+	|  sub eax, Rd(rhs)
+      } else {
+	|  imul eax, Rd(rhs)
+      }
     }
     |  jo =>exitno
     |  tagint rax
-    |  mov [BASE+8*a], rax
-    bbv_def(c, a, BBV_INT);
-    return BBV_NEXT;
+    bbv_iput(c, a, 0);
+    return;
   }
-  if (kind == 1) {
-    |  loadnum xmm0, [KBASE+8*k], right
-    lhs = 0;
+  if (kind == BIR_NV) {
+    if (kr) {
+      lhs = BBV_FPREG(kr-1);
+    } else {
+      |  loadnum xmm0, [KBASE+8*k], right
+      lhs = 0;
+    }
     rhs = bbv_fget(c, b, left, 1);
   } else {
     lhs = bbv_fget(c, b, left, 0);
-    if (kind == 2) {
+    if (kind == BIR_VV) {
       rhs = bbv_fget(c, k, right, 1);
+    } else if (kr) {
+      rhs = BBV_FPREG(kr-1);
     } else {
       |  loadnum xmm1, [KBASE+8*k], right
       rhs = 1;
     }
   }
-  dst = a < BBV_FPSLOTS ? BBV_FPREG(a) : 0;
+  dst = c->reg[a] ? BBV_SLOTREG(a) : 0;
   if (dst == rhs && dst != lhs) dst = 0;
   if (dst != lhs) {
     |  movaps xmm(dst), xmm(lhs)
@@ -264,7 +412,6 @@ static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
     |  divsd xmm(dst), xmm(rhs)
     break;
   default:  /* x - y * floor(x/y) */
-    if (!(G2J(c->B->g)->flags & JIT_F_SSE4_1)) return BBV_STOP;
     |  movaps xmm2, xmm(dst)
     |  divsd xmm2, xmm(rhs)
     |  roundsd xmm2, xmm2, 1
@@ -273,14 +420,10 @@ static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
     break;
   }
   bbv_fput(c, a, dst);
-  return BBV_NEXT;
 }
 
-static int bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+static void bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
 {
-  uint8_t t = LJ_DUALNUM ? BBV_INT : BBV_NUM;
-  if (!bbv_require(c, b, t) || (op != BC_BNOT && !bbv_require(c, k, t)))
-    return BBV_STOP;
   |.if DUALNUM
   |  mov eax, [BASE+8*b]
   if (op != BC_BNOT) {
@@ -328,8 +471,7 @@ static int bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
   |  cvtsi2sd xmm0, eax
   |  movsd qword [BASE+8*a], xmm0
   |.endif
-  bbv_def(c, a, t);
-  return BBV_NEXT;
+  bbv_kill(c, a);
 }
 
 /* -- Branches ------------------------------------------------------------ */
@@ -354,8 +496,29 @@ static void bbv_truth(BBVCompiler *c, BCReg d, int invert)
 static void bbv_order(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 		      BCOp op)
 {
-  int lhs = bbv_fget(c, a, x, 0);
-  int rhs = bbv_fget(c, d, y, 1);
+  int lhs, rhs;
+  if (x == BBV_INT && y == BBV_INT) {
+    lhs = bbv_iget(c, a, 0);
+    rhs = bbv_iget(c, d, 1);
+    |  cmp Rd(lhs), Rd(rhs)
+    switch (op) {
+    case BC_ISLT:
+      |  jge =>BBV_FALL
+      break;
+    case BC_ISGE:
+      |  jl =>BBV_FALL
+      break;
+    case BC_ISLE:
+      |  jg =>BBV_FALL
+      break;
+    default:
+      |  jle =>BBV_FALL
+      break;
+    }
+    return;
+  }
+  lhs = bbv_fget(c, a, x, 0);
+  rhs = bbv_fget(c, d, y, 1);
   |  ucomisd xmm(rhs), xmm(lhs)
   /* GE and GT are negated tests, so branch on unordered, too. */
   switch (op) {
@@ -377,7 +540,23 @@ static void bbv_order(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 static void bbv_numeq(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 		      int literal, int invert)
 {
-  int lhs = bbv_fget(c, a, x, 0), rhs = 1;
+  int lhs, rhs = 1;
+  if (x == BBV_INT && y == BBV_INT) {
+    lhs = bbv_iget(c, a, 0);
+    if (literal) {
+      |  cmp Rd(lhs), intV(proto_knumtv(c->pt, d))
+    } else {
+      rhs = bbv_iget(c, d, 1);
+      |  cmp Rd(lhs), Rd(rhs)
+    }
+    if (invert) {
+      |  je =>BBV_FALL
+    } else {
+      |  jne =>BBV_FALL
+    }
+    return;
+  }
+  lhs = bbv_fget(c, a, x, 0);
   if (literal) {
     |  loadnum xmm1, [KBASE+8*d], y
   } else {
@@ -420,24 +599,35 @@ static void bbv_raweq(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int invert)
 static void bbv_for(BBVCompiler *c, BCReg a, uint8_t t, int loop)
 {
   if (t == BBV_INT) {
-    |  mov rax, [BASE+8*a]
+    bbv_itmp(c, a, 0);
     if (loop) {
       int label = bbv_exitlabel(c);
       |  add eax, [BASE+8*a+16]
       |  jo =>label
       |  tagint rax
-      |  mov [BASE+8*a], rax
+      bbv_iput(c, a+FORL_IDX, 0);
     }
-    |  mov [BASE+8*a+24], rax
-    |  cmp dword [BASE+8*a+16], 0
-    |  jl >1
-    |  cmp eax, [BASE+8*a+8]
-    |  jg =>BBV_FALL
-    |  jmp =>BBV_TAKEN
-    |1:
-    |  cmp eax, [BASE+8*a+8]
-    |  jl =>BBV_FALL
-    bbv_def(c, a+FORL_EXT, t);
+    bbv_iput(c, a+FORL_EXT, 0);
+    if (bbv_isgp(c, a+FORL_STOP)) {
+      int stop = bbv_iget(c, a+FORL_STOP, 1);
+      |  cmp dword [BASE+8*a+16], 0
+      |  jl >1
+      |  cmp eax, Rd(stop)
+      |  jg =>BBV_FALL
+      |  jmp =>BBV_TAKEN
+      |1:
+      |  cmp eax, Rd(stop)
+      |  jl =>BBV_FALL
+    } else {
+      |  cmp dword [BASE+8*a+16], 0
+      |  jl >1
+      |  cmp eax, [BASE+8*a+8]
+      |  jg =>BBV_FALL
+      |  jmp =>BBV_TAKEN
+      |1:
+      |  cmp eax, [BASE+8*a+8]
+      |  jl =>BBV_FALL
+    }
   } else {
     int idx = bbv_fget(c, a+FORL_IDX, t, 0);
     int stop = bbv_fget(c, a+FORL_STOP, t, 1);
@@ -582,12 +772,17 @@ static void bbv_array(BBVCompiler *c, BCReg k, uint8_t key, int literal,
   if (literal) {
     |  mov ecx, (int)k
   } else if (key == BBV_INT) {
-    |  mov ecx, [BASE+8*k]
+    if (bbv_isgp(c, k)) {
+      int reg = bbv_iget(c, k, 1);
+      |  mov ecx, Rd(reg)
+    } else {
+      |  mov ecx, [BASE+8*k]
+    }
   } else {
-    |  movsd xmm0, qword [BASE+8*k]
-    |  cvttsd2si ecx, xmm0
+    int reg = bbv_fget(c, k, key, 0);
+    |  cvttsd2si ecx, xmm(reg)
     |  cvtsi2sd xmm1, ecx
-    |  ucomisd xmm1, xmm0
+    |  ucomisd xmm1, xmm(reg)
     |  jne =>label
   }
   |  cmp ecx, [r8+BBV_OFS(GCtab, asize)]
@@ -633,14 +828,38 @@ static void bbv_store(BBVCompiler *c, BCReg a, int stringkey)
   if (stringkey) {
     |  mov byte [r8+BBV_OFS(GCtab, nomm)], 0
   }
-  |  mov rcx, [BASE+8*a]
-  |  mov [rax], rcx
+  if (c->v->regout & bbv_mask(c, a)) {
+    if (bbv_isgp(c, a)) {
+      |  mov [rax], Rq(BBV_SLOTGP(a))
+    } else {
+      |  movsd qword [rax], xmm(BBV_SLOTREG(a))
+    }
+  } else {
+    |  mov rcx, [BASE+8*a]
+    |  mov [rax], rcx
+  }
 }
 
 static void bbv_load(BBVCompiler *c, BCReg a)
 {
   |  mov rcx, [rax]
   |  mov [BASE+8*a], rcx
+}
+
+static void bbv_loadnum(BBVCompiler *c, BCReg a, int label)
+{
+  int reg = c->reg[a] ? BBV_SLOTREG(a) : 0;
+  |  cmp dword [rax+4], (int32_t)(LJ_TISNUM << 15)
+  |  jae =>label
+  |  movsd xmm(reg), qword [rax]
+  bbv_fput(c, a, reg);
+}
+
+/* The FP arithmetic path and its numeric guards preserve the table in
+** r8 and the element pointer in rax. Never use this after integer math. */
+static void bbv_update(BBVCompiler *c, const BBVIRIns *ir, int hash)
+{
+  bbv_store(c, ir->a, hash);
 }
 
 /* -- Calls and returns --------------------------------------------------- */
@@ -726,8 +945,17 @@ static void bbv_return(BBVCompiler *c, BCReg a, BCReg nres)
   |  ja =>label				// Additional nil results required.
   |  mov dword [rsp+CFRAME_OFS_MULTRES], (int)nres
   for (i = 1; i < nres; i++) {
-    |  mov rax, [BASE+8*(a+i-1)]
-    |  mov [BASE+8*i-24], rax
+    BCReg slot = a+i-1;
+    if (c->v->regout & bbv_mask(c, slot)) {
+      if (bbv_isgp(c, slot)) {
+	|  mov [BASE+8*i-24], Rq(BBV_SLOTGP(slot))
+      } else {
+	|  movsd qword [BASE+8*i-24], xmm(BBV_SLOTREG(slot))
+      }
+    } else {
+      |  mov rax, [BASE+8*slot]
+      |  mov [BASE+8*i-24], rax
+    }
   }
   |  mov64 rax, (uintptr_t)lj_vm_bbvret
   |  jmp rax
@@ -751,16 +979,26 @@ static void bbv_neg(BBVCompiler *c, BCReg a, BCReg d, uint8_t t)
 {
   if (t == BBV_INT) {
     int label = bbv_exitlabel(c);
-    |  mov eax, [BASE+8*d]
+    bbv_itmp(c, d, 0);
     |  neg eax
     |  jo =>label
     |  jz =>label			// Negative zero is a double.
     |  tagint rax
+    bbv_iput(c, a, 0);
+    return;
+  } else if (c->reg[a] || c->reg[d]) {
+    int reg = bbv_fget(c, d, t, 0);
+    |  mov64 r11, U64x(80000000,00000000)
+    |  movq xmm2, r11
+    |  xorpd xmm2, xmm(reg)
+    bbv_fput(c, a, 2);
+    return;
   } else {
     |  mov rax, [BASE+8*d]
     |  btc rax, 63
   }
   |  mov [BASE+8*a], rax
+  bbv_kill(c, a);
 }
 
 static void bbv_putlen(BBVCompiler *c, BCReg a)
@@ -861,6 +1099,9 @@ static void bbv_uset(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int gc)
   |  mov [r8], rax
 }
 
+#undef BBV_GPREG
+#undef BBV_SLOTGP
+#undef BBV_SLOTREG
 #undef BBV_FPREG
 #undef BBV_HOOKMASK
 #undef Dst

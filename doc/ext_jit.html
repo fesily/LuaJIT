@@ -159,8 +159,11 @@ basic block as execution reaches it, specializes it for the observed
 types and links the successors lazily. A type mismatch can select a
 different version at the same bytecode position. Operations that require
 the VM resume at the original instruction with a normal Lua stack.
-The experimental hybrid mode lets different loops in the same function
-use different compilers.
+BBV uses a transient typed block IR. It allocates registers, hoists
+numeric constants out of simple loops and defers stack writes across
+compatible links. Dual-number builds can also keep tagged integers in
+general-purpose registers on POSIX. Guard exits restore the frame at
+the interrupted bytecode. The trace compiler retains its own SSA IR.
 </p>
 <p>
 BBV is available with the JIT and GC64 on x64 (POSIX or Windows) and
@@ -184,6 +187,7 @@ bbv.off()
 </pre>
 
 <h3 id="jit_bbv_on"><tt>jit.bbv.on([hotloop [,maxversions]])<br>
+jit.bbv.tiered([warmup [,maxversions]])<br>
 jit.bbv.hybrid()<br>
 jit.bbv.off()<br>
 jit.bbv.flush()<br>
@@ -199,13 +203,32 @@ Omitted arguments retain their previous settings. Changing either
 setting or <tt>-Omaxmcode</tt> clears the block cache.
 </p>
 <p>
+<tt>tiered</tt> enables experimental two-tier compilation.
+<tt>warmup</tt> is a separate, approximate BBV threshold from 0 to
+65535 (default 8). BBV continues to charge the VM's normal trace
+counters. At a hot backedge it restores the stack and transfers control
+to the VM for recording. Existing traces run as usual. A lower
+<tt>-Ohotloop</tt> can let the trace compiler run first. A recording
+failure leaves BBV available during retry penalties and after
+blacklisting. Compiling both tiers can increase first-call latency.
+</p>
+<p>
+Regular side traces retain priority. In tiered mode, new terminal side
+traces created after reaching the side trace limit or exhausting retries
+can probe BBV after restoring the snapshot. The exit must start with a
+suitable straight-line sequence or a table access. BBV restores the
+frame before handing a patched loop back to the VM. Neither engine
+embeds a pointer to code in the other cache.
+</p>
+<p>
 <tt>hybrid</tt> keeps existing traces and enables BBV for loop and
 function entries blacklisted after repeated recording failures. Normal
 hot counters, root recording and side traces retain priority. Explicitly
 disabled functions stay disabled. Both engines hand control back to
 the VM at bytecode boundaries. The trace allocator has first claim on
-<tt>-Omaxmcode</tt>. The <tt>hybrid</tt> flag in <tt>stats()</tt> identifies
-this mode. <tt>trace_mapped</tt> counts bytes mapped by the trace compiler.
+<tt>-Omaxmcode</tt> in both combined modes. The <tt>hybrid</tt> and
+<tt>tiered</tt> flags in <tt>stats()</tt> identify the selected policy.
+<tt>trace_mapped</tt> counts bytes mapped by the trace compiler.
 </p>
 <p>
 <tt>off</tt> frees the block cache and selects trace mode.
@@ -214,11 +237,13 @@ this mode. <tt>trace_mapped</tt> counts bytes mapped by the trace compiler.
 engine. Per-function controls also apply to BBV. <tt>status</tt> returns
 whether BBV is enabled and whether this build supports it. Selecting an
 unavailable backend raises an error. <tt>jit.status()</tt> includes
-<tt>"bbv"</tt> in exclusive mode or <tt>"hybrid"</tt> in hybrid mode.
+<tt>"bbv"</tt>, <tt>"hybrid"</tt> or <tt>"tiered"</tt> for these modes.
 </p>
 
 <h3 id="jit_bbv_inspect"><tt>stats = jit.bbv.stats()<br>
 list = jit.bbv.versions(func [,pc])<br>
+enabled = jit.bbv.keepir([boolean])<br>
+nodes = jit.bbv.ir(func, pc [,id])<br>
 code, addr, offset = jit.bbv.mcode(func, pc [,id])</tt></h3>
 <p>
 <tt>stats</tt> returns configuration, cumulative counters such as
@@ -229,7 +254,37 @@ Each entry has a bytecode position <tt>pc</tt> as used by
 <tt>jit.util.funcbc</tt>, a one-based <tt>id</tt> within the position,
 a sparse <tt>slots</tt> table of input types indexed from zero,
 <tt>generic</tt>, <tt>hits</tt>, <tt>guards</tt> and a native code
-<tt>size</tt> in bytes.
+<tt>size</tt> in bytes. <tt>out</tt> contains known types at native
+successors. <tt>registers</tt> maps zero-based slots to floating-point
+register numbers or general-purpose register names. <tt>nreg</tt> is the
+total number of allocated slot registers and <tt>ngp</tt> counts only
+general-purpose registers. <tt>loopslots</tt>, <tt>accept</tt> and
+<tt>pending</tt> are
+subsets for self-edges and for incoming and outgoing dirty values.
+</p>
+<p>
+<tt>stats().handoffs</tt> counts hot native backedges handed to the VM.
+<tt>promotions</tt> counts new trace roots covered by a previously
+executed block, including function entries. <tt>sideprobes</tt> counts
+requests to probe BBV at terminal side exits, including warmup.
+<tt>tracejoins</tt> counts handoffs from BBV to patched trace entry
+bytecodes, including those reached from other blocks.
+<tt>irins</tt>,
+<tt>elided</tt>, <tt>loopregs</tt>, <tt>hoisted</tt> and
+<tt>forwarded</tt> count compiled operations, statically elided stores,
+registers retained across self-edges, hoisted constants and links which
+bypass writeback, respectively. These are compilation and linking
+statistics. Use <tt>executed</tt> for the dynamic block count.
+</p>
+<p>
+<tt>keepir(true)</tt> requests copies of the typed IR for subsequently
+compiled versions. This is off by default. <tt>keepir(false)</tt>
+leaves existing copies intact. <tt>ir</tt> returns a list of nodes with
+bytecode position <tt>pc</tt>, operation <tt>op</tt>, result
+<tt>type</tt>, operand types <tt>x</tt> and <tt>y</tt>, operands and
+local <tt>checks</tt>. It returns no values when a copy is unavailable.
+Retention is best-effort within the metadata budget. A trace patch,
+eviction, flush or prototype collection can remove the block.
 </p>
 <p>
 <tt>mcode</tt> returns a copy of the machine code, its address and the

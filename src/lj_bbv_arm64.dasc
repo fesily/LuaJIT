@@ -46,22 +46,61 @@ static void bbv_imm(BBVCompiler *c, int reg, uint64_t bits)
   }
 }
 
+#define BBV_GPREG(i)	((int)(i) - BBV_NFP)
+#define BBV_SLOTGP(s)	BBV_GPREG((int)c->reg[s]-1)
+#define BBV_SLOTREG(s)	BBV_FPREG((int)c->reg[s]-1)
+
+static void bbv_writeback(BBVCompiler *c, unsigned mask)
+{
+  unsigned i;
+  for (i = 0; mask; i++, mask >>= 1) {
+    if (mask & 1) {
+      BCReg slot = c->v->slots[i];
+      if (i >= BBV_NFP) {
+	|  str Rx(BBV_GPREG(i)), [BASE, #8*slot]
+      } else {
+	|  str Rd(BBV_FPREG(i)), [BASE, #8*slot]
+      }
+    }
+  }
+}
+
+/* General-purpose registers cache complete tagged integer values. */
+static int bbv_iget(BBVCompiler *c, BCReg slot, int tmp)
+{
+  if (bbv_isgp(c, slot)) {
+    tmp = BBV_SLOTGP(slot);
+    if (!bbv_reload(c, slot, BBV_INT)) return tmp;
+  }
+  |  ldr Rx(tmp), [BASE, #8*slot]
+  return tmp;
+}
+
+static void bbv_iput(BBVCompiler *c, BCReg slot, int reg)
+{
+  bbv_kill(c, slot);
+  if (bbv_isgp(c, slot)) {
+    unsigned mask = bbv_mask(c, slot);
+    c->v->regout |= mask;
+    c->dirty |= mask;
+    if (reg != BBV_SLOTGP(slot)) {
+      |  mov Rx(BBV_SLOTGP(slot)), Rx(reg)
+    }
+  } else {
+    |  str Rx(reg), [BASE, #8*slot]
+  }
+}
+
 static int bbv_fget(BBVCompiler *c, BCReg slot, uint8_t t, int tmp)
 {
-  unsigned mask = BBV_FPMASK(slot);
   if (t == BBV_INT) {
-    |  ldr w8, [BASE, #8*slot]
-    |  scvtf Rd(tmp), w8
-  } else if (mask) {
-    BBVVersion *v = c->v;
-    tmp = BBV_FPREG(slot);
-    if (!(v->regout & mask)) {
-      if (!(c->written & mask) && v->in[slot] == BBV_NUM) {
-	v->regin |= mask;
-      } else {
-	|  ldr Rd(tmp), [BASE, #8*slot]
-      }
-      v->regout |= mask;
+    int reg = bbv_iget(c, slot, 8);
+    |  scvtf Rd(tmp), Rw(reg)
+  } else if (c->reg[slot]) {
+    lj_assertG_(c->B->g, !bbv_isgp(c, slot), "bad FP source");
+    tmp = BBV_SLOTREG(slot);
+    if (bbv_reload(c, slot, BBV_NUM)) {
+      |  ldr Rd(tmp), [BASE, #8*slot]
     }
   } else {
     |  ldr Rd(tmp), [BASE, #8*slot]
@@ -71,15 +110,18 @@ static int bbv_fget(BBVCompiler *c, BCReg slot, uint8_t t, int tmp)
 
 static void bbv_fput(BBVCompiler *c, BCReg slot, int reg)
 {
-  unsigned mask = BBV_FPMASK(slot);
-  bbv_def(c, slot, BBV_NUM);
+  unsigned mask = bbv_mask(c, slot);
+  lj_assertG_(c->B->g, !bbv_isgp(c, slot), "bad FP destination");
+  bbv_kill(c, slot);
   if (mask) {
     c->v->regout |= mask;
-    if (reg != BBV_FPREG(slot)) {
-      |  fmov Rd(BBV_FPREG(slot)), Rd(reg)
+    c->dirty |= mask;
+    if (reg != BBV_SLOTREG(slot)) {
+      |  fmov Rd(BBV_SLOTREG(slot)), Rd(reg)
     }
+  } else {
+    |  str Rd(reg), [BASE, #8*slot]
   }
-  |  str Rd(reg), [BASE, #8*slot]
 }
 
 static void bbv_begin(BBVCompiler *c)
@@ -112,24 +154,36 @@ static void bbv_guard(BBVCompiler *c, BCReg slot, uint8_t t, int label)
 
 static void bbv_resume(BBVCompiler *c, const BCIns *pc, int slow)
 {
+  if (!slow) {  /* vm_bbvslow saves the counter itself. */
+    |  str COUNT, [BSTATE, #BBV_STAT(executed)]
+  }
   bbv_imm(c, 21, (uintptr_t)pc);
   bbv_imm(c, 8, (uintptr_t)(slow ? lj_vm_bbvslow : lj_vm_bbvinterp));
   |  br x8
 }
 
+static void bbv_trace(BBVCompiler *c, const BCIns *pc)
+{
+  |  inc64 BSTATE, BBV_STAT(tracejoins)
+  bbv_resume(c, pc, 0);
+}
+
 static void bbv_fallback(BBVCompiler *c, const BCIns *pc)
 {
   |  inc64 BSTATE, BBV_STAT(fallbacks)
-  bbv_resume(c, pc, 1);
+  bbv_resume(c, pc, c->v->nins < BBV_LONG_PREFIX);
 }
 
 static void bbv_jump(BBVCompiler *c, int n, const BCIns *pc)
 {
   BBVLink *edge = &c->v->edge[n];
-  if (pc == c->start && bbv_implies(c->v, c->v, c->pt->framesize) &&
-      !(c->v->regin & ~c->v->regout)) {
-    c->v->self++;
+  if (bbv_edge(c, pc)) {
     |  b =>BBV_FAST
+    return;
+  }
+  if (bbv_tracetarget(pc)) {
+    bbv_writeback(c, c->v->pending);
+    bbv_trace(c, pc);
     return;
   }
   bbv_linkinit(edge, pc, c->v);
@@ -137,6 +191,28 @@ static void bbv_jump(BBVCompiler *c, int n, const BCIns *pc)
   |  ldr x8, [LINK, #BBV_OFS(BBVLink, dest.target)]
   |  br x8
 }
+
+/* Debit the same counter the interpreter would charge here, including
+** trace retry penalties. On an exit, undo this debit before dispatching
+** the original opcode. Its VM handler owns the actual recording call. */
+static void bbv_hotloop(BBVCompiler *c, int label)
+{
+  int ofs = GG_G2DISP + GG_DISP2HOT + bbv_hotoffset(c->pc);
+  |  ldrh w8, [GLREG, #ofs]
+  |  subs w8, w8, #HOTCOUNT_LOOP
+  |  strh w8, [GLREG, #ofs]
+  |  blo =>label
+}
+
+static void bbv_refund(BBVCompiler *c, BCReg i)
+{
+  int ofs = GG_G2DISP + GG_DISP2HOT + bbv_hotoffset(c->start+i);
+  |  ldrh w8, [GLREG, #ofs]
+  |  add w8, w8, #HOTCOUNT_LOOP
+  |  strh w8, [GLREG, #ofs]
+}
+
+static void bbv_fconst(BBVCompiler *c, BCReg k, uint8_t t, int reg);
 
 static void bbv_finish(BBVCompiler *c)
 {
@@ -150,12 +226,20 @@ static void bbv_finish(BBVCompiler *c)
   }
   |.loads
   |=>BBV_BODY:
-  if (v->regin) {
+  if (v->regin || v->nkreg) {
     |  bti_jump
-    for (i = 0; i < BBV_FPSLOTS; i++) {
+    for (i = 0; i < BBV_NREG; i++) {
       if (v->regin & (1u << i)) {
-	|  ldr Rd(BBV_FPREG(i)), [BASE, #8*i]
+	BCReg slot = v->slots[i];
+	if (i >= BBV_NFP) {
+	  |  ldr Rx(BBV_GPREG(i)), [BASE, #8*slot]
+	} else {
+	  |  ldr Rd(BBV_FPREG(i)), [BASE, #8*slot]
+	}
       }
+    }
+    for (i = 0; i < v->nkreg; i++) {
+      bbv_fconst(c, c->pool[i].k, c->pool[i].t, BBV_FPREG(c->pool[i].reg));
     }
   }
   |.slow
@@ -166,12 +250,28 @@ static void bbv_finish(BBVCompiler *c)
     |  ldr x8, [LINK, #BBV_OFS(BBVLink, dest.target)]
     |  br x8
   }
+  if (v->pending) {
+    |=>BBV_SYNC:
+    |  bti_jump
+    bbv_writeback(c, v->pending);
+    |  ldr x8, [LINK, #BBV_OFS(BBVLink, fallback)]
+    |  br x8
+  }
   |=>BBV_POLL:
-  |  str COUNT, [BSTATE, #BBV_STAT(executed)]
+  bbv_writeback(c, v->loopregs | v->accept);
   bbv_resume(c, c->start, 0);
   for (i = 0; i < BBV_MAXINS; i++) {
-    if (c->exits[i]) {
+    if (c->exits[i].hot) {
+      |=>BBV_HOT+i:
+      bbv_refund(c, i);
+      bbv_writeback(c, bbv_restore(c, i));
+      |  inc64 BSTATE, BBV_STAT(handoffs)
+      bbv_resume(c, c->start+i, 0);
+    }
+    if (c->exits[i].used) {
       |=>BBV_EXIT+i:
+      if (c->exits[i].hot) bbv_refund(c, i);
+      bbv_writeback(c, bbv_restore(c, i));
       |  inc64 BSTATE, BBV_STAT(exits)
       bbv_resume(c, c->start+i, 1);
     }
@@ -181,15 +281,31 @@ static void bbv_finish(BBVCompiler *c)
 static void bbv_constant(BBVCompiler *c, BCReg a, cTValue *tv)
 {
   bbv_imm(c, 8, tv->u64);
-  |  str x8, [BASE, #8*a]
-  bbv_def(c, a, bbv_tag(tv));
+  if (c->reg[a] && bbv_tag(tv) == BBV_NUM) {
+    |  fmov Rd(BBV_SLOTREG(a)), x8
+    bbv_fput(c, a, BBV_SLOTREG(a));
+  } else if (bbv_isgp(c, a) && bbv_tag(tv) == BBV_INT) {
+    bbv_iput(c, a, 8);
+  } else {
+    |  str x8, [BASE, #8*a]
+    bbv_kill(c, a);
+  }
 }
 
-static void bbv_move(BBVCompiler *c, BCReg a, BCReg d)
+static void bbv_move(BBVCompiler *c, BCReg a, BCReg d, uint8_t t)
 {
+  if (a == d) return;
+  if (t == BBV_INT && (bbv_isgp(c, a) || bbv_isgp(c, d))) {
+    bbv_iput(c, a, bbv_iget(c, d, 8));
+    return;
+  }
+  if (t == BBV_NUM && (c->reg[a] || c->reg[d])) {
+    bbv_fput(c, a, bbv_fget(c, d, t, 0));
+    return;
+  }
   |  ldr x8, [BASE, #8*d]
   |  str x8, [BASE, #8*a]
-  bbv_def(c, a, bbv_type(c, d));
+  bbv_kill(c, a);
 }
 
 /* -- Arithmetic ---------------------------------------------------------- */
@@ -212,68 +328,82 @@ static void bbv_fconst(BBVCompiler *c, BCReg k, uint8_t t, int reg)
   }
 }
 
-static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+static void bbv_modpow2(BBVCompiler *c, BCReg a, BCReg b, int32_t mask)
 {
+  int reg = bbv_iget(c, b, 8);
+  bbv_imm(c, 9, (uint32_t)mask);
+  |  and w8, Rw(reg), w9
+  |  add x8, x8, TISNUM
+  bbv_iput(c, a, 8);
+}
+
+static void bbv_arith(BBVCompiler *c, const BBVIRIns *ir)
+{
+  BCReg a = ir->a, b = ir->b, k = ir->d;
   int lhs, rhs, dst;
-  int kind = ((int)op - BC_ADDVN) / (BC_ADDNV - BC_ADDVN);
-  int arith = ((int)op - BC_ADDVN) % (BC_ADDNV - BC_ADDVN);
-  uint8_t left = bbv_number(c, b);
-  uint8_t right = kind == 2 ? bbv_number(c, k) :
-		  bbv_tag(proto_knumtv(c->pt, k));
-  if (!bbv_isnumber(left) || !bbv_isnumber(right)) return BBV_STOP;
-  if (left == BBV_INT && right == BBV_INT && arith != 3) {
+  int kind = ir->flags, arith = (int)ir->op - BIR_ADD;
+  int kr = c->kreg[ir - c->ir];
+  uint8_t left = ir->x, right = ir->y;
+  if (ir->t == BBV_INT) {
     int label = bbv_exitlabel(c);
-    if (kind == 1) {
+    if (kind == BIR_NV) {
       |  ldr w8, [KBASE, #8*k]
-      |  ldr w9, [BASE, #8*b]
+      lhs = 8;
+      rhs = bbv_iget(c, b, 9);
     } else {
-      |  ldr w8, [BASE, #8*b]
-      if (kind == 2) {
-	|  ldr w9, [BASE, #8*k]
+      lhs = bbv_iget(c, b, 8);
+      if (kind == BIR_VV) {
+	rhs = bbv_iget(c, k, 9);
       } else {
 	|  ldr w9, [KBASE, #8*k]
+	rhs = 9;
       }
     }
     if (arith == 0) {
-      |  adds w8, w8, w9
+      |  adds w8, Rw(lhs), Rw(rhs)
       |  bvs =>label
     } else if (arith == 1) {
-      |  subs w8, w8, w9
+      |  subs w8, Rw(lhs), Rw(rhs)
       |  bvs =>label
     } else if (arith == 2) {
-      |  smull x8, w8, w9
-      |  cmp x8, x8, sxtw
+      |  smull x8, Rw(lhs), Rw(rhs)
+      |  cmp x8, w8, sxtw
       |  bne =>label
       |  mov w8, w8
     } else {
-      |  cbz w9, =>label
-      |  sdiv w10, w8, w9
-      |  msub w8, w10, w9, w8
+      |  cbz Rw(rhs), =>label
+      |  sdiv w10, Rw(lhs), Rw(rhs)
+      |  msub w8, w10, Rw(rhs), Rw(lhs)
       |  cbz w8, >1
-      |  eor w10, w8, w9
+      |  eor w10, w8, Rw(rhs)
       |  tbz w10, #31, >1
-      |  add w8, w8, w9
+      |  add w8, w8, Rw(rhs)
       |1:
     }
     |  add x8, x8, TISNUM
-    |  str x8, [BASE, #8*a]
-    bbv_def(c, a, BBV_INT);
-    return BBV_NEXT;
+    bbv_iput(c, a, 8);
+    return;
   }
-  if (kind == 1) {
-    bbv_fconst(c, k, right, 0);
-    lhs = 0;
+  if (kind == BIR_NV) {
+    if (kr) {
+      lhs = BBV_FPREG(kr-1);
+    } else {
+      bbv_fconst(c, k, right, 0);
+      lhs = 0;
+    }
     rhs = bbv_fget(c, b, left, 1);
   } else {
     lhs = bbv_fget(c, b, left, 0);
-    if (kind == 2) {
+    if (kind == BIR_VV) {
       rhs = bbv_fget(c, k, right, 1);
+    } else if (kr) {
+      rhs = BBV_FPREG(kr-1);
     } else {
       bbv_fconst(c, k, right, 1);
       rhs = 1;
     }
   }
-  dst = a < BBV_FPSLOTS ? BBV_FPREG(a) : 0;
+  dst = c->reg[a] ? BBV_SLOTREG(a) : 0;
   switch (arith) {
   case 0:
     |  fadd Rd(dst), Rd(lhs), Rd(rhs)
@@ -295,14 +425,10 @@ static int bbv_arith(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
     break;
   }
   bbv_fput(c, a, dst);
-  return BBV_NEXT;
 }
 
-static int bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
+static void bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
 {
-  if (!bbv_require(c, b, BBV_INT) ||
-      (op != BC_BNOT && !bbv_require(c, k, BBV_INT)))
-    return BBV_STOP;
   |  ldr w8, [BASE, #8*b]
   if (op != BC_BNOT) {
     |  ldr w9, [BASE, #8*k]
@@ -332,8 +458,7 @@ static int bbv_bitop(BBVCompiler *c, BCOp op, BCReg a, BCReg b, BCReg k)
   }
   |  add x8, x8, TISNUM
   |  str x8, [BASE, #8*a]
-  bbv_def(c, a, BBV_INT);
-  return BBV_NEXT;
+  bbv_kill(c, a);
 }
 
 /* -- Branches ------------------------------------------------------------ */
@@ -358,8 +483,29 @@ static void bbv_truth(BBVCompiler *c, BCReg d, int invert)
 static void bbv_order(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 		      BCOp op)
 {
-  int lhs = bbv_fget(c, a, x, 0);
-  int rhs = bbv_fget(c, d, y, 1);
+  int lhs, rhs;
+  if (x == BBV_INT && y == BBV_INT) {
+    lhs = bbv_iget(c, a, 8);
+    rhs = bbv_iget(c, d, 9);
+    |  cmp Rw(lhs), Rw(rhs)
+    switch (op) {
+    case BC_ISLT:
+      |  bge =>BBV_FALL
+      break;
+    case BC_ISGE:
+      |  blt =>BBV_FALL
+      break;
+    case BC_ISLE:
+      |  bgt =>BBV_FALL
+      break;
+    default:
+      |  ble =>BBV_FALL
+      break;
+    }
+    return;
+  }
+  lhs = bbv_fget(c, a, x, 0);
+  rhs = bbv_fget(c, d, y, 1);
   |  fcmp Rd(lhs), Rd(rhs)
   /* Unordered is neither less-than nor less-than-or-equal. */
   switch (op) {
@@ -381,7 +527,24 @@ static void bbv_order(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 static void bbv_numeq(BBVCompiler *c, BCReg a, BCReg d, uint8_t x, uint8_t y,
 		      int literal, int invert)
 {
-  int lhs = bbv_fget(c, a, x, 0), rhs = 1;
+  int lhs, rhs = 1;
+  if (x == BBV_INT && y == BBV_INT) {
+    lhs = bbv_iget(c, a, 8);
+    if (literal) {
+      bbv_imm(c, 9, (uint32_t)intV(proto_knumtv(c->pt, d)));
+      rhs = 9;
+    } else {
+      rhs = bbv_iget(c, d, 9);
+    }
+    |  cmp Rw(lhs), Rw(rhs)
+    if (invert) {
+      |  beq =>BBV_FALL
+    } else {
+      |  bne =>BBV_FALL
+    }
+    return;
+  }
+  lhs = bbv_fget(c, a, x, 0);
   if (literal)
     bbv_fconst(c, d, y, 1);
   else
@@ -422,25 +585,25 @@ static void bbv_raweq(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int invert)
 static void bbv_for(BBVCompiler *c, BCReg a, uint8_t t, int loop)
 {
   if (t == BBV_INT) {
-    |  ldr x8, [BASE, #8*a]
-    |  ldr w9, [BASE, #8*a+8]
+    int idx = bbv_iget(c, a+FORL_IDX, 8);
+    int stop = bbv_iget(c, a+FORL_STOP, 9);
     |  ldr w10, [BASE, #8*a+16]
     if (loop) {
       int label = bbv_exitlabel(c);
-      |  adds w8, w8, w10
+      |  adds w8, Rw(idx), w10
       |  bvs =>label
       |  add x8, x8, TISNUM
-      |  str x8, [BASE, #8*a]
+      idx = 8;
+      bbv_iput(c, a+FORL_IDX, idx);
     }
-    |  str x8, [BASE, #8*a+24]
+    bbv_iput(c, a+FORL_EXT, idx);
     |  tbnz w10, #31, >1
-    |  cmp w8, w9
+    |  cmp Rw(idx), Rw(stop)
     |  bgt =>BBV_FALL
     |  b =>BBV_TAKEN
     |1:
-    |  cmp w9, w8
+    |  cmp Rw(stop), Rw(idx)
     |  bgt =>BBV_FALL
-    bbv_def(c, a+FORL_EXT, t);
   } else {
     int idx = bbv_fget(c, a+FORL_IDX, t, 0);
     int stop = bbv_fget(c, a+FORL_STOP, t, 1);
@@ -580,12 +743,17 @@ static void bbv_array(BBVCompiler *c, BCReg k, uint8_t key, int literal,
   if (literal) {
     |  mov w9, #(int)k
   } else if (key == BBV_INT) {
-    |  ldr w9, [BASE, #8*k]
+    if (bbv_isgp(c, k)) {
+      int reg = bbv_iget(c, k, 9);
+      |  mov w9, Rw(reg)
+    } else {
+      |  ldr w9, [BASE, #8*k]
+    }
   } else {
-    |  ldr d0, [BASE, #8*k]
-    |  fcvtzs w9, d0
+    int reg = bbv_fget(c, k, key, 0);
+    |  fcvtzs w9, Rd(reg)
     |  scvtf d1, w9
-    |  fcmp d0, d1
+    |  fcmp Rd(reg), d1
     |  bne =>label
   }
   |  ldr w11, [x8, #BBV_OFS(GCtab, asize)]
@@ -633,14 +801,40 @@ static void bbv_store(BBVCompiler *c, BCReg a, int stringkey)
   if (stringkey) {
     |  strb wzr, [x8, #BBV_OFS(GCtab, nomm)]
   }
-  |  ldr x9, [BASE, #8*a]
-  |  str x9, [x10]
+  if (c->v->regout & bbv_mask(c, a)) {
+    if (bbv_isgp(c, a)) {
+      |  str Rx(BBV_SLOTGP(a)), [x10]
+    } else {
+      |  str Rd(BBV_SLOTREG(a)), [x10]
+    }
+  } else {
+    |  ldr x9, [BASE, #8*a]
+    |  str x9, [x10]
+  }
 }
 
 static void bbv_load(BBVCompiler *c, BCReg a)
 {
   |  ldr x9, [x10]
   |  str x9, [BASE, #8*a]
+}
+
+static void bbv_loadnum(BBVCompiler *c, BCReg a, int label)
+{
+  int reg = c->reg[a] ? BBV_SLOTREG(a) : 0;
+  |  ldr x9, [x10]
+  |  cmp x9, TISNUM
+  |  bhs =>label
+  |  fmov Rd(reg), x9
+  bbv_fput(c, a, reg);
+}
+
+/* FP math preserves the element pointer in x10. A numeric guard or int
+** conversion may clobber x8, so reload the base for the nomm update. */
+static void bbv_update(BBVCompiler *c, const BBVIRIns *ir, int hash)
+{
+  if (hash) bbv_tabbase(c, ir->b, ir->flags & BIR_GLOBAL);
+  bbv_store(c, ir->a, hash);
 }
 
 /* -- Calls and returns --------------------------------------------------- */
@@ -723,8 +917,17 @@ static void bbv_return(BBVCompiler *c, BCReg a, BCReg nres)
   |  mov w8, #8*nres
   |  str w8, [sp, #CFRAME_OFS_MULTRES]
   for (i = 1; i < nres; i++) {
-    |  ldr x8, [BASE, #8*(a+i-1)]
-    |  str x8, [BASE, #8*(int)i-24]
+    BCReg slot = a+i-1;
+    if (c->v->regout & bbv_mask(c, slot)) {
+      if (bbv_isgp(c, slot)) {
+	|  str Rx(BBV_SLOTGP(slot)), [BASE, #8*(int)i-24]
+      } else {
+	|  str Rd(BBV_SLOTREG(slot)), [BASE, #8*(int)i-24]
+      }
+    } else {
+      |  ldr x8, [BASE, #8*slot]
+      |  str x8, [BASE, #8*(int)i-24]
+    }
   }
   bbv_imm(c, 8, (uintptr_t)lj_vm_bbvret);
   |  br x8
@@ -747,16 +950,24 @@ static void bbv_neg(BBVCompiler *c, BCReg a, BCReg d, uint8_t t)
 {
   if (t == BBV_INT) {
     int label = bbv_exitlabel(c);
-    |  ldr w8, [BASE, #8*d]
-    |  negs w8, w8
+    int reg = bbv_iget(c, d, 8);
+    |  negs w8, Rw(reg)
     |  bvs =>label
     |  beq =>label
     |  add x8, x8, TISNUM
+    bbv_iput(c, a, 8);
+    return;
+  } else if (c->reg[a] || c->reg[d]) {
+    int reg = bbv_fget(c, d, t, 0);
+    |  fneg d2, Rd(reg)
+    bbv_fput(c, a, 2);
+    return;
   } else {
     |  ldr x8, [BASE, #8*d]
     |  eor x8, x8, #U64x(80000000,00000000)
   }
   |  str x8, [BASE, #8*a]
+  bbv_kill(c, a);
 }
 
 static void bbv_strlen(BBVCompiler *c, BCReg a, BCReg d)
@@ -846,5 +1057,8 @@ static void bbv_uset(BBVCompiler *c, BCReg a, BCReg d, cTValue *tv, int gc)
   |  str x9, [x8]
 }
 
+#undef BBV_GPREG
+#undef BBV_SLOTGP
+#undef BBV_SLOTREG
 #undef BBV_FPREG
 #undef Dst

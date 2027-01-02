@@ -243,6 +243,7 @@ static void trace_flushroot(jit_State *J, GCtrace *T)
     pt->trace = T->nextroot;
 unpatch:
     /* Unpatch modified bytecode only if the trace has not been flushed. */
+    if (J->flags & JIT_F_COMBINED) lj_bbv_flushproto(J2G(J), pt);
     trace_unpatch(J, T);
   } else if (pt->trace) {  /* Otherwise search in chain of root traces. */
     GCtrace *T2 = traceref(J, pt->trace);
@@ -410,6 +411,7 @@ static void penalty_pc(jit_State *J, GCproto *pt, BCIns *pc, TraceError e)
       val = ((uint32_t)J->penalty[i].val << 1) +
 	    (lj_prng_u64(&J2G(J)->prng) & ((1u<<PENALTY_RNDBITS)-1));
       if (val > PENALTY_MAX) {
+	if (J->flags & JIT_F_COMBINED) lj_bbv_flushproto(J2G(J), pt);
 	blacklist_pc(pt, pc);  /* Blacklist it, if that didn't help. */
 	return;
       }
@@ -529,8 +531,8 @@ static void trace_stop(jit_State *J)
   addroot:
     /* A new J* may lie in the middle of a previously compiled BBV block.
     ** Drop only versions of the patched prototype. */
-    if (J->flags & JIT_F_HYBRID)
-      lj_bbv_flushproto(J2G(J), pt);
+    if (J->flags & JIT_F_COMBINED)
+      lj_bbv_traceroot(J, pt, pc);
     /* Add to root trace chain in prototype. */
     J->cur.nextroot = pt->trace;
     pt->trace = (TraceNo1)traceno;
@@ -974,7 +976,7 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     retpc = &traceref(J, bc_d(*pc))->startins;
     if (bc_isret(bc_op(*retpc)) || bc_op(*retpc) == BC_ITERN) {
       /* Dispatch to original ins to ensure forward progress. */
-      if (J->state != LJ_TRACE_RECORD) return -17;
+      if (J->state != LJ_TRACE_RECORD) return LJ_EXIT_STATIC;
       /* Unpatch bytecode when recording. */
       J->patchins = *pc;
       J->patchpc = (BCIns *)pc;

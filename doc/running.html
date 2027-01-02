@@ -180,6 +180,9 @@ Here are the available LuaJIT control commands:
 <li id="j_flush"><tt>-jflush</tt> &mdash; Flushes the whole cache of compiled code.</li>
 <li id="j_bbv"><tt>-jbbv[=hotloop[,maxversions]]</tt> &mdash; Selects the
 <a href="ext_jit.html#jit_bbv">basic block versioning JIT</a>.
+Use <tt>-jbbv=tiered[,warmup[,maxversions]]</tt> to compile warm blocks
+and promote hot code to traces (experimental). The default warmup is
+8 probes. <tt>-Ohotloop</tt> still controls tracing.
 Use <tt>-jbbv=hybrid</tt> to keep the trace JIT and try BBV at
 blacklisted entries (experimental).
 Use <tt>-jbbv=off</tt> to select the default trace JIT again.</li>

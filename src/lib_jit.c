@@ -30,6 +30,9 @@
 #endif
 #include "lj_trace.h"
 #include "lj_bbv.h"
+#if LJ_HASBBV
+#include "lj_bbv_ir.h"
+#endif
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
@@ -107,6 +110,7 @@ LJLIB_CF(jit_status)
   setboolV(L->top++, (J->flags & JIT_F_ON) ? 1 : 0);
   if (J->flags & JIT_F_BBV) setstrV(L, L->top++, lj_str_newlit(L, "bbv"));
   if (J->flags & JIT_F_HYBRID) setstrV(L, L->top++, lj_str_newlit(L, "hybrid"));
+  if (J->flags & JIT_F_TIERED) setstrV(L, L->top++, lj_str_newlit(L, "tiered"));
   flagbits_to_strings(L, J->flags, JIT_F_CPU, JIT_F_CPUSTRING);
   flagbits_to_strings(L, J->flags, JIT_F_OPT, JIT_F_OPTSTRING);
   return (int)(L->top - L->base);
@@ -499,6 +503,28 @@ LJLIB_CF(jit_bbv_hybrid)
   return 0;
 }
 
+LJLIB_CF(jit_bbv_tiered)
+{
+#if LJ_HASBBV
+  jit_State *J = L2J(L);
+  int32_t warm = jit_bbv_option(L, 1, J->bbv ? J->bbv->tierwarm : BBV_TIERWARM,
+			       0, 65535, "warmup out of range");
+  int32_t maxver = jit_bbv_option(L, 2, J->bbv ? J->bbv->maxversions :
+				   BBV_DEFAULTVERSIONS, 1, BBV_MAXVERSIONS,
+				   "maxversions out of range");
+  if (!luaJIT_setmode(L, 0, LUAJIT_MODE_TIERED|LUAJIT_MODE_ON))
+    return luaL_error(L, "cannot activate the tiered JIT");
+  if (J->bbv->tierwarm != warm || J->bbv->maxversions != maxver) {
+    J->bbv->tierwarm = (uint16_t)warm;
+    J->bbv->maxversions = (uint8_t)maxver;
+    lj_bbv_flushall(J);
+  }
+  return 0;
+#else
+  return luaL_error(L, "BBV JIT unavailable in this build");
+#endif
+}
+
 LJLIB_CF(jit_bbv_start)
 {
   if (L->base < L->top && tvisstr(L->base)) {
@@ -507,6 +533,10 @@ LJLIB_CF(jit_bbv_start)
       return lj_cf_jit_bbv_off(L);
     if (s->len == 6 && !memcmp(strdata(s), "hybrid", 6))
       return lj_cf_jit_bbv_hybrid(L);
+    if (s->len == 6 && !memcmp(strdata(s), "tiered", 6)) {
+      lua_remove(L, 1);
+      return lj_cf_jit_bbv_tiered(L);
+    }
     if (s->len == 2 && !memcmp(strdata(s), "on", 2)) lua_remove(L, 1);
   }
   return lj_cf_jit_bbv_on(L);
@@ -518,10 +548,28 @@ LJLIB_CF(jit_bbv_flush)
   return 0;
 }
 
+/* Debugging is opt-in. Do not retain the transient IR of every block in
+** ordinary programs. Disabling retention leaves existing copies intact. */
+LJLIB_CF(jit_bbv_keepir)
+{
+#if LJ_HASBBV
+  if (L->base < L->top) {
+    luaL_checktype(L, 1, LUA_TBOOLEAN);
+    if (!lj_bbv_init(L)) return luaL_error(L, "cannot initialize BBV");
+    L2J(L)->bbv->keepir = (uint8_t)tvistrue(L->base);
+  }
+  setboolV(L->top++, L2J(L)->bbv && L2J(L)->bbv->keepir);
+#else
+  if (lua_toboolean(L, 1)) return luaL_error(L, "BBV JIT unavailable in this build");
+  setboolV(L->top++, 0);
+#endif
+  return 1;
+}
+
 LJLIB_CF(jit_bbv_stats)
 {
   GCtab *t;
-  lua_createtable(L, 0, 24);
+  lua_createtable(L, 0, 40);
   t = tabV(L->top-1);
   setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "enabled")), jit_bbv_enabled(L));
   setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "available")), LJ_HASBBV);
@@ -531,9 +579,12 @@ LJLIB_CF(jit_bbv_stats)
     BBVState *B = J->bbv;
     setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "hybrid")),
 	     (J->flags & JIT_F_HYBRID) != 0);
+    setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "tiered")),
+	     (J->flags & JIT_F_TIERED) != 0);
+    setintfield(L, t, "tierwarm", B ? B->tierwarm : BBV_TIERWARM);
     setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "trace_mapped")),
 	    (double)J->szallmcarea);
-    setintfield(L, t, "hotloop", !(J->flags & JIT_F_HYBRID) &&
+    setintfield(L, t, "hotloop", (J->flags & JIT_F_BBV) &&
 		B && B->hotloop >= 0 ? B->hotloop :
 		J->param[JIT_P_hotloop]);
     setintfield(L, t, "maxversions", B ? B->maxversions : BBV_DEFAULTVERSIONS);
@@ -541,6 +592,18 @@ LJLIB_CF(jit_bbv_stats)
 #define BBV_STATFIELD(f) \
     setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, #f)), B ? (double)B->stats.f : 0)
     BBV_STATFIELD(compiled);
+    BBV_STATFIELD(handoffs);
+    BBV_STATFIELD(promotions);
+    BBV_STATFIELD(sideprobes);
+    BBV_STATFIELD(tracejoins);
+    BBV_STATFIELD(irins);
+    BBV_STATFIELD(elided);
+    BBV_STATFIELD(snapshots);
+    BBV_STATFIELD(loopregs);
+    BBV_STATFIELD(hoisted);
+    BBV_STATFIELD(loadchecks);
+    BBV_STATFIELD(reused);
+    BBV_STATFIELD(carried);
     BBV_STATFIELD(executed);
     BBV_STATFIELD(entries);
     BBV_STATFIELD(misses);
@@ -549,6 +612,7 @@ LJLIB_CF(jit_bbv_stats)
     BBV_STATFIELD(links);
     BBV_STATFIELD(direct);
     BBV_STATFIELD(reglinks);
+    BBV_STATFIELD(forwarded);
     BBV_STATFIELD(returns);
     BBV_STATFIELD(deferred);
     BBV_STATFIELD(backoffs);
@@ -568,6 +632,82 @@ LJLIB_CF(jit_bbv_stats)
   return 1;
 }
 
+#if LJ_HASBBV
+static const char *jit_bbv_typename(uint8_t t)
+{
+  return t >= BBV_ANY ? "unknown" : t == BBV_INT ? "integer" :
+	 t == ~LJ_TTRUE ? "true" : t == ~LJ_TFALSE ? "false" :
+	 lj_obj_itypename[t];
+}
+
+static void jit_bbv_strfield(lua_State *L, GCtab *t, const char *k,
+			     const char *val)
+{
+  setstrV(L, lj_tab_setstr(L, t, lj_str_newz(L, k)), lj_str_newz(L, val));
+}
+
+/* Keep regin/regout compatible with the low-slot bitmaps of earlier
+** releases. The registers table exposes the full, sparse allocation. */
+static int32_t jit_bbv_slotmask(const BBVVersion *v, BBVRegSet regs)
+{
+  unsigned i, mask = 0;
+  for (i = 0; i < BBV_NREG; i++)
+    if ((regs & (1u << i)) && v->slots[i] < 16) mask |= 1u << v->slots[i];
+  return (int32_t)mask;
+}
+#endif
+
+LJLIB_CF(jit_bbv_ir)
+{
+#if LJ_HASBBV
+  static const char *const opnames[] = {
+#define BBV_IRNAME(op) #op,
+    BBV_IRDEF(BBV_IRNAME)
+#undef BBV_IRNAME
+  };
+  GCproto *pt = lj_lib_checkLproto(L, 1, 0);
+  BCPos pc = (BCPos)lj_lib_checkint(L, 2);
+  int32_t id = lj_lib_optint(L, 3, 1);
+  GCtab *list;
+  const BBVVersion *v;
+  unsigned i;
+  lua_createtable(L, 0, 0);
+  list = tabV(L->top-1);
+  v = lj_bbv_versions(L2J(L), pt, pc);
+  while (v && id > 1) { v = v->next; id--; }
+  if (!v || id != 1 || !v->ir) return 0;
+  for (i = 0; i < v->nins; i++) {
+    const BBVIRIns *ir = &v->ir[i];
+    GCtab *t = lj_tab_new(L, 0, 4);
+    GCtab *checks = lj_tab_new(L, 0, 2);
+    unsigned j;
+    settabV(L, lj_tab_setint(L, list, (int32_t)i+1), t);
+    setintfield(L, t, "pc", (int32_t)(pc+i));
+    jit_bbv_strfield(L, t, "op", opnames[ir->op]);
+    jit_bbv_strfield(L, t, "type", jit_bbv_typename(ir->t));
+    jit_bbv_strfield(L, t, "x", jit_bbv_typename(ir->x));
+    jit_bbv_strfield(L, t, "y", jit_bbv_typename(ir->y));
+    setintfield(L, t, "bc", ir->bc);
+    setintfield(L, t, "a", ir->a);
+    setintfield(L, t, "b", ir->b);
+    setintfield(L, t, "d", ir->d);
+    setintfield(L, t, "flags", ir->flags);
+    setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "firstdef")), ir->firstdef);
+    setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "reuse")),
+	     (ir->flags & BIR_REUSE) != 0);
+    settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "checks")), checks);
+    for (j = 0; j < ir->ncheck; j++) {
+      const char *name = jit_bbv_typename(ir->check[j][1]);
+      setstrV(L, lj_tab_setint(L, checks, ir->check[j][0]), lj_str_newz(L, name));
+    }
+  }
+  return 1;
+#else
+  UNUSED(L);
+  return 0;
+#endif
+}
+
 /* Return versions in bytecode and specialization order. Slot numbers and
 ** PC offsets use the same numbering as jit.util.funcbc(). */
 LJLIB_CF(jit_bbv_versions)
@@ -584,9 +724,15 @@ LJLIB_CF(jit_bbv_versions)
     const BBVVersion *v;
     int32_t id = 0;
     for (v = lj_bbv_versions(L2J(L), pt, pc); v; v = v->next) {
-      GCtab *t = lj_tab_new(L, 0, 4);
+      GCtab *t = lj_tab_new(L, 0, 5);
       GCtab *slots = lj_tab_new(L, 0, 2);
+      GCtab *out = lj_tab_new(L, 0, 2);
+      GCtab *regs = lj_tab_new(L, 0, 2);
+      GCtab *loops = lj_tab_new(L, 0, 2);
+      GCtab *accept = lj_tab_new(L, 0, 2);
+      GCtab *pending = lj_tab_new(L, 0, 2);
       BCReg i;
+      int32_t nloop = 0;
       n++;
       settabV(L, lj_tab_setint(L, list, n), t);
       setintfield(L, t, "pc", (int32_t)pc);
@@ -594,19 +740,59 @@ LJLIB_CF(jit_bbv_versions)
       setintfield(L, t, "nins", v->nins);
       setintfield(L, t, "guards", v->nguard);
       setintfield(L, t, "size", (int32_t)v->size);
-      setintfield(L, t, "regin", v->regin);
-      setintfield(L, t, "regout", v->regout);
+      setintfield(L, t, "regin", jit_bbv_slotmask(v, v->regin));
+      setintfield(L, t, "regout", jit_bbv_slotmask(v, v->regout));
       setintfield(L, t, "carried", v->carried);
+      setintfield(L, t, "ncarry", v->ncarry);
+      setintfield(L, t, "nreg", v->nreg);
+      setintfield(L, t, "ngp", v->ngp);
+      setintfield(L, t, "hoisted", v->nkreg);
+      setintfield(L, t, "loadchecks", v->nloadcheck);
+      setintfield(L, t, "reused", v->nreuse);
+      setintfield(L, t, "elided", v->nelide);
+      setintfield(L, t, "snapshots", v->nsnap);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "registers")), regs);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "loopslots")), loops);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "accept")), accept);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "pending")), pending);
+      for (i = 0; i < BBV_NREG; i++) {
+	int32_t slot = v->slots[i];
+	TValue reg;
+	if (slot == NO_REG) continue;
+#if BBV_NGP
+	if (i >= BBV_NFP) {
+#if LJ_TARGET_ARM64
+	  char name[3] = {'x',(char)('0'+i-BBV_NFP),0};
+	  setstrV(L, &reg, lj_str_new(L, name, 2));
+#else
+	  setstrV(L, &reg, lj_str_new(L, i == BBV_NFP ? "rsi" : "rdi", 3));
+#endif
+	} else
+#endif
+	  setintV(&reg, (int32_t)i + (LUAJIT_TARGET == LUAJIT_ARCH_ARM64 ? 16 : 3));
+	copyTV(L, lj_tab_setint(L, regs, slot), &reg);
+	if (v->loopregs & (1u << i)) {
+	  copyTV(L, lj_tab_setint(L, loops, slot), &reg);
+	  nloop++;
+	}
+	if (v->accept & (1u << i)) copyTV(L, lj_tab_setint(L, accept, slot), &reg);
+	if (v->pending & (1u << i)) copyTV(L, lj_tab_setint(L, pending, slot), &reg);
+      }
+      setintfield(L, t, "loopregs", nloop);
       setnumV(lj_tab_setstr(L, t, lj_str_newlit(L, "hits")), (double)v->hits);
       setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "generic")), v->generic);
       setboolV(lj_tab_setstr(L, t, lj_str_newlit(L, "deferred")), v->deferred);
       settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "slots")), slots);
+      settabV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "out")), out);
       for (i = 0; i < pt->framesize; i++) {
 	uint8_t tag = v->in[i];
+	if ((v->self || v->edge[0].from || v->edge[1].from) &&
+	    v->out[i] < BBV_ANY) {
+	  const char *name = jit_bbv_typename(v->out[i]);
+	  setstrV(L, lj_tab_setint(L, out, (int32_t)i), lj_str_newz(L, name));
+	}
 	if (tag != BBV_ANY) {
-	  const char *name = tag == BBV_INT ? "integer" :
-			     tag == ~LJ_TTRUE ? "true" :
-			     tag == ~LJ_TFALSE ? "false" : lj_obj_itypename[tag];
+	  const char *name = jit_bbv_typename(tag);
 	  setstrV(L, lj_tab_setint(L, slots, (int32_t)i), lj_str_newz(L, name));
 	}
       }
